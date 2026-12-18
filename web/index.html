@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="en" class="dark"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Wizza Engine</title>
+<script>try{if(localStorage.getItem("wizza_theme")==="light")document.documentElement.classList.remove("dark")}catch{}</script>
+<link rel="icon" href="/wizza-assets/wizza.svg">
+<link rel="stylesheet" href="/wizza-assets/styles.css?v=studio18">
+<link rel="preload" as="font" href="/wizza-assets/inter-latin.woff2" type="font/woff2" crossorigin>
+<script defer src="/wizza-assets/chat-render.js?v=studio18"></script>
+<script defer src="/wizza-assets/app.js?v=studio18"></script>
+<script defer src="/wizza-assets/scene.js?v=studio18"></script>
+</head><body>
+<div id="workspace" class="workspace">
+<aside id="sidebar">
+<div class="brand"><img src="/wizza-assets/wizza.svg" width="34" height="34" alt=""><span class="brand-type" role="img" aria-label="Wizza"><svg viewBox="0 0 241 43" aria-hidden="true" focusable="false" fill="currentColor">
+<g transform="translate(9 2) skewX(-12)">
+<path d="M0 0H12L16 25 25 0H37L42 25 50 0H62L47 39H34L29 17 21 39H8Z M66 0H78V39H66Z"/>
+<path d="M83 0H126V8L102 30H126V39H82V31L106 9H83ZM131 0H174V8L150 30H174V39H130V31L154 9H131Z"/>
+<path fill-rule="evenodd" d="M176 39 194 0H211L230 39H217L214 32H192L189 39ZM196 23H210L203 8Z"/>
+</g></svg></span><button id="collapse" title="Close sidebar" data-icon="panel"></button></div>
+<button id="btnNewChat" data-icon="plus">New chat<kbd>Ctrl K</kbd></button>
+<label class="search" data-icon="search"><input id="sessionSearch" type="search" placeholder="Search chats" aria-label="Search chats"></label>
+<nav aria-label="Workspace"><div class="cap">Workspace</div>
+<button class="nav-tab active" data-view="chat" data-icon="chat">Chat</button>
+<button class="nav-tab" data-view="xray" data-icon="pulse">Performance</button>
+<button class="nav-tab" data-view="bench" data-icon="chart">Benchmark</button>
+<button class="nav-tab" data-view="arch" data-icon="stack">Architecture</button>
+<button class="nav-tab" data-view="api" data-icon="api">API access</button>
+</nav>
+<div class="cap" data-icon="recent">Recent chats</div>
+<div id="sessionList"></div>
+<button id="device" title="Open live telemetry"><div><span class="device-name" data-icon="chip"><span id="gpuName">Local GPU</span></span><span id="gpuTemp"></span></div><div class="track"><i id="gpuFill"></i></div><div><span>VRAM</span><span id="gpuMemory">Waiting</span></div></button>
+<div class="bottom"><button data-settings data-icon="settings">Settings</button><button id="theme" data-icon="moon" title="Toggle theme"></button></div>
+</aside>
+<button id="shade" aria-label="Close sidebar"></button>
+<main>
+<header>
+<button id="btnToggleSidebar" title="Open sidebar" data-icon="panel"></button>
+<button class="model" id="selectModel" aria-haspopup="dialog" aria-controls="modelsMenu" aria-expanded="false" data-icon="cube"><span id="modelName">Qwen4 35B A3B</span><i data-icon="down"></i></button>
+<span id="statusBadge"><i></i><span id="statusText">Connecting</span></span>
+<div class="spacer"></div>
+<button id="modelStateButton" aria-label="Model state" aria-haspopup="dialog" aria-controls="chatModelState" aria-expanded="false">
+<span class="state-label">Model state</span><span class="state-pill"><i></i><span id="chatPhase" role="status">Connecting</span></span><span id="chatRate"></span><i data-icon="down"></i>
+</button>
+<div popover class="picker" id="chatModelState" role="dialog" aria-label="Model state">
+<div class="state-title"><strong>Model state</strong><span id="stateProvider"></span></div>
+<div id="stateSummary"></div>
+<div id="stateStats">
+<div class="state-context"><span>Context</span><span id="stateContext"></span></div>
+<div class="meter"><i id="stateFill"></i></div>
+<dl>
+<div><dt>Prefill</dt><dd id="statePrefill"></dd></div>
+<div><dt>Decode</dt><dd id="stateDecode"></dd></div>
+<div><dt>Output tokens</dt><dd id="stateOutput"></dd></div>
+<div><dt>Queued</dt><dd id="stateQueued"></dd></div>
+</dl>
+</div>
+<button id="openPerformance" data-icon="pulse">Open Performance<span aria-hidden="true">↗</span></button>
+</div>
+<button id="btnToggleTelemetry" data-icon="pulse" title="Live telemetry"><span>Telemetry</span></button>
+<button id="options" data-icon="more" title="Chat actions" popovertarget="actions"></button>
+<div id="actions" popover>
+<button id="btnExportChat" data-icon="download">Export Markdown</button><button id="btnClearChat" data-icon="trash">Clear chat</button>
+</div>
+</header>
+<section class="view-pane active empty" id="view-chat">
+
+
+<div id="chatScroll"><div id="messageList"></div></div>
+<div id="heroEmpty">
+<canvas id="pixelSky" width="184" height="76" aria-hidden="true"></canvas>
+<h1 aria-label="Wizza Engine"><svg viewBox="0 0 508 43" aria-hidden="true" focusable="false" fill="currentColor">
+<g transform="translate(9 2) skewX(-12)">
+<path d="M0 0H12L16 25 25 0H37L42 25 50 0H62L47 39H34L29 17 21 39H8Z M66 0H78V39H66Z"/>
+<path d="M83 0H126V8L102 30H126V39H82V31L106 9H83ZM131 0H174V8L150 30H174V39H130V31L154 9H131Z"/>
+<path fill-rule="evenodd" d="M176 39 194 0H211L230 39H217L214 32H192L189 39ZM196 23H210L203 8Z"/>
+<g class="engine">
+<path d="M250 0H288V8H261V15H285V23H261V31H288V39H250Z M293 0H307L327 25V0H338V39H324L304 14V39H293Z"/>
+<path d="M353 0H387V9H357L354 12V27L357 30H377V24H366V16H388V39H352L343 30V9Z M393 0H404V39H393Z M410 0H424L444 25V0H455V39H441L421 14V39H410Z M461 0H499V8H472V15H496V23H472V31H499V39H461Z"/>
+</g></g></svg></h1>
+</div>
+<div class="dock">
+<div class="composer">
+<textarea id="chatInput" rows="1" aria-label="Message" placeholder="Ask Wizza anything…" autofocus></textarea>
+<div class="controls">
+<button data-settings data-icon="settings" title="Chat settings"></button>
+<select hidden aria-label="Reasoning level" id="selThinking"><option value="off">Direct</option><option value="low">Think · Low</option><option value="high">Think · High</option><option value="xhigh">Think · Extra high</option></select>
+<button class="reason" id="reasonButton" data-icon="bolt" aria-haspopup="listbox" aria-controls="reasonMenu" aria-expanded="false"><span id="reasonName">Direct</span><i data-icon="down"></i></button>
+<div class="spacer"></div><span id="liveStreamState" role="status"></span><span id="liveSpeedReadout"></span>
+<button id="btnStopGen" class="hidden" data-icon="stop" title="Stop generation"></button>
+<button id="btnSend" data-icon="send" title="Send message"></button>
+</div></div>
+<div class="starters">
+<button class="starter-card" data-icon="api" data-prompt="Write a Python function that ">Write code</button>
+<button class="starter-card" data-icon="pen" data-prompt="Help me write a message to ">Draft text</button>
+<button class="starter-card" data-icon="bulb" data-prompt="Give me five original ideas for ">Brainstorm</button>
+<button class="starter-card" data-icon="doc" data-prompt="Summarize the following in key points:&#10;">Summarize</button>
+</div>
+</div>
+<div class="hint" data-icon="lock"><span id="privacy">Chats saved in this browser</span></div>
+</section>
+<section class="view-pane" id="view-xray"><div class="page">
+<button id="btnRefreshXray" class="action">Refresh</button><h1>Performance</h1><p><span id="localMonitor">Studio and API requests</span></p>
+<section class="modelCard" id="modelCard" aria-label="Model state">
+<div class="modelHead"><h3>Model state</h3><span id="phasePill" role="status">Connecting</span><span id="modelQueue"></span></div>
+<div class="modelHead"><strong id="stageLine">Waiting for data</strong><span id="stageDetail"></span></div>
+<div class="meter"><i id="stageProgress"></i></div>
+<div class="modelHead contextHead"><b id="ctxLabel">Context</b><span id="ctxCount"></span></div>
+<div class="meter context"><i id="ctxReuse"></i><i id="ctxInput"></i><i id="ctxOut"></i></div>
+<div class="legend"><span id="reuseCount">Reused</span><span id="newCount">New input</span><span id="outCount">Output</span><span id="kvCount"></span></div>
+<div id="pressure" hidden></div>
+</section>
+<div class="signals">
+<div><span id="prefillLabel">Prefill</span><b id="prefillRate">–</b><small id="prefillHint"></small></div>
+<div><span id="rateLabel">Decode</span><b id="liveRate">–</b><small id="rateHint"></small></div>
+<div><span>First token</span><b id="firstToken">–</b><small>Last request</small></div>
+<div><span>VRAM free</span><b id="memoryFree">–</b><small id="memoryHint"></small></div>
+<div><span>GPU load</span><b id="gpuLoad">–</b><small id="gpuHint"></small></div>
+<div><span title="System-wide CPU usage">CPU load</span><b id="cpuLoad">–</b><small id="cpuHint"></small></div>
+</div>
+<div class="charts"><div><h3>Prefill speed <small id="prefillWindow"></small></h3><canvas id="chartPrefill" width="900" height="196"></canvas></div>
+<div><h3>Decode speed <small>Last minute</small></h3><canvas id="chartDecode" width="900" height="196"></canvas></div>
+<div><h3>GPU load <small>VRAM in gray</small></h3><canvas id="chartGpu" width="900" height="196"></canvas></div></div>
+<h3>Recent requests <small>Local API</small></h3>
+<div class="compare-table recorded activity"><table><thead><tr><th>Started</th><th>Result</th><th>Input</th><th>Reused</th><th title="New input tokens per second">Prefill</th><th>Output</th><th title="Engine queue and prompt processing included. Reasoning tokens count.">First token</th><th title="Output tokens per second">Decode</th><th>Total</th></tr></thead><tbody id="requestRows"></tbody></table></div>
+<p class="note">Prefill and decode are in tok/s. Prefill excludes reused tokens. First token includes queue time, prompt processing and the first reasoning token when thinking is on.</p>
+<h3>Engine statistics <small>Since load</small></h3>
+<div class="kpis">
+<div>Peak decode<b><span id="xrPeakTps">–</span> tok/s</b>Last <span id="xrLastTps"></span> · Median <span id="xrMedTps"></span></div>
+<div>Last prefill<b><span id="xrPrefillTps">–</span> tok/s</b>Peak <span id="xrPeakPrefill"></span> tok/s</div>
+<div>Draft acceptance<b id="xrDraftPct">—</b><span id="xrDraftScope">Unavailable</span><span id="xrDraftCounts" hidden> · <span id="xrDraftAcc"></span> of <span id="xrDraftOff"></span> drafts</span></div>
+<div>Last expert cache hit<b><span id="xrHitPct">–</span>%</b><span id="xrSlots"></span> slots · Initial <span id="xrCacheGib"></span> GiB</div>
+</div>
+<h3>Model layers</h3><p id="xrKernelLine"></p><div id="layerMatrixGrid"></div>
+<h3>Engine log <small>Wizza HyperCore v2.0 · Native Engine</small></h3><pre id="xrayLogConsole">Waiting for telemetry…</pre></div></section>
+<section class="view-pane" id="view-arch"><div class="page"><h1>Architecture</h1><p>Qwen4-35B-A3B · HyperCore v2.0 Multi-Series NVIDIA Inference Pipeline (10-Pillar Stack)</p><div id="archAutoTuneCard" class="box" hidden></div><div id="archPillarsGrid"></div></div></section>
+<section class="view-pane" id="view-bench"><div class="page">
+<button id="btnRunQuickBench" class="action">Run benchmark</button><h1>Benchmark</h1><p id="benchStatusTag">Test the local engine with two writing prompts and a code task.</p>
+<div id="comparison" hidden>
+<h3>HyperCore v2.0 Architecture Milestones <small>18 Dec 2026 · RTX 4070 SUPER</small></h3>
+<div class="compare-table"><table><thead><tr><th>Profile</th><th>Decode</th><th>First token</th><th>Avg. suite time</th></tr></thead><tbody id="compareBody"></tbody></table></div>
+<p>5-task multilingual + code suite (256 tokens/task, RTX 4070 SUPER 12 GB + Ryzen 9 7900 Zen4 AVX-512) with identical unmodified target model weights.</p>
+<h3>Real-world task velocity <small>Wizza HyperCore v2.0 · Adaptive Hybrid Auto-Drafter</small></h3>
+<div class="compare-table recorded"><table><thead><tr><th>Task</th><th>Throughput</th><th>Engine Path</th><th>Accuracy</th></tr></thead><tbody><tr><td>16K Long-Context Prefill</td><td>5,332 tok/s (3.08 s)</td><td>Single-Chunk + GDN-TC</td><td>100% Needle Recall</td></tr><tr><td>Strict JSON Generation</td><td>369.4 tok/s</td><td>DFlash2 Q4</td><td>100% Valid Schema</td></tr><tr><td>Multi-step Word Math</td><td>307.8 tok/s</td><td>DFlash2 Q4</td><td>Exact (18:10)</td></tr><tr><td>Python Algorithm + Unit Tests</td><td>283.2 tok/s</td><td>DFlash2 Q4</td><td>5/5 Tests Passed</td></tr><tr><td>Multilingual &amp; Non-Latin Chat</td><td>102–124 tok/s</td><td>HyperMTP Auto</td><td>100% Fluent</td></tr></tbody></table></div>
+<p>Adaptive script-aware routing automatically dispatches multilingual &amp; non-Latin prompts to HyperMTP and Code/JSON/Math/Latin workloads to DFlash2 Q4 with exact rejection sampling.</p>
+</div>
+<h3>Latest local test</h3><div id="benchComparisonBars"></div>
+<h3>Requests <small id="benchTimestamp"></small></h3><div id="benchRunsTable">No measurements yet</div>
+</div></section>
+<section class="view-pane" id="view-api"><div class="page"><button id="btnTestOpenAiPing" class="action">Test connection</button><h1>API access</h1><p>OpenAI-compatible endpoint · <span id="endpointModeTag"></span></p>
+<div class="box"><h3>Base URL</h3><button id="btnCopyBaseUrl" class="small">Copy</button><code id="apiBaseUrlText"></code>
+<h3>Model ID</h3><button data-copy-target="apiModelIdText" class="small">Copy</button><code id="apiModelIdText"></code>
+<details id="aliasDetails" hidden><summary id="aliasSummary"></summary><p>These names route to the same local model. Compatible clients can use any of them.</p><div id="apiAliasesList"></div></details>
+<div class="api-buttons"><button id="changeModel" aria-haspopup="dialog" aria-controls="modelsMenu" aria-expanded="false" data-icon="cube">Switch model</button><button data-settings data-icon="settings">Edit connection</button></div></div>
+<pre id="apiPingOutput">Test the connection to check model access and generation.</pre>
+<details class="box" open><summary>Python</summary><button class="small" data-copy-el="snipPython">Copy</button><pre id="snipPython"></pre></details>
+<details class="box"><summary>Node.js</summary><button class="small" data-copy-el="snipNode">Copy</button><pre id="snipNode"></pre></details>
+<details class="box"><summary>cURL</summary><button class="small" data-copy-el="snipCurl">Copy</button><pre id="snipCurl"></pre></details>
+<details class="box"><summary>Editor setup</summary><button class="small" data-copy-el="snipIde">Copy</button><pre id="snipIde"></pre></details>
+</div></section>
+</main>
+</div>
+<dialog id="telemetryRail"><div class="dialog-title">Live telemetry<button data-close data-icon="close" title="Close"></button></div>
+<h1 id="hudTpsBadge">— tok/s</h1><p>Local engine activity</p>
+<div class="param">GPU memory<output id="hudVramText">—</output></div><div class="track"><i id="barVram"></i></div>
+<div class="param">GPU load<output id="hudGpuText">—</output></div><div class="track"><i id="barGpu"></i></div>
+<div class="param">Expert cache hits<output id="hudHitText">—</output></div><div class="track"><i id="barHit"></i></div>
+<div class="param">Draft acceptance<output id="hudDraftText">—</output></div><div class="track"><i id="barDraft"></i></div>
+<div class="param" title="System-wide CPU usage">CPU load<output id="hudCpuText">—</output></div><div class="track"><i id="barCpu"></i></div>
+<div class="param">System memory<output id="hudRamText">—</output></div><div class="track"><i id="barRam"></i></div>
+<div class="param">Context allocation<output id="hudKvText">—</output></div><div class="track"><i id="barKv"></i></div>
+</dialog>
+<dialog id="settings"><div class="dialog-title">Settings<button data-close data-icon="close" title="Close"></button></div>
+<div class="tabs"><button data-tab="gen" class="active">Generation</button><button data-tab="connect">Connection</button></div>
+<div id="gen"><label class="motion-setting">Animate the Wizza logo<input type="checkbox" id="animateLogo"></label><button class="small" id="btnResetSampling">Reset</button><h3>Sampling</h3><p id="samplingInfo"></p>
+<label><span class="param">Temperature<output id="valTemp"></output></span><input id="rngTemp" type="range" min="0" max="1.5" step="0.05"></label>
+<label><span class="param">Top P<output id="valTopP"></output></span><input id="rngTopP" type="range" min="0.05" max="1" step="0.05"></label>
+<label><span class="param">Top K<output id="valTopK"></output></span><input id="rngTopK" type="range" min="1" max="64" step="1"></label>
+<div class="sampling-row"><label>Max output tokens<input id="rngMaxTok" type="number" min="1" step="1" placeholder="Until done"></label><label>Seed<input id="cfgSeed" type="number" min="1" step="1" placeholder="Random"></label></div>
+<h3>System prompt</h3><div id="sysPresets"><button class="chip" data-preset="default">Default</button><button class="chip" data-preset="uncensored">Wizza</button><button class="chip" data-preset="coder">Code</button><button class="chip" data-preset="thai">Thai</button><button class="chip" data-preset="json">JSON</button></div>
+<textarea id="cfgSystemPrompt" placeholder="No additional instructions" rows="3" aria-label="System prompt"></textarea></div>
+<div id="connect" hidden><button class="small" id="btnResetBaseUrl">Use local</button><h3>OpenAI-compatible API</h3>
+<label>Base URL<input type="url" id="cfgBaseUrl"></label><label>Model ID<input id="cfgModel"></label><label>API key<input id="cfgApiKey" type="password" autocomplete="off" placeholder="Optional for local use"></label><p>Settings and chats are saved in this browser. An external endpoint receives the conversation when you send a message.</p></div>
+<button data-close class="done">Done</button></dialog>
+<div id="toastContainer" role="status"></div>
+<div popover class="picker" id="reasonMenu" role="listbox" aria-label="Reasoning level">
+<div class="picker-cap">Effort</div>
+</div>
+<div popover class="picker" id="modelsMenu" role="dialog" aria-label="Select chat model">
+<div class="picker-cap">Chat model<button id="rescan" data-icon="recent" title="Refresh models"></button></div>
+<input id="filterModels" type="search" placeholder="Search models" aria-label="Search models">
+<div id="modelRows" role="listbox" aria-label="Chat models"></div>
+<p id="modelNote" class="picker-note" role="status"></p>
+<div class="picker-actions"><button id="editEndpoint" data-icon="settings">Connection settings</button><button id="showPull" data-icon="download" aria-expanded="false" aria-controls="pullModel">Download</button></div>
+<form id="pullModel" hidden><input required autocomplete="off" aria-label="Ollama model name" placeholder="Ollama name, e.g. gemma3:1b" maxlength="160"><button type="submit">Download</button></form>
+<div id="pullNote" class="picker-note" role="status" hidden></div>
+</div>
+</body></html>

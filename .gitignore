@@ -1,0 +1,44 @@
+# Large model weights & packs (~37 GB — download separately, see README.md)
+models/
+
+# Prebuilt engine binary & CUDA 12 runtime DLLs (~1.24 GB — attached to GitHub Releases)
+bin/
+
+# Build artifacts & compiled objects
+native-v2/build/
+build/
+*.obj
+*.o
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.exe
+*.dll
+*.so
+*.dylib
+*.dmp
+
+# Runtime logs, caches & local backups
+logs/
+backups/
+cache/
+*.log
+benchmarks/*-20261218/
+
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Node dependencies (tools/chat-render)
+node_modules/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp

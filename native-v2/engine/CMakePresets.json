@@ -1,0 +1,32 @@
+{
+  "version": 5,
+  "cmakeMinimumRequired": { "major": 3, "minor": 24, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "wizza-nvidia-all",
+      "displayName": "Wizza Qwen4-35B-A3B NVIDIA Multi-Series (RTX 20 / 30 / 40 / 50 + A100 / H100)",
+      "description": "Fat NVIDIA CUDA release build for Qwen4-35B-A3B targeting sm_75, sm_80, sm_86, sm_89, sm_90, and sm_120 + PTX.",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CUDA_ARCHITECTURES": "75;80;86;89;90;120-real;120-virtual",
+        "CMAKE_CUDA_FLAGS": "--threads 6"
+      }
+    },
+    {
+      "name": "wizza-nvidia-ada",
+      "displayName": "Wizza Qwen4-35B-A3B RTX 40 Fast Build (sm_89)",
+      "description": "Fast single-architecture build for NVIDIA Ada Lovelace (sm_89).",
+      "inherits": "wizza-nvidia-all",
+      "cacheVariables": {
+        "CMAKE_CUDA_ARCHITECTURES": "89",
+        "CMAKE_CUDA_FLAGS": ""
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "wizza-nvidia-all", "configurePreset": "wizza-nvidia-all", "targets": ["wizza"], "jobs": 6 },
+    { "name": "wizza-nvidia-ada", "configurePreset": "wizza-nvidia-ada", "targets": ["wizza"], "jobs": 6 }
+  ]
+}

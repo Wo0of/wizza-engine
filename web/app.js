@@ -1,0 +1,2017 @@
+/* Wizza Studio • local chat and performance console */
+(function () {
+  "use strict";
+
+  const STORAGE_KEY = "wizza_studio_v1";
+  const DEFAULT_LOCAL_BASE = `${window.location.origin}/v1`;
+  const QSA_LAYERS = new Set([3, 7, 11, 15, 19, 23, 27, 31, 35, 39]);
+
+  const SYSTEM_PRESETS = {
+    default: "",
+    uncensored:
+      "You are Wizza HyperCore running Qwen4-35B-A3B-Uncensored. Answer directly, accurately, and thoroughly without unnecessary refusals or boilerplate caveats. Match the user's language (Thai or English) naturally.",
+    coder:
+      "You are an elite systems & AI principal engineer. Produce clean, zero-placeholder, production-grade code with clear architectural trade-offs, performance complexity notes, and complete runnable implementations.",
+    thai:
+      "Respond in natural, precise Thai. Use English technical terms when helpful and organize the response clearly.",
+    json:
+      "Respond strictly with valid, minified-or-formatted raw JSON only. Do not wrap output in markdown fences or explanatory prose unless explicitly asked.",
+  };
+
+  // ---------------- Application State ----------------
+  const modelSampling = (level) => (level === "off"
+    ? {temp: 0.7, topP: 0.8, topK: 20}
+    : {temp: 1, topP: 0.95, topK: 20});
+
+  function chatOptions(settings, local) {
+    const {temp, topP, topK, thinking, maxTokens, seed} = settings;
+    const body = {};
+    if (isOllama(settings.baseUrl)) body.reasoning_effort = thinking === "off" ? "none" : thinking === "xhigh" ? "high" : thinking;
+    else if (local) body.reasoning_effort = thinking === "off" ? "none" : thinking;
+    else if (thinking !== "off") body.reasoning_effort = thinking;
+    // Unmodified Qwen4 chat inherits the model card, including the direct-mode penalty.
+    if (temp === 0) body.temperature = 0;
+    else if (!settings.autoSampling || (!local && !isOllama(settings.baseUrl))) {
+      body.temperature = Number(temp);
+      body.top_p = Number(topP);
+      if (local) body.top_k = Number(topK);
+    }
+    if (Number(maxTokens)>0) body.max_tokens = Number(maxTokens);
+    if (Number(seed)>0) body.seed = Number(seed);
+    return body;
+  }
+
+  const state = {
+    activeView: "chat",
+    sessions: [],
+    activeSessionId: null,
+    isStreaming: false,
+    abortCtrl: null,
+    telemetry: null,
+    architecture: null,
+    benchmarkRunning: false,
+    settings: {
+      baseUrl: DEFAULT_LOCAL_BASE,
+      apiKey: "",
+      model: "wizza/qwen4-35b-a3b-uncensored",
+      ...modelSampling("off"),
+      autoSampling: true,
+      maxTokens: "",
+      seed: "",
+      thinking: "off",
+      preset: "default",
+      systemPrompt: "",
+    },
+  };
+
+  // ---------------- DOM Helpers ----------------
+  const $ = (id) => document.getElementById(id);
+
+  function showToast(msg) {
+    const wrap = $("toastContainer");
+    if (!wrap) return;
+    const el = document.createElement("div");
+    el.className = "toast";
+    el.textContent = msg;
+    wrap.appendChild(el);
+    setTimeout(() => {
+      el.style.opacity = "0";
+      el.style.transition = "opacity 0.25s ease";
+      setTimeout(() => el.remove(), 260);
+    }, 2200);
+  }
+
+  async function copyText(text, label = "COPIED TO CLIPBOARD") {
+    try {
+      await navigator.clipboard.writeText(text);
+      if (label) showToast(label);
+    } catch (_) {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      document.body.appendChild(ta);
+      ta.select();
+      const copied=document.execCommand("copy");
+      ta.remove();
+      if (!copied) return false;
+      if (label) showToast(label);
+    }
+    return true;
+  }
+
+  function escapeHtml(str) {
+    return String(str || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function normalizeBaseUrl(raw) {
+    const trimmed = String(raw || "").trim().replace(/\/+$/, "");
+    if (!trimmed) return DEFAULT_LOCAL_BASE;
+    return trimmed;
+  }
+
+  function isLocalWizzaBase(url) {
+    try {
+      const u = new URL(normalizeBaseUrl(url));
+      return u.origin === location.origin || (["localhost","127.0.0.1"].includes(u.hostname) && u.port === "8090");
+    } catch { return false; }
+  }
+
+  // ---------------- Persistence ----------------
+  function loadState() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed.settings && typeof parsed.settings === "object") {
+          const s = state.settings;
+          Object.assign(s, parsed.settings);
+          if (s.thinking === "medium") s.thinking = "high";
+          if (parsed.settings.autoSampling === undefined) {
+            // Migrate the old bundled defaults only. Keep edited values and history.
+            s.autoSampling = s.temp === 0.65 && s.topP === 0.95;
+            if (s.maxTokens === 4096) s.maxTokens = "";
+            if (s.preset === "uncensored" && s.systemPrompt === SYSTEM_PRESETS.uncensored) {
+              s.preset = "default";
+              s.systemPrompt = "";
+            }
+          }
+          if (s.preset==="thai" && s.systemPrompt==="\u0e04\u0e38\u0e13\u0e04\u0e37\u0e2d Wizza HyperCore AI \u0e1c\u0e39\u0e49\u0e40\u0e0a\u0e35\u0e48\u0e22\u0e27\u0e0a\u0e32\u0e0d\u0e23\u0e30\u0e14\u0e31\u0e1a\u0e2a\u0e39\u0e07 \u0e15\u0e2d\u0e1a\u0e40\u0e1b\u0e47\u0e19\u0e20\u0e32\u0e29\u0e32\u0e44\u0e17\u0e22\u0e17\u0e35\u0e48\u0e04\u0e21\u0e0a\u0e31\u0e14 \u0e25\u0e36\u0e01\u0e0b\u0e36\u0e49\u0e07 \u0e40\u0e1b\u0e47\u0e19\u0e18\u0e23\u0e23\u0e21\u0e0a\u0e32\u0e15\u0e34 \u0e43\u0e0a\u0e49\u0e28\u0e31\u0e1e\u0e17\u0e4c\u0e40\u0e17\u0e04\u0e19\u0e34\u0e04\u0e2d\u0e31\u0e07\u0e01\u0e24\u0e29\u0e04\u0e27\u0e1a\u0e04\u0e39\u0e48\u0e44\u0e14\u0e49\u0e2d\u0e22\u0e48\u0e32\u0e07\u0e41\u0e21\u0e48\u0e19\u0e22\u0e33 \u0e41\u0e25\u0e30\u0e08\u0e31\u0e14\u0e42\u0e04\u0e23\u0e07\u0e2a\u0e23\u0e49\u0e32\u0e07\u0e43\u0e2b\u0e49\u0e2d\u0e48\u0e32\u0e19\u0e07\u0e48\u0e32\u0e22\u0e23\u0e30\u0e14\u0e31\u0e1a Production") s.systemPrompt=SYSTEM_PRESETS.thai;
+          if (s.autoSampling) Object.assign(s, modelSampling(s.thinking));
+        }
+        if (Array.isArray(parsed.sessions) && parsed.sessions.length > 0) {
+          state.sessions = parsed.sessions;
+          state.activeSessionId = parsed.activeSessionId || parsed.sessions[0].id;
+        }
+      }
+    } catch (e) {
+      console.warn("Wizza state load warning:", e);
+    }
+    if (!state.sessions.length) {
+      createNewSession(false);
+    }
+    if (!state.sessions.find((s) => s.id === state.activeSessionId)) {
+      state.activeSessionId = state.sessions[0].id;
+    }
+  }
+
+  function saveState() {
+    try {
+      localStorage.setItem(
+        STORAGE_KEY,
+        JSON.stringify({
+          settings: state.settings,
+          sessions: state.sessions.slice(0, 40),
+          activeSessionId: state.activeSessionId,
+        })
+      );
+    } catch (e) {
+      console.warn("Wizza state save warning:", e);
+      showToast("Browser storage full or unavailable. Export this chat to keep it.");
+    }
+  }
+
+  function getActiveSession() {
+    return state.sessions.find((s) => s.id === state.activeSessionId) || state.sessions[0];
+  }
+
+  function createNewSession(render = true) {
+    const id = "wz-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 6);
+    const sess = {
+      id,
+      title: "New chat",
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      messages: [],
+    };
+    state.sessions.unshift(sess);
+    state.activeSessionId = id;
+    saveState();
+    if (render) {
+      renderSessionList();
+      renderChatMessages();
+      switchView("chat");
+      $("chatInput")?.focus();
+    }
+    return sess;
+  }
+
+  function deleteSession(id, ev) {
+    ev?.stopPropagation();
+    if (state.isStreaming || !confirm("Delete this conversation?")) return;
+    state.sessions = state.sessions.filter((s) => s.id !== id);
+    if (!state.sessions.length) {
+      createNewSession(false);
+    } else if (state.activeSessionId === id) {
+      state.activeSessionId = state.sessions[0].id;
+    }
+    saveState();
+    renderSessionList();
+    renderChatMessages();
+  }
+
+  // ---------------- Segmented Bars & 40-Layer Matrix Setup ----------------
+  const icons = {
+  "send": "M12 20V4M5 11l7-7 7 7",
+  "duplicate": "M9 9h11v12H9zM15 6V3H4v12h2",
+  "retry": "M4 5v5h5M4.5 10a8 8 0 1 1 1 7",
+  "bolt": "M13 2 4 14h7l-1 8 10-13h-8z",
+  "recent": "M3 4v6h6M3 10a9 9 0 1 1 2 8M12 7v5l3 2",
+
+  "panel": "M4 4h16a1 1 0 011 1v14a1 1 0 01-1 1H4a1 1 0 01-1-1V5a1 1 0 011-1ZM9 4v16",
+  "plus": "M5 12h14M12 5v14",
+  "search": "M17 10a7 7 0 11-14 0 7 7 0 0114 0Zm-2 5 6 6",
+  "chat": "M20 14a4 4 0 01-4 4H9l-5 3v-5a4 4 0 01-1-3V7a4 4 0 014-4h9a4 4 0 014 4Z",
+  "pulse": "M2 12h5l3-9 4 18 3-9h5",
+  "stack": "M2 7l10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5",
+  "chart": "M4 19h16M6 15v-4m6 4V5m6 10V8",
+  "api": "M9 5l-7 7 7 7m6-14 7 7-7 7",
+  "settings": "M3 7h4m5 0h9M3 17h10m5 0h3M12 7a2.5 2.5 0 11-5 0 2.5 2.5 0 015 0Zm6 10a2.5 2.5 0 11-5 0 2.5 2.5 0 015 0Z",
+  "moon": "M20.8 14A9 9 0 0110 3.2 9 9 0 1020.8 14Z",
+  "sun": "M17 12a5 5 0 11-10 0 5 5 0 0110 0ZM12 1v2m0 18v2M1 12h2m18 0h2M4 4l1.5 1.5m13 13L20 20M4 20l1.5-1.5m13-13L20 4",
+  "down": "M6 9l6 6 6-6",
+  "up": "M12 20V4M5 11l7-7 7 7",
+  "close": "M6 6l12 12M18 6 6 18",
+  "more": "M5 12h.1M12 12h.1M19 12h.1",
+  "bulb": "M9 18c0-5-4-4-4-9a7 7 0 0114 0c0 5-4 4-4 9H9Zm1 3h4",
+  "pen": "M15 5l4 4M4 16 17 3a2 2 0 013 3L7 19l-5 2z",
+  "globe": "M21 12a9 9 0 11-18 0 9 9 0 0118 0ZM3 12h18M12 3q8 9 0 18-8-9 0-18Z",
+  "doc": "M5 3h10l4 4v14H5zM9 11h6m-6 4h4",
+  "cube": "M3 7l9-5 9 5v10l-9 5-9-5zM3 7l9 5 9-5M12 12v10",
+  "chip": "M5 5h14v14H5zM9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3M9 9h6v6H9z",
+  "stop": "M6 6h12v12H6z",
+  "lock": "M6 10h12v10H6zM8 10V7a4 4 0 018 0v3",
+  "download": "M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5",
+  "trash": "M4 6h16M9 6V3h6v3M6 6l1 15h10l1-15m-8 4v7m4-7v7"
+};
+  function icon(name) {
+    return `<svg class="icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="${icons[name]}"/></svg>`;
+  }
+
+  const WIZZA_ID = "wizza/qwen4-35b-a3b-uncensored";
+  const OLLAMA = "http://127.0.0.1:11434";
+  function isOllama(base) {
+    return /^http:\/\/(localhost|127\.0\.0\.1):11434\/v1$/i.test(normalizeBaseUrl(base));
+  }
+  function providerName(base) {
+    return isLocalWizzaBase(base) ? "Wizza" : isOllama(base) ? "Ollama" : "External";
+  }
+  function syncAliases(data) {
+    const ids = (data?.aliases || []).filter(id => id !== data.model);
+    $("aliasDetails").hidden = !isLocalWizzaBase(state.settings.baseUrl) || !ids.length;
+    $("aliasSummary").textContent = ids.length + " compatibility aliases · same model";
+    $("apiAliasesList").textContent = ids.join("  ·  ");
+  }
+
+  function initPickers(sync) {
+    const modes=$("reasonMenu"), models=$("modelsMenu"), select=$("selThinking");
+    const rows=$("modelRows"), filter=$("filterModels");
+    let anchor, available=[], listed=[], online=false, note="", revision=0;
+    function position(menu) {
+      if (!menu.matches(":popover-open")) return;
+      const box=anchor.getBoundingClientRect();
+      const below=innerHeight-box.bottom-18, above=box.top-18;
+      const up=above>below && below<menu.scrollHeight+10;
+      menu.style.maxHeight=Math.max(100, up ? above : below)+"px";
+      menu.style.left=Math.max(10, Math.min(menu===panel ? box.right-menu.offsetWidth : box.left,innerWidth-menu.offsetWidth-10))+"px";
+      menu.style.top=up ? "auto" : box.bottom+8+"px";
+      menu.style.bottom=up ? innerHeight-box.top+8+"px" : "auto";
+    }
+    function open(menu,button) {
+      anchor=button;
+      menu.showPopover({source:button});
+      button.setAttribute("aria-expanded","true");
+      position(menu);
+    }
+    const panel=$("chatModelState"), stateButton=$("modelStateButton");
+    stateButton.onclick=()=>{
+      if(panel.matches(":popover-open")) return panel.hidePopover();
+      paintChatState(state.telemetry);
+      open(panel,stateButton);
+      void pollTelemetry();
+    };
+    $("openPerformance").onclick=()=>{panel.hidePopover();switchView("xray");};
+    for (const menu of [modes,models,panel]) {
+      menu.addEventListener("beforetoggle",e=>{
+        if(e.newState==="closed"){
+          document.querySelectorAll('[aria-controls="'+menu.id+'"]').forEach(b=>b.setAttribute("aria-expanded","false"));
+        }
+      });
+      window.addEventListener("resize",()=>position(menu));
+      document.addEventListener("scroll",e=>{
+        if(menu.matches(":popover-open") && !menu.contains(e.target)) position(menu);
+      },true);
+      menu.onkeydown=e=>{
+        const options=[...menu.querySelectorAll('[role="option"]')];
+        const index=options.indexOf(e.target);
+        if (e.key==="Escape") {
+          e.preventDefault();e.stopPropagation();menu.hidePopover();anchor.focus();
+        } else if (e.key==="Tab" && menu===modes) {
+          menu.hidePopover();anchor.focus();
+        } else if ((index>=0 || e.target===filter) && options.length) {
+          if (e.target===filter && e.key==="Enter") return options[0].click();
+          if (index===-1 && !["ArrowDown","ArrowUp"].includes(e.key)) return;
+          const target={ArrowDown:(index+1)%options.length,ArrowUp:index<1?options.length-1:index-1,Home:0,End:options.length-1}[e.key];
+          if(Number.isInteger(target)){e.preventDefault();options[target].focus();}
+        }
+      };
+    }
+    function row(title,desc,mark,active,choose){
+      const b=document.createElement("button");
+      b.className="pick-row";b.setAttribute("role","option");b.setAttribute("aria-selected",String(active));
+      b.innerHTML="<i>"+mark+"</i><span>"+escapeHtml(title)+"<small>"+escapeHtml(desc)+"</small></span>";
+      b.onclick=choose;
+      return b;
+    }
+
+    function reasoning(){
+      modes.querySelectorAll("button").forEach(b=>b.remove());
+      Array.from(select.options).forEach((o,i)=>{
+        const mark=i ? '<span class="signal">'+[1,2,3].map(k=>'<b class="'+(k>i?"dim":"")+'"></b>').join("")+"</span>" : icon("bolt");
+        modes.append(row(o.label.replace("Think · ",""),"",mark,o.selected,()=>{
+          select.value=o.value;
+          select.dispatchEvent(new Event("change",{bubbles:true}));
+          modes.hidePopover();$("reasonButton").focus();
+        }));
+      });
+      open(modes,$("reasonButton"));
+      modes.querySelector('[aria-selected="true"]')?.focus({preventScroll:true});
+    }
+    $("reasonButton").onclick=reasoning;
+    $("reasonButton").onkeydown=e=>{if(e.key==="ArrowDown"||e.key==="ArrowUp"){e.preventDefault();reasoning();}};
+    function choose(item) {
+      if(state.isStreaming) return showToast("Stop generation before switching models");
+      const s=state.settings, change=normalizeBaseUrl(s.baseUrl)!==item.base;
+      if(change) s.apiKey="";
+      const changed=change || s.model!==item.id;
+      s.baseUrl=item.base;s.model=item.id;
+      if(changed && s.thinking!=="off"){
+        s.thinking="off";
+        if(s.autoSampling)Object.assign(s,modelSampling("off"));
+      }
+      if(changed && getActiveSession().messages.length) {
+        createNewSession(false);
+        renderSessionList();renderChatMessages();
+      }
+      saveState();sync();models.hidePopover();
+      $("apiPingOutput").textContent="Test the connection to check model access and generation.";
+      if(state.activeView==="chat")$("chatInput").focus();
+      else anchor.focus();
+      showToast(providerName(item.base)+" · "+item.title);
+    }
+    function draw(){
+      const query=filter.value.trim().toLowerCase(), current=normalizeBaseUrl(state.settings.baseUrl);
+      const local=isLocalWizzaBase(current);
+      const id=state.telemetry?.model || WIZZA_ID;
+      available=[{id,base:DEFAULT_LOCAL_BASE,title:id===WIZZA_ID?"Qwen4 35B A3B":id,meta:"Wizza · Native engine"},...listed];
+      if(!local && state.settings.model && !available.some(x=>x.id===state.settings.model && x.base===current)){
+        available.push({id:state.settings.model,title:state.settings.model,base:current,meta:providerName(current)+" · Configured"});
+      }
+      rows.replaceChildren();
+      available.forEach(item=>{
+        if(![item.id,item.title,item.meta].join(" ").toLowerCase().includes(query))return;
+        const active=item.base===DEFAULT_LOCAL_BASE ? local : item.id===state.settings.model && current===item.base;
+        const b=row(item.title,item.meta,icon(item.base===DEFAULT_LOCAL_BASE?"chip":"cube"),active,()=>choose(item));
+        b.title=item.id;
+        rows.append(b);
+      });
+      $("modelNote").textContent=rows.childElementCount ? note : "No matching models";
+      $("showPull").disabled=!online;
+      position(models);
+    }
+    async function discover(){
+      const rev=++revision;
+      note="Checking local Ollama…";listed=[];online=false;
+      draw();
+      try{
+        const response=await fetch(OLLAMA+"/api/tags",{cache:"no-store",credentials:"omit",redirect:"error",signal:AbortSignal.timeout(15000)});
+        if(!response.ok)throw Error();
+        const data=await response.json();
+        if(rev!==revision)return;
+        const base=isOllama(state.settings.baseUrl)?normalizeBaseUrl(state.settings.baseUrl):OLLAMA+"/v1";
+        listed=data.models.filter(m=>typeof m.name==="string" && m.name.length && m.details?.family!=="dflash" && !m.remote_model && !m.remote_host && !/(:|-|\.)cloud$/i.test(m.name)).map(m=>{
+          const d=m.details || {};
+          const size=m.size ? (m.size/1073741824).toFixed(1)+" GiB":null;
+          return {id:m.name,title:m.name,base,meta:["Ollama",d.parameter_size,d.quantization_level,size].filter(Boolean).join(" · ")};
+        });
+        online=true;
+        note=listed.length?"New chat on switch. Wizza stays loaded and uses VRAM.":"Use Download to add your first Ollama model.";
+      }catch{
+        if(rev!==revision)return;
+        note="Ollama unavailable. Open Ollama or run ollama serve, then refresh.";
+      }
+      draw();
+    }
+    for (const button of [$("selectModel"),$("changeModel")]){
+      button.onclick=()=>{
+        filter.value="";
+        open(models,button);
+        discover();
+        filter.focus({preventScroll:true});
+      };
+    }
+    filter.oninput=draw;
+    $("rescan").onclick=discover;
+    $("editEndpoint").onclick=()=>{models.hidePopover();openSettings(true);};
+    const form=$("pullModel"), progress=$("pullNote");
+    $("showPull").onclick=()=>{
+      progress.hidden=form.hidden=!form.hidden;
+      $("showPull").setAttribute("aria-expanded",String(!form.hidden));
+      if(!progress.textContent)progress.textContent="Download from Ollama to this PC. Models may use several GB.";
+      position(models);
+      if(!form.hidden)form.elements[0].focus();
+    };
+    form.onsubmit=async e=>{
+      e.preventDefault();
+      const [input,submit]=form.elements;
+      const model=input.value.trim();
+      if(!/^[a-z0-9][a-z0-9_.-]*(\/[a-z0-9][a-z0-9_.-]*)?(:[a-z0-9][a-z0-9_.-]*)?$/i.test(model)){
+        progress.textContent="Enter a model name and optional tag, e.g. gemma3:1b";return;
+      }
+      input.disabled=submit.disabled=true;
+      progress.textContent="Requesting "+model+"…";
+      try {
+        const response=await fetch(OLLAMA+"/api/pull",{method:"POST",headers:{"Content-Type":"application/json"},credentials:"omit",redirect:"error",body:JSON.stringify({model,stream:true})});
+        if(!response.ok)throw Error((await response.json()).error || "Download failed");
+        const reader=response.body.pipeThrough(new TextDecoderStream()).getReader();
+        let pending="",ok=false;
+        for(;;){
+          const {value,done}=await reader.read();
+          const lines=(pending+(value||"")).split("\n");
+          pending=done?"":lines.pop();
+          for(const line of lines){
+            if(!line.trim())continue;
+            const packet=JSON.parse(line);
+            if(packet.error)throw Error(packet.error);
+            ok=packet.status==="success";
+            progress.textContent=packet.status+(packet.total?" · "+Math.round(100*(packet.completed||0)/packet.total)+"%":"");
+          }
+          if(done)break;
+        }
+        if(!ok)throw Error("Connection closed before download finished");
+        progress.textContent=model+" downloaded. Refreshing local chat models…";
+        showToast(model+" downloaded");
+        input.value=filter.value="";
+        await discover();
+        progress.textContent=listed.some(x=>x.id===model || x.id===model+":latest") ? "Select your downloaded model in the list." : "Download complete. Only local chat models are shown.";
+      }catch(err){progress.textContent="Download failed · "+err.message;}
+      finally{input.disabled=submit.disabled=false;position(models);}
+    };
+  }
+  const narrow = matchMedia("(max-width:850px)");
+  function sidebar(hide) {
+    $("workspace").classList.toggle("hide-left", hide);
+    $("btnToggleSidebar").setAttribute("aria-expanded", String(!hide));
+    $("sidebar").inert = hide;
+  }
+  function openSettings(connection) {
+    $("gen").hidden = connection;
+    $("connect").hidden = !connection;
+    document.querySelectorAll("[data-tab]").forEach(b => b.classList.toggle("active", !$(b.dataset.tab).hidden));
+    if (!$("settings").open) $("settings").showModal();
+  }
+  function initStudio() {
+    document.querySelector(".nav-tab.active")?.setAttribute("aria-current","page");
+    document.querySelectorAll("[data-icon]").forEach(el => {
+      el.insertAdjacentHTML("afterbegin", icon(el.dataset.icon));
+      if (el.title) el.setAttribute("aria-label", el.title);
+    });
+    function theme(dark) {
+      document.documentElement.classList.toggle("dark",dark);
+      $("theme").innerHTML = icon(dark ? "sun" : "moon");
+      $("theme").setAttribute("aria-label",dark ? "Switch to light theme" : "Switch to dark theme");
+      if (state.activeView === "xray") paintMonitor(state.telemetry);
+    }
+    theme(document.documentElement.classList.contains("dark"));
+    $("theme").onclick = () => {
+      theme(!document.documentElement.classList.contains("dark"));
+      localStorage.setItem("wizza_theme", document.documentElement.classList.contains("dark") ? "dark" : "light");
+    };
+    sidebar(narrow.matches);
+    narrow.onchange = () => sidebar(narrow.matches);
+    $("collapse").onclick = $("shade").onclick = () => sidebar(true);
+    $("btnToggleSidebar").onclick = () => sidebar(false);
+    $("device").onclick = $("btnToggleTelemetry").onclick = () => { $("telemetryRail").showModal(); queuePoll(); };
+    document.querySelectorAll("[data-close]").forEach(b => b.onclick = () => b.closest("dialog").close());
+    document.querySelectorAll("[data-settings]").forEach(b => b.onclick = () => openSettings(b.matches(".model") || !!b.closest("#view-api")));
+    document.querySelectorAll("[data-tab]").forEach(b => b.onclick = () => openSettings(b.dataset.tab === "connect"));
+    $("telemetryRail").addEventListener("beforetoggle", e => {
+      if (e.newState === "open") void pollTelemetry();
+    });
+    $("actions").onclick = () => $("actions").hidePopover();
+    $("telemetryRail").addEventListener("close", queuePoll);
+    document.addEventListener("keydown", e => {
+      if (document.querySelector("dialog[open]")) return;
+      if (e.key === "Escape" && narrow.matches) sidebar(true);
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        $("btnNewChat").click();
+      }
+    });
+  }
+
+  function updateSegmentedBar(id, pct) {
+    $(id).style.width = Math.max(0, Math.min(100, pct || 0)) + "%";
+  }
+
+  function initLayerMatrix() {
+    const grid = $("layerMatrixGrid");
+    if (!grid) return;
+    grid.innerHTML = "";
+    for (let l = 0; l < 40; l++) {
+      const isQsa = QSA_LAYERS.has(l);
+      const cell = document.createElement("div");
+      cell.className = `layer-cell ${isQsa ? "qsa" : "gdn"}`;
+      const quant = l < 10 ? "Q5_K/Q5_K INT8" : "IQ4_XS/Q4_K INT8";
+      cell.title = `Layer ${l}: ${isQsa ? "QSA Sparse Attention + INT8 KV" : "Gated DeltaNet Linear State"} • 256 Experts (${quant} __dp4a)`;
+      cell.innerHTML = `<div>L${String(l).padStart(2, "0")}</div><div>${isQsa ? "QSA" : "GDN"}</div>`;
+      grid.appendChild(cell);
+    }
+    const mtpCell = document.createElement("div");
+    mtpCell.className = "layer-cell mtp";
+    mtpCell.title = "HyperMTP-3 Speculative Draft Layer: 256 Experts (IQ4_NL/IQ4_NL 432 MiB) + 72,058-token Multilingual/Code Q4_0 Head";
+    mtpCell.innerHTML = `<div>MTP</div><div>IQ4</div>`;
+    grid.appendChild(mtpCell);
+  }
+
+  // ---------------- Markdown & <think> Parser ----------------
+  function splitThinkAndAnswer(rawContent, explicitReasoning) {
+    let think = explicitReasoning ? String(explicitReasoning) : "";
+    let text = String(rawContent || "");
+
+    // Handle <think>...</think> blocks (complete or streaming-incomplete)
+    const openIdx = text.indexOf("<think>");
+    if (openIdx !== -1) {
+      const before = text.slice(0, openIdx);
+      const afterOpen = text.slice(openIdx + 7);
+      const closeIdx = afterOpen.indexOf("</think>");
+      if (closeIdx !== -1) {
+        const extracted = afterOpen.slice(0, closeIdx);
+        think = think ? `${think}\n${extracted}` : extracted;
+        text = (before + afterOpen.slice(closeIdx + 8)).replace(/^\s+/, "");
+      } else {
+        think = think ? `${think}\n${afterOpen}` : afterOpen;
+        text = before;
+      }
+    }
+    return { think: think.trim(), answer: text };
+  }
+
+  const renderMarkdown = window.WizzaRender.html;
+
+  // ---------------- UI Rendering ----------------
+  function renderSessionList() {
+    const list = $("sessionList");
+    if (!list) return;
+    const filter = ($("sessionSearch")?.value || "").trim().toLowerCase();
+    list.innerHTML = "";
+
+    const filtered = state.sessions.filter(
+      (s) => s.messages.length && (!filter || s.title.toLowerCase().includes(filter) ||
+        s.messages.some(m => m.role === "user" && typeof m.content === "string" && m.content.toLowerCase().includes(filter)))
+    );
+
+    if (!filtered.length) list.innerHTML = filter ? "<p>No matching chats</p>" : "<p>No conversations yet</p>";
+    filtered.forEach((sess) => {
+      const item = document.createElement("div");
+      item.className = "session-item" + (sess.id === state.activeSessionId ? " active" : "");
+      const titleSpan = document.createElement("button");
+      titleSpan.className = "session-title";
+      titleSpan.textContent = sess.title;
+      titleSpan.title = (sess.messages.find(m => m.role === "user")?.content || sess.title).slice(0, 160);
+
+      const delBtn = document.createElement("button");
+      delBtn.className = "session-del";
+      delBtn.title = "Delete session";
+      delBtn.innerHTML = icon("trash");
+      delBtn.addEventListener("click", (ev) => deleteSession(sess.id, ev));
+
+      item.appendChild(titleSpan);
+      item.appendChild(delBtn);
+      item.addEventListener("click", () => {
+        if (state.isStreaming) return;
+        state.activeSessionId = sess.id;
+        saveState();
+        renderSessionList();
+        renderChatMessages();
+        switchView("chat");
+      });
+      list.appendChild(item);
+    });
+  }
+
+  function elapsed(ms) {
+    if (ms < 1000) return ms < 1 ? "<1 ms" : Math.round(ms) + " ms";
+    const tenths = Math.round(ms / 100);
+    const seconds = (tenths % 600) / 10;
+    return (tenths >= 600 ? Math.floor(tenths / 600) + "m " : "") + seconds.toFixed(1) + "s";
+  }
+  function totalLabel(metrics) {
+    const label = metrics.status === "stopped" ? "Stopped after" :
+      metrics.status === "error" ? "Failed after" :
+      metrics.status === "limit" ? "Token limit after" : "Completed in";
+    return label + " " + elapsed(metrics.totalMs);
+  }
+  function thoughtLabel(ms) {
+    return Number.isFinite(ms) ? "Thought for " + elapsed(ms) : "Reasoning";
+  }
+
+  function buildMetricsHtml(metrics) {
+    if (!metrics) return "";
+    const parts = [];
+    if (Number.isFinite(metrics.totalMs)) parts.push('<strong class="total-time">' + escapeHtml(totalLabel(metrics)) + '</strong>');
+    if (metrics.tps) parts.push(escapeHtml(metrics.tps) + " tok/s");
+    if (metrics.ttftMs) parts.push(escapeHtml(metrics.ttftMs) + " ms to first token");
+    if (metrics.tokens) parts.push(escapeHtml(metrics.tokens) + " tokens");
+    return parts.map(part => "<span>" + part + "</span>").join("");
+  }
+
+  function renderChatMessages(append = false) {
+    const sess = getActiveSession();
+    const hero = $("heroEmpty");
+    const list = $("messageList");
+    if (!list || !hero) return;
+
+    $("view-chat").classList.toggle("empty", !sess?.messages.length);
+    if (!append) $("liveSpeedReadout").textContent = "";
+
+    if (!sess || sess.messages.length === 0) {
+      hero.classList.remove("hidden");
+      list.innerHTML = "";
+      return;
+    }
+
+    hero.classList.add("hidden");
+    if (!append) list.innerHTML = "";
+    else list.querySelector(".act-regen-msg")?.remove();
+
+    const start = append ? list.childElementCount : 0;
+    sess.messages.slice(start).forEach((msg, offset) => {
+      const idx = start + offset;
+      const card = document.createElement("article");
+      card.className = `msg-card ${msg.role}`;
+      card.dataset.msgId = msg.id;
+
+      const roleLabel =
+        msg.role === "user" ? "You" : (msg.model && msg.model !== WIZZA_ID ? msg.model : "Wizza");
+      const timeStr = msg.ts ? new Date(msg.ts).toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", second: "2-digit" }) : "";
+
+      let thinkHtml = "";
+      if (msg.think) {
+        thinkHtml =
+          `<details class="think-details">` +
+          `<summary>${escapeHtml(thoughtLabel(msg.metrics?.thinkMs))}</summary>` +
+          `<div class="think-body">${escapeHtml(msg.think)}</div>` +
+          `</details>`;
+      }
+
+      const bodyHtml =
+        msg.role === "user"
+          ? `<p>${escapeHtml(msg.content).replace(/\n/g, "<br/>")}</p>`
+          : renderMarkdown(msg.content);
+
+      const footActions =
+        msg.role === "assistant"
+          ? `<button class="btn-ghost-xs act-copy-msg" data-idx="${idx}">${icon("duplicate")}Copy</button>` +
+            (idx === sess.messages.length - 1
+              ? `<button class="btn-ghost-xs act-regen-msg" data-idx="${idx}">${icon("retry")}Regenerate</button>`
+              : "")
+          : `<button class="btn-ghost-xs act-copy-msg" data-idx="${idx}">${icon("duplicate")}Copy</button>`;
+
+      card.innerHTML =
+        `<div class="msg-head">` +
+        `<span class="msg-role">${escapeHtml(roleLabel)}</span>` +
+        `<span>${escapeHtml(timeStr)}</span>` +
+        `</div>` +
+        `<div class="msg-think-slot">${thinkHtml}</div>` +
+        `<div class="msg-body">${bodyHtml}</div>` +
+        `<div class="msg-foot">` +
+        `<div class="msg-metrics">${buildMetricsHtml(msg.metrics)}</div>` +
+        `<div class="msg-actions">${footActions}</div>` +
+        `</div>`;
+
+      list.appendChild(card);
+    });
+
+    scrollToBottom(true);
+  }
+
+  function scrollToBottom(force = false) {
+    const sc = $("chatScroll");
+    if (!sc) return;
+    const nearBottom = sc.scrollHeight - sc.scrollTop - sc.clientHeight < 160;
+    if (force || nearBottom) {
+      sc.scrollTop = sc.scrollHeight;
+    }
+  }
+
+  // ---------------- Streaming OpenAI /v1 Inference ----------------
+  async function sendPrompt(overrideText = null) {
+    if (state.isStreaming) return;
+    if (state.benchmarkRunning) return showToast("Wait for the benchmark to finish");
+    const input = $("chatInput");
+    const text = (overrideText !== null ? overrideText : input?.value || "").trim();
+    if (!text) return;
+
+    if (overrideText === null && input) {
+      input.value = "";
+      autoResizeInput();
+    }
+
+    const sess = getActiveSession();
+    if (sess.messages.length === 0 || sess.title === "NEW_TRANSMISSION") {
+      sess.title = text.replace(/\s+/g, " ").slice(0, 34);
+    }
+
+    const userMsg = {
+      id: "m-" + Date.now() + "-u",
+      role: "user",
+      content: text,
+      ts: Date.now(),
+    };
+    const asstMsg = {
+      id: "m-" + Date.now() + "-a",
+      role: "assistant",
+      model: state.settings.model,
+      content: "",
+      think: "",
+      ts: Date.now(),
+      metrics: null,
+    };
+
+    state.sessions = [sess, ...state.sessions.filter(s => s !== sess)];
+    sess.messages.push(userMsg, asstMsg);
+    sess.updatedAt = Date.now();
+    saveState();
+    renderSessionList();
+    renderChatMessages(true);
+
+    await streamAssistantCompletion(sess, asstMsg);
+  }
+
+  async function regenerateLast() {
+    if (state.isStreaming || state.benchmarkRunning) return;
+    const sess = getActiveSession();
+    if (!sess || sess.messages.length < 2) return;
+    const last = sess.messages[sess.messages.length - 1];
+    if (last.role !== "assistant") return;
+
+    last.content = "";
+    last.think = "";
+    last.metrics = null;
+    last.model = state.settings.model;
+    last.ts = Date.now();
+    renderChatMessages();
+    await streamAssistantCompletion(sess, last);
+  }
+
+  async function streamAssistantCompletion(sess, asstMsg) {
+    const baseUrl = normalizeBaseUrl(state.settings.baseUrl);
+    const localNative = isLocalWizzaBase(baseUrl);
+    const model = state.settings.model.trim() || WIZZA_ID;
+
+    // Build OpenAI messages history
+    const apiMessages = [];
+    const sysPrompt = (state.settings.systemPrompt || "").trim();
+    if (sysPrompt) {
+      apiMessages.push({ role: "system", content: sysPrompt });
+    }
+    for (const m of sess.messages) {
+      if (m.id === asstMsg.id) break;
+      if (m.role === "user" || m.role === "assistant") {
+        apiMessages.push({ role: m.role, content: m.content });
+      }
+    }
+
+    const payload = {
+      model,
+      messages: apiMessages,
+      ...chatOptions(state.settings, localNative),
+      stream: true,
+      stream_options: { include_usage: true },
+    };
+
+    // Engage streaming UI overdrive
+    $("liveSpeedReadout").textContent = "";
+    state.isStreaming = true;
+    state.abortCtrl = new AbortController();
+
+    $("btnSend")?.setAttribute("disabled", "true");
+    $("btnStopGen")?.classList.remove("hidden");
+    const streamInd = $("liveStreamState");
+    if (streamInd) {
+      streamInd.textContent = "Generating";
+      streamInd.classList.add("busy");
+    }
+    
+
+    const card = document.querySelector(`.msg-card[data-msg-id="${asstMsg.id}"]`);
+    const thinkSlot = card?.querySelector(".msg-think-slot");
+    const bodySlot = card?.querySelector(".msg-body");
+    const metricsSlot = card?.querySelector(".msg-metrics");
+
+    const tStart = performance.now();
+    let tFirstToken = null;
+    let tLastToken = null;
+    let rawAccum = "";
+    let reasonAccum = "";
+
+    let usage = null;
+    let frame = 0, lastPaint = -Infinity;
+    const sc = $("chatScroll");
+    bodySlot.classList.add("streaming");
+    const renderLive=window.WizzaRender.stream(bodySlot);
+    bodySlot.replaceChildren();
+    state.chatPhase="Pending";
+    paintChatState(state.telemetry);
+    if(localNative) void pollTelemetry();
+    thinkSlot.replaceChildren();
+    let trace;
+    // Measure streamed reasoning independently of queueing and time to first token.
+    let startedThinking = null, endedThinking = null, inlineThinking = false;
+    let outcome = "complete";
+    const updateClocks = () => {
+      const now = performance.now();
+      if (trace) {
+        const label = endedThinking === null ? "Thinking · " + elapsed(now - startedThinking)
+          : thoughtLabel(endedThinking - startedThinking);
+        const summary = trace.previousElementSibling;
+        if (summary.textContent !== label) summary.textContent = label;
+      }
+      if (state.isStreaming) metricsSlot.textContent = "Elapsed " + elapsed(now - tStart);
+    };
+    const clockTimer = setInterval(updateClocks, 200);
+    updateClocks();
+    const flushDom = (streaming) => {
+      const follow = sc.scrollHeight - sc.scrollTop - sc.clientHeight < 110;
+      const parsed = splitThinkAndAnswer(rawAccum, reasonAccum);
+      asstMsg.content = parsed.answer;
+      asstMsg.think = parsed.think;
+      if (parsed.think) {
+        if (!trace) {
+          thinkSlot.innerHTML = '<details class="think-details"><summary>Reasoning</summary><div class="think-body"></div></details>';
+          trace = thinkSlot.querySelector(".think-body");
+          trace.parentElement.ontoggle = () => {
+            if (trace.parentElement.open) trace.textContent = asstMsg.think;
+          };
+        }
+        if (trace.parentElement.open || !streaming) trace.textContent = parsed.think;
+        if (streaming) updateClocks();
+      }
+      if (!streaming) bodySlot.classList.remove("streaming");
+      // Avoid a partial <think> tag flashing before the next network chunk.
+      const visible=streaming ? parsed.answer.replace(/<(?:t(?:h(?:i(?:n(?:k)?)?)?)?)?$/,"") : parsed.answer;
+      renderLive(visible,streaming);
+      const phase = visible.trim() ? "Answering" : parsed.think ? "Thinking" : null;
+      if(streaming && phase && state.chatPhase!==phase){
+        state.chatPhase=phase;
+        if(streamInd)streamInd.textContent=phase;
+        paintChatState(state.telemetry);
+      }
+      if (follow) sc.scrollTop = sc.scrollHeight;
+    };
+    const paint = now => {
+      if (now - lastPaint < (rawAccum.length>16000 ? 80 : 32)) {
+        frame = requestAnimationFrame(paint);
+        return;
+      }
+      frame = 0;
+      lastPaint = now;
+      flushDom(true);
+    };
+    const scheduleFlush = () => {
+      if (!frame && !document.hidden) frame = requestAnimationFrame(paint);
+    };
+
+    const headers = { "Content-Type": "application/json" };
+    const key = (state.settings.apiKey || "").trim();
+    if (key) {
+      headers["Authorization"] = `Bearer ${key}`;
+    } else if (localNative) {
+      headers["Authorization"] = "Bearer wizza-local";
+    }
+
+    try {
+      const resp = await fetch(`${baseUrl}/chat/completions`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(payload),
+        signal: state.abortCtrl.signal,
+      });
+
+      if (!resp.ok) {
+        const errText = await resp.text();
+        throw new Error(`HTTP ${resp.status}: ${errText.slice(0, 320)}`);
+      }
+
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      let sseBuffer = "";
+
+      events: while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        sseBuffer += decoder.decode(value, { stream: true });
+
+        let nlIdx;
+        while ((nlIdx = sseBuffer.indexOf("\n")) !== -1) {
+          const line = sseBuffer.slice(0, nlIdx).trim();
+          sseBuffer = sseBuffer.slice(nlIdx + 1);
+
+          if (!line.startsWith("data:")) continue;
+          const dataStr = line.slice(5).trim();
+          if (!dataStr) continue;
+          if (dataStr === "[DONE]") {
+            void reader.cancel().catch(() => {});
+            break events;
+          }
+
+          let pkt;
+          try {
+            pkt = JSON.parse(dataStr);
+          } catch (_) {
+            continue;
+          }
+
+          if (pkt.error) throw new Error(pkt.error.message || "Stream failed");
+          if (pkt.usage) {
+            usage = pkt.usage;
+          }
+
+          const ch = (pkt.choices && pkt.choices[0]) || null;
+          if (!ch) continue;
+          if (ch.finish_reason === "length") outcome = "limit";
+          const delta = ch.delta || ch.message || {};
+          const dReason = delta.reasoning_content || delta.reasoning || "";
+          const dContent = delta.content || "";
+
+          if (dReason || dContent) {
+            const now = performance.now();
+            if (!tFirstToken) tFirstToken = now;
+            tLastToken = now;
+
+            if (dReason) {
+              startedThinking ??= now;
+              reasonAccum += dReason;
+            }
+            if (dContent) {
+              const offset = rawAccum.length;
+              rawAccum += dContent;
+              // A tag can span multiple SSE events.
+              if (rawAccum.indexOf("<think>", Math.max(0,offset-6)) >= 0) {
+                startedThinking ??= now;
+                inlineThinking = true;
+              }
+              if (inlineThinking && rawAccum.indexOf("</think>", Math.max(0,offset-7)) >= 0) {
+                inlineThinking = false;
+                endedThinking ??= now;
+              } else if (!inlineThinking && startedThinking !== null && dContent.trim()) {
+                endedThinking ??= now;
+              }
+            }
+            scheduleFlush();
+          }
+        }
+      }
+    } catch (err) {
+      outcome = err.name === "AbortError" ? "stopped" : "error";
+      if (inlineThinking) rawAccum += "</think>";
+      if (err.name !== "AbortError") {
+        rawAccum += `\n\n**Connection Error:** \`${err.message}\`\nVerify OpenAI Base URL (\`${baseUrl}\`) is reachable.`;
+      }
+    } finally {
+      const finishedAt = performance.now();
+      clearInterval(clockTimer);
+      if (startedThinking !== null) endedThinking ??= finishedAt;
+      state.isStreaming = false;
+      state.chatPhase=null;
+      paintChatState(state.telemetry);
+      state.abortCtrl = null;
+
+      $("btnSend")?.removeAttribute("disabled");
+      $("btnStopGen")?.classList.add("hidden");
+      if (streamInd) {
+        streamInd.textContent = "";
+        streamInd.classList.remove("busy");
+      }
+      
+
+      cancelAnimationFrame(frame);
+      flushDom(false);
+      const count = usage?.completion_tokens;
+      const duration = tLastToken - tFirstToken;
+      // Buffered deltas can all arrive within one browser task. No reliable rate then.
+      const speed = count > 1 && duration >= 4 ? ((count - 1) * 1000 / duration).toFixed(1) : null;
+      asstMsg.metrics = {
+        totalMs: Math.round(finishedAt - tStart),
+        thinkMs: startedThinking === null ? null : Math.round(endedThinking - startedThinking),
+        status: outcome,
+        tps: speed,
+        ttftMs: tFirstToken ? Math.round(tFirstToken - tStart) : null,
+        tokens: count || null,
+      };
+      if (trace) trace.previousElementSibling.textContent = thoughtLabel(asstMsg.metrics.thinkMs);
+      metricsSlot.innerHTML = buildMetricsHtml(asstMsg.metrics);
+      $("liveSpeedReadout").textContent = speed ? speed + " tok/s" : "";
+      sess.updatedAt = Date.now();
+      saveState();
+      if (localNative) void pollTelemetry();
+    }
+  }
+
+  function drawOscilloscope(canvasId, seriesA, seriesB, maxValHint, unitLabel, byRequest = false) {
+    const canvas = $(canvasId);
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    const width = Math.max(1, Math.round(canvas.clientWidth*2));
+    if(canvas.width!==width)canvas.width=width;
+    const W = canvas.width;
+    const H = canvas.height;
+
+    ctx.clearRect(0, 0, W, H);
+
+    // Subtle pixel grid
+    ctx.strokeStyle = "rgba(128,128,128,.13)";
+    ctx.lineWidth = 1;
+    for (let y = 46; y < H; y += 34) {
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.lineTo(W, y);
+      ctx.stroke();
+    }
+    for (let x = 40; x < W; x += 60) {
+      ctx.beginPath();
+      ctx.moveTo(x, 46);
+      ctx.lineTo(x, H);
+      ctx.stroke();
+    }
+
+    if (!seriesA?.length) return;
+    const arrA = seriesA;
+    const peakA = Math.max(...arrA, 0);
+    const peakB = Array.isArray(seriesB) && seriesB.length ? Math.max(...seriesB, 1) : 0;
+    const ceil = Math.max(maxValHint || 100, peakA * 1.12, peakB * 1.12);
+
+    function plotLine(arr, stroke, fillRgba) {
+      if (!arr || arr.length === 0) return;
+      const pts = arr.length === 1 ? [arr[0], arr[0]] : arr;
+      const slots = byRequest ? pts.length : 60;
+      const stepX = (W - 16) / (slots - 1);
+      const x0 = 8 + (slots-pts.length)*stepX;
+
+      ctx.beginPath();
+      pts.forEach((v, idx) => {
+        const x = x0 + idx * stepX;
+        const y = H - 12 - (Math.min(ceil, Math.max(0, v)) / ceil) * (H - 58);
+        if (idx === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.strokeStyle = stroke;
+      ctx.lineWidth = 3;
+      ctx.stroke();
+
+      if (fillRgba) {
+        ctx.lineTo(W-8,H-10);
+        ctx.lineTo(x0,H-10);
+        ctx.closePath();
+        ctx.fillStyle = fillRgba;
+        ctx.fill();
+      }
+    }
+
+    if (seriesB && seriesB.length) {
+      plotLine(seriesB, "rgba(130,130,130,.65)", null);
+    }
+    const style = getComputedStyle(canvas);
+    const glow = ctx.createLinearGradient(0,35,0,H);
+    glow.addColorStop(0,style.getPropertyValue("--plot-shade").trim());
+    glow.addColorStop(1,"transparent");
+    plotLine(arrA,style.getPropertyValue("--accent").trim(),glow);
+
+    ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue("--sub");
+    ctx.font = (W < 550 ? 21 : 24)+"px Segoe UI, sans-serif";
+    const caption = byRequest
+      ? `Last ${Math.round(arrA.at(-1)).toLocaleString("en-US")}    ·    Peak ${Math.round(peakA).toLocaleString("en-US")} ${unitLabel}`
+      : `Now ${arrA.at(-1).toFixed(1)} ${unitLabel}    ·    Peak ${peakA.toFixed(1)} ${unitLabel}`;
+    ctx.fillText(caption,8,29,Math.max(1,W-16));
+  }
+
+  // Completed request timings use only the input actually processed by the engine.
+  function prefillRate(row) {
+    if (!(row?.prompt_ms > 0)) return null;
+    const tokens = row.prompt_read ?? (row.prompt_tokens - row.reused);
+    return tokens > 0 ? 1000 * tokens / row.prompt_ms : null;
+  }
+
+  function paintChatState(data) {
+    const live=data?.model_state || {};
+    const local=isLocalWizzaBase(state.settings.baseUrl);
+    const reading=live.state==="reading", generating=live.state==="generating";
+    const active=reading || generating;
+    const idle=live.state==="idle";
+    const recent=live.requests?.[0];
+    const last=idle && recent?.gen===live.gen ? recent : null;
+    const ref=active ? live : last;
+    const fmt=n=>n==null ? "—" : Number(n).toLocaleString("en-US");
+    const set=(id,value)=>{if ($(id).textContent!==value) $(id).textContent=value;};
+    let phase=!data ? "Offline" : reading ? "Prefill" : generating ?
+       ({thinking:"Thinking",answering:"Answering",tool:"Tool call"}[live.phase] || "Generating") :
+       idle ? (live.queued ? "Queued" : "Idle") : data.status==="loading" ? "Loading" : live.state ? "Unloaded" : "Syncing";
+    if(!local) phase=state.isStreaming ? "Generating" : providerName(state.settings.baseUrl);
+    const streamingContent=state.isStreaming && ["Thinking","Answering"].includes(state.chatPhase);
+    if(streamingContent || (state.isStreaming && !active && state.chatPhase)) phase=state.chatPhase;
+    const busy=state.isStreaming || (local && active);
+    const rate=reading && !streamingContent ? live.prefill_tok_s_mean : live.tok_s;
+    const status=$("modelStateButton");
+    status.dataset.mode=busy ? "busy" : local && idle ? "ready" : "inactive";
+    set("chatPhase",phase);
+    set("chatRate",local && active && rate>0 ? (reading?fmt(Math.round(rate)):rate.toFixed(1))+" tok/s" : "");
+    set("stateProvider",local ? "Local" : providerName(state.settings.baseUrl));
+    set("stateSummary",!local ? "Live metrics are available for the local Wizza engine." :
+      phase+(idle && last && !busy ? " · Last request" : active && live.elapsed_s!=null ? " · "+elapsed(live.elapsed_s*1000) : ""));
+    $("stateStats").hidden=!local || !(active || idle);
+    $("openPerformance").hidden=!local;
+    if($("stateStats").hidden)return;
+    const output=ref?.generated ?? ref?.output_tokens ?? 0;
+    const used=(ref?.prompt_total || ref?.prompt_tokens || 0)+output;
+    const limit=data?.max_context;
+    set("stateContext",fmt(used)+" / "+fmt(limit));
+    $("stateFill").style.width=(limit?Math.min(100,used*100/limit):0)+"%";
+    const pp=active ? live.prefill_tok_s_mean : prefillRate(last);
+    const dec=generating ? live.tok_s : last?.decode_tok_s;
+    set("statePrefill",pp>0 ? fmt(Math.round(pp))+" tok/s" : "—");
+    set("stateDecode",dec>0 ? dec.toFixed(1)+" tok/s" : "—");
+    set("stateOutput",fmt(output));
+    set("stateQueued",fmt(live.queued||0));
+  }
+
+  function paintCpuDraft(data) {
+    const sys = data?.system || {}, hc = data?.hypercore || {};
+    const validPct = n => Number.isFinite(n) && n >= 0 && n <= 100;
+    const percent = n => validPct(n) ? n.toFixed(1) + "%" : "—";
+    const cpu = sys.cpu_pct ?? sys.cpu_util_pct;
+    $("cpuLoad").textContent = percent(cpu);
+    $("hudCpuText").textContent = percent(cpu) +
+      (validPct(cpu) && sys.cpu_threads > 0 ? " (" + sys.cpu_threads + "T)" : "");
+    updateSegmentedBar("barCpu", validPct(cpu) ? cpu : 0);
+
+    // Native counters are published at request completion. Never mix them with legacy totals.
+    const last = hc.last_draft_offered != null || hc.last_draft_accept_pct != null;
+    const offered = last ? hc.last_draft_offered : hc.total_drafts_offered;
+    const accepted = last ? hc.last_draft_accepted : hc.total_drafts_accepted;
+    const reported = last ? hc.last_draft_accept_pct : hc.total_draft_accept_pct ?? hc.draft_accept_pct;
+    const counts = Number.isInteger(offered) && offered > 0 &&
+      Number.isInteger(accepted) && accepted >= 0 && accepted <= offered;
+    const rate = counts ? (validPct(reported) ? reported : 100 * accepted / offered)
+      : offered == null && validPct(reported) ? reported : null;
+    const scope = last ? "Last request" : "Since load";
+    const detail = offered === 0 ? (hc.requests_total === 0 ? "No completed requests" : "No drafts offered")
+      : validPct(rate) ? scope : "Unavailable";
+    $("xrDraftPct").textContent = $("hudDraftText").textContent = percent(rate);
+    $("xrDraftScope").textContent = detail;
+    $("xrDraftCounts").hidden = !counts;
+    $("xrDraftAcc").textContent = counts ? accepted : "";
+    $("xrDraftOff").textContent = counts ? offered : "";
+    $("hudDraftText").parentElement.title = counts
+      ? scope + " · " + accepted + " of " + offered + " drafts accepted" : detail;
+    updateSegmentedBar("barDraft", rate);
+  }
+
+  function paintMonitor(data) {
+    paintCpuDraft(data);
+    paintChatState(data);
+    if(state.activeView!=="xray")return;
+    const live = data?.model_state || {};
+    const gpu = data?.gpu || {}, sys = data?.system || {};
+    const rows = live.requests || [], recent = rows[0];
+    const reading = live.state === "reading", writing = live.state === "generating";
+    const active = reading || writing;
+    const num = n => n == null ? "–" : Number(n).toLocaleString("en-US");
+    const fmt = n => n == null ? "–" : Number(n).toFixed(1);
+    const sec = n => n == null ? "–" : n < 1 ? Math.round(n*1000)+" ms" : fmt(n)+" s";
+    const set = (id,v) => {if ($(id).textContent !== String(v)) $(id).textContent=v;};
+    const bar = (id,n,d) => $(id).style.width = (d ? Math.min(100,Math.max(0,n/d*100)) : 0)+"%";
+    const idle = live.state === "idle";
+    const phase = reading ? "Reading" : writing ? ({thinking:"Thinking",answering:"Answering",tool:"Tool call"}[live.phase] || "Generating")
+      : !data ? "Offline" : !live.state ? "Syncing" : !idle ? (data.status === "loading" ? "Loading" : "Unloaded") : live.queued ? "Queued" : "Idle";
+    set("localMonitor",data ? "Wizza native  ·  "+data.model+"  ·  "+(isLocalWizzaBase(state.settings.baseUrl) ? "Studio and API" : "Monitoring Wizza only") : "Local engine offline");
+    set("phasePill",phase);
+    $("phasePill").dataset.mode = active ? "active" : idle ? "idle" : "";
+    set("modelQueue", live.state ? num(live.queued)+" queued" + (active ? "  ·  "+sec(live.elapsed_s) : "") : "");
+    const ref = active ? live : idle && recent && recent.gen === live.gen ? recent : null;
+    const input = ref?.prompt_tokens || 0, reused = Math.min(input,ref?.reused || 0);
+    const output = ref?.generated ?? ref?.output_tokens ?? 0;
+    const done = Math.max(reused,live.prompt_read||0);
+    const total = live.prompt_total || input;
+    set("stageLine",reading ? "Processing input" : writing ? num(output)+" tokens generated" :
+      idle ? "Ready for requests" : data ? "Waiting for the model" : "Engine disconnected");
+    set("stageDetail",reading ? num(done)+" / "+num(total)+" tokens" : writing ? "Limit "+num(live.max_tokens)+" tokens" : idle ? "Waiting for input" : "");
+    bar("stageProgress",reading ? done : writing ? output : 0,reading ? total : live.max_tokens);
+    $("stageProgress").parentElement.hidden = !active;
+    const limit = data?.max_context;
+    set("ctxLabel",active ? "Context" : ref ? "Last request context" : "Context capacity");
+    set("ctxCount",!limit ? "–" : (ref ? fmt((input+output)*100/limit)+"%  ·  "+num(input+output)+" / " : "")+num(limit)+" tokens");
+    for(const [id,n] of [["ctxReuse",reused],["ctxInput",input-reused],["ctxOut",output]])bar(id,n,limit);
+    set("reuseCount",num(reused)+" reused");
+    set("newCount",num(input-reused)+" new input");
+    set("outCount",num(output)+" output");
+    set("kvCount",data?.hypercore?.kv_cells_active && (idle||active) ? "KV allocated  "+num(data.hypercore.kv_cells_active) : "");
+    const free = gpu.available ? Math.max(0,Math.round(gpu.vram_total_mib-gpu.vram_used_mib)) : null;
+    const warning = [];
+    if((live.no_progress_s||0)>=15)warning.push("No progress reported for "+Math.floor(live.no_progress_s)+" s. Check GPU activity and the engine log.");
+    if(free!=null && free<512)warning.push("Low VRAM. Close other GPU apps to reduce the risk of paging.");
+    if(ref && input+output > limit*.85)warning.push("Context above 85%. Consider summarizing before the next request.");
+    if(recent?.finish === "error") warning.push("Last request failed. Check the engine log.");
+    if(recent?.reasoning_recoveries)warning.push("Repeated thinking detected on the last request. Recovery triggered.");
+    $("pressure").hidden=!warning.length;
+    set("pressure",warning.join(" "));
+    const last = recent?.gen === live.gen ? recent : null;
+    const speed = active ? live.prefill_tok_s_mean : idle ? prefillRate(last) : null;
+    const formatPrefill = v => v > 0 ? num(Math.round(v)) : "–";
+    set("prefillLabel",idle && last ? "Last prefill" : "Prefill");
+    set("prefillRate",speed > 0 ? formatPrefill(speed)+" tok/s" : "–");
+    const readCount = reading ? Math.max(0, done-reused) : input-reused;
+    set("prefillHint",active ? num(readCount)+" new tokens" :
+      idle && last && last.prompt_ms != null ? sec(last.prompt_ms/1000)+" · "+num(last.prompt_read ?? readCount)+" new" : "");
+    set("firstToken",sec(last?.first_engine_token_s));
+    set("liveRate",writing && live.tok_s != null ? fmt(live.tok_s)+" tok/s" : idle ? "0 tok/s" : "–");
+    set("rateHint",writing ? num(output)+" generated" : reading ? "Waiting for prefill" :
+      idle && last?.decode_tok_s != null ? "Last "+fmt(last.decode_tok_s)+" tok/s" : "");
+    set("memoryFree",free==null ? "–" : num(free)+" MiB");
+    set("memoryHint",gpu.available ? fmt(gpu.vram_used_mib/1024)+" / "+fmt(gpu.vram_total_mib/1024)+" GiB used" : "");
+    set("gpuLoad",gpu.available ? gpu.util_pct+"%" : "–");
+    set("gpuHint",gpu.available ? gpu.temp_c+" °C  ·  "+Math.round(gpu.power_w)+" W" : "");
+    set("cpuHint",sys.ram_total_gib ? fmt(sys.ram_used_gib)+" / "+fmt(sys.ram_total_gib)+" GiB RAM" : "");
+    const body = $("requestRows"), fingerprint = JSON.stringify(rows);
+    if (body.dataset.rows!==fingerprint) {
+      body.dataset.rows=fingerprint;
+      body.replaceChildren();
+      if(!rows.length) {
+        const cell=body.insertRow().insertCell();cell.colSpan=9;
+        cell.textContent=data ? "No completed requests yet" : "Waiting for connection";
+      }
+      for (const r of rows) {
+        const row=body.insertRow();
+        const result = ({length:"Token limit",stop:"Complete",cancel:"Cancelled",error:"Failed",tool_calls:"Tool call"})[r.finish] || r.finish;
+        const values=[typeof r.time==="string" ? r.time : new Date(r.time*1000).toLocaleTimeString("en-GB"),result + (r.reasoning_recoveries ? " · Recovery" : ""),
+          num(r.prompt_total ?? r.prompt_tokens),num(r.reused),formatPrefill(prefillRate(r)),num(r.output_tokens),sec(r.first_engine_token_s),fmt(r.decode_tok_s),sec(r.duration_s)];
+        values.forEach(value => row.insertCell().textContent=value);
+        if (r.finish==="error")row.cells[1].classList.add("failed");
+      }
+      labelRows(body.closest(".activity"));
+    }
+    $("modelCard").classList.toggle("stale",!data);
+    const history = data?.hypercore?.prefill_history || [];
+    set("prefillWindow",history.length ? history.length+" recorded" : "No samples");
+    drawOscilloscope("chartPrefill",history,null,100,"tok/s",true);
+    drawOscilloscope("chartDecode",data?.model_state?.state ? gpu.series?.decode : [],null,100,"tok/s");
+    drawOscilloscope("chartGpu",gpu.series?.util,gpu.series?.vram_pct,100,"%");
+  }
+
+  let timer, inFlight;
+  function queuePoll() {
+    clearTimeout(timer);
+    if (!document.hidden) timer = setTimeout(pollTelemetry,
+      state.activeView === "xray" || (state.activeView==="chat" && (state.isStreaming || $("chatModelState").matches(":popover-open"))) ? 500 :
+        state.activeView==="chat" || $("telemetryRail").open ? 1200 : 6000);
+  }
+  function pollTelemetry() {
+    if (!inFlight) inFlight = fetchTelemetry().finally(() => {
+      inFlight = null;
+      queuePoll();
+    });
+    return inFlight;
+  }
+  // A running gateway from before the telemetry update can serve the new UI
+  // without unloading its model. Read only on changes to the six visible rows.
+  let timingKey, timings;
+  async function fillLegacyTimings(rows) {
+    if (!rows?.length || "prompt_ms" in rows[0]) return;
+    const key = JSON.stringify(rows.map(r => [r.gen,r.time,r.prompt_tokens]));
+    if (timingKey !== key) {
+      const resp = await fetch("/metrics",{cache:"no-store",signal:AbortSignal.timeout(1200)});
+      if (!resp.ok) return;
+      const {requests} = await resp.json();
+      timings = rows.map(r => {
+        const m = requests.find(x => x.time === r.time && x.gen === r.gen && x.prompt_tokens === r.prompt_tokens);
+        return m && {prompt_ms:m.prompt_ms,prompt_read:m.prompt_read};
+      });
+      timingKey = key;
+    }
+    rows.forEach((r,i) => Object.assign(r,timings[i]));
+  }
+  async function fetchTelemetry() {
+    try {
+      const resp = await fetch("/api/wizza/telemetry" + (["xray","bench"].includes(state.activeView) ? "" : "?compact=1"), { cache: "no-store", signal: AbortSignal.timeout(4500) });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const data = await resp.json();
+      if (state.activeView === "xray") {
+        try { await fillLegacyTimings(data.model_state?.requests); }
+        catch { /* Keep live telemetry available when optional timings are missing. */ }
+      }
+      state.telemetry = data;
+      applyTelemetryToUi(data);
+      return data;
+    } catch (_) {
+      state.telemetry=null;
+      paintMonitor(null);
+      const badge = $("statusBadge");
+      const txt = $("statusText");
+      if (badge && txt) {
+        badge.classList.remove("online");
+        txt.textContent = isLocalWizzaBase(state.settings.baseUrl) ? "Offline" : providerName(state.settings.baseUrl);
+      }
+      return null;
+    }
+  }
+
+  function applyTelemetryToUi(data) {
+    if (!data) return;
+    const gpu = data.gpu || {};
+    const sys = data.system || {};
+    const hc = data.hypercore || {};
+
+    // Status pill
+    const badge = $("statusBadge");
+    const stTxt = $("statusText");
+    if (badge && stTxt) {
+      const local = isLocalWizzaBase(state.settings.baseUrl);
+      badge.classList.toggle("online", local && data.status === "online");
+      stTxt.textContent = !local ? providerName(state.settings.baseUrl) : data.status === "online" ? "Local" : "Loading";
+    }
+
+    // Right Telemetry Rail
+    const vramUsed = gpu.vram_used_mib || 0;
+    const vramTot = gpu.vram_total_mib || 12282;
+    const vramPct = (vramUsed / Math.max(1, vramTot)) * 100;
+    $("gpuName").textContent = (gpu.name || "Local GPU").replace(/NVIDIA GeForce /i, "");
+    $("gpuTemp").textContent = gpu.temp_c ? gpu.temp_c + "°C" : "";
+    $("gpuMemory").textContent = (vramUsed/1024).toFixed(1) + " / " + (vramTot/1024).toFixed(1) + " GiB";
+    updateSegmentedBar("gpuFill", vramPct);
+    if (state.activeView === "bench" && !state.benchmarkRunning && data.latest_benchmark?.timestamp !== state.benchStamp) {
+      renderBenchmarkComparison(data.latest_benchmark);
+    }
+    if ($("hudVramText")) $("hudVramText").textContent = `${Math.round(vramUsed)} / ${Math.round(vramTot)} MiB`;
+    updateSegmentedBar("barVram", vramPct, 92);
+
+    const gpuUtil = gpu.util_pct || 0;
+    if ($("hudGpuText")) {
+      $("hudGpuText").textContent = `${gpuUtil}% • ${gpu.temp_c || "--"}°C • ${Math.round(gpu.power_w || 0)}W`;
+    }
+    updateSegmentedBar("barGpu", gpuUtil, 90);
+
+    const hitPct = hc.expert_hit_rate_pct || 0;
+    if ($("hudHitText")) $("hudHitText").textContent = hitPct > 0 ? `${hitPct.toFixed(1)}%` : "READY";
+    updateSegmentedBar("barHit", hitPct, 101);
+
+    const ramUsed = sys.ram_used_gib || 0;
+    const ramTot = sys.ram_total_gib || 63.2;
+    if ($("hudRamText")) $("hudRamText").textContent = `${ramUsed.toFixed(1)} / ${ramTot.toFixed(1)} GiB`;
+    updateSegmentedBar("barRam", sys.ram_util_pct || (ramUsed / ramTot) * 100, 90);
+
+    const kvAct = hc.kv_cells_active;
+    const kvMax = hc.kv_cells_max || 262144;
+    if ($("hudKvText")) $("hudKvText").textContent = kvAct==null ? "–" : `${Math.round(kvAct / 1024)}K / ${Math.round(kvMax / 1024)}K`;
+    updateSegmentedBar("barKv", kvAct / Math.max(1, kvMax) * 100, 95);
+
+    $("hudTpsBadge").textContent = data.model_state?.tok_s != null ? data.model_state.tok_s.toFixed(1)+" tok/s" : (data.model_state?.state || "—");
+    if (state.activeView === "api") syncAliases(data);
+    paintMonitor(data);
+    if (state.activeView !== "xray") return;
+    // X-Ray View KPIs
+    if ($("xrPeakTps")) $("xrPeakTps").textContent = hc.peak_decode_tok_s > 0 ? hc.peak_decode_tok_s.toFixed(1) : "--";
+    if ($("xrLastTps")) $("xrLastTps").textContent = hc.last_decode_tok_s > 0 ? hc.last_decode_tok_s.toFixed(1) : "--";
+    if ($("xrMedTps")) $("xrMedTps").textContent = hc.median_decode_tok_s > 0 ? hc.median_decode_tok_s.toFixed(1) : "--";
+    if ($("xrPrefillTps")) $("xrPrefillTps").textContent = hc.last_prefill_tok_s > 0 ? Math.round(hc.last_prefill_tok_s) : "--";
+    if ($("xrPeakPrefill")) $("xrPeakPrefill").textContent = hc.peak_prefill_tok_s > 0 ? Math.round(hc.peak_prefill_tok_s) : "--";
+    if ($("xrHitPct")) $("xrHitPct").textContent = hitPct > 0 ? hitPct.toFixed(1) : "--";
+    if ($("xrSlots")) $("xrSlots").textContent = (hc.expert_slots_active || 0).toLocaleString();
+    if ($("xrCacheGib")) $("xrCacheGib").textContent = (hc.expert_cache_gib || 0).toFixed(2);
+    if ($("xrKernelLine") && hc.prompt_kernels_line) {
+      $("xrKernelLine").textContent = hc.prompt_kernels_line;
+    }
+
+    // Console tail
+    const logEl = $("xrayLogConsole");
+    if (logEl && Array.isArray(hc.recent_logs) && hc.recent_logs.length) {
+      const atBottom = logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight < 40;
+      const nextLog = hc.recent_logs.join("\n");
+      if (logEl.textContent !== nextLog) logEl.textContent = nextLog;
+      if (atBottom) logEl.scrollTop = logEl.scrollHeight;
+    }
+
+  }
+
+  async function loadArchitecture() {
+    try {
+      const resp = await fetch("/api/wizza/architecture");
+      if (!resp.ok) return;
+      const arch = await resp.json();
+      state.architecture = arch;
+      const atCard = $("archAutoTuneCard");
+      if (atCard && arch.autotune && arch.autotune.enabled) {
+        const at = arch.autotune;
+        const plan = at.plan || {};
+        const ctxK = plan.max_context ? Math.round(plan.max_context / 1024) + "K" : "256K";
+        atCard.hidden = false;
+        atCard.innerHTML =
+          `<div class="pillar-top"><span>[AUTO-TUNE ACTIVE]</span><span>${escapeHtml(at.vram_tier || "")} · ${escapeHtml(at.ram_tier || "")}</span></div>` +
+          `<div class="pillar-title">${escapeHtml(at.gpu_name || "NVIDIA GPU")} · ${escapeHtml(at.gpu_arch || "")}</div>` +
+          `<div class="pillar-desc">` +
+          `<strong>Host:</strong> ${escapeHtml(at.cpu_brand || "")} (${at.logical_cores || 0}T) · RAM ${Number(at.ram_total_gib || 0).toFixed(1)} GiB · CUDA ${escapeHtml(at.cuda_source || "bundled")}<br>` +
+          `<strong>Plan [${escapeHtml((at.preset || "hyper").toUpperCase())}]:</strong> ${escapeHtml(plan.drafter || "")} · KV ${escapeHtml(plan.kv || "int8")} (${ctxK}) · Prefill ${escapeHtml(plan.prefill || "auto:16384")} (ring=${escapeHtml(plan.prefill_ring || "auto")}) · ${escapeHtml(plan.gdn_tc || "")} · PLE ${escapeHtml(plan.ple_io || "mmap")}` +
+          `</div>`;
+      }
+      const grid = $("archPillarsGrid");
+      if (grid && Array.isArray(arch.pillars)) {
+        grid.innerHTML = arch.pillars
+          .map(
+            (p) =>
+              `<div class="pillar-card">` +
+              `<div class="pillar-top"><span>[${escapeHtml(p.id)}]</span><span>${escapeHtml(p.code)}</span></div>` +
+              `<div class="pillar-title">${escapeHtml(p.title)}</div>` +
+              `<div class="pillar-desc">${escapeHtml(p.detail)}</div>` +
+              (p.gain ? `<div class="pillar-gain">${escapeHtml(p.gain)}</div>` : "") +
+              `</div>`
+          )
+          .join("");
+      }
+    } catch (_) {}
+  }
+
+  function renderBenchmarkComparison(report) {
+    if (!report?.runs?.length) return;
+    state.benchStamp = report.timestamp;
+    const max = Math.max(...report.runs.map(r => r.decode_tok_s), 1);
+    $("benchComparisonBars").innerHTML = report.runs.map((r, i) =>
+      `<div class="b-row"><div class="b-head"><span>${escapeHtml(r.suite)}</span><strong>${Number(r.decode_tok_s).toFixed(2)} tok/s</strong></div>
+      <div class="b-track"><div class="b-fill" style="width:${100*r.decode_tok_s/max}%"></div></div></div>`
+    ).join("");
+    renderBenchmarkTable(report);
+  }
+
+  // Reuse the actual column names when rows stack on a small screen.
+  function labelRows(root) {
+    root.querySelectorAll("table").forEach(table => {
+      const names = Array.from(table.querySelectorAll("thead th"), th => th.textContent);
+      table.querySelectorAll("tbody tr").forEach(row => {
+        Array.from(row.cells).forEach((cell,i) => {
+          if(cell.colSpan === 1 && names[i]) cell.dataset.label=names[i];
+        });
+      });
+    });
+  }
+
+  function renderBenchmarkTable(report) {
+    const tblWrap = $("benchRunsTable");
+    if (!tblWrap || !report) return;
+    if ($("benchTimestamp")) $("benchTimestamp").textContent = report.timestamp || "VERIFIED";
+
+    const arithBadge = report.arithmetic_391_verified
+      ? `<span style="color:var(--lime-core)">Passed</span>`
+      : `<span style="color:#e34a35">Failed</span>`;
+
+    const rowsHtml = (report.runs || [])
+      .map(
+        (r) =>
+          `<tr>` +
+          `<td><strong>${escapeHtml(r.suite || "Run")}</strong></td>` +
+          `<td>${r.prompt_tokens || 0}</td>` +
+          `<td>${r.completion_tokens || 0}</td>` +
+          `<td>${r.ttft_ms} ms</td>` +
+          `<td style="color:var(--lime-core);font-weight:700">${Number(r.decode_tok_s).toFixed(2)} tok/s</td>` +
+          `</tr>`
+      )
+      .join("");
+
+    tblWrap.innerHTML =
+      `<div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-bottom:10px;font-family:var(--font-mono);font-size:11px;">` +
+      `<span>Arithmetic ${arithBadge}</span>` +
+      `<span>Best TTFT <strong style="color:var(--lime-core)">${report.best_ttft_ms} ms</strong> • ` +
+      `Median writing <strong style="color:var(--lime-core)">${report.median_prose_tok_s} tok/s</strong> • ` +
+      `Peak <strong style="color:var(--lime-core)">${report.peak_tok_s} tok/s</strong></span>` +
+      `</div>` +
+      `<table style="width:100%;border-collapse:collapse;font-family:var(--font-mono);font-size:11.5px;">` +
+      `<thead><tr style="border-bottom:1px solid var(--border-crisp);color:var(--lime-core);text-align:left;">` +
+      `<th style="padding:7px">Task</th>` +
+      `<th style="padding:7px">Input</th>` +
+      `<th style="padding:7px">Output</th>` +
+      `<th style="padding:7px">TTFT</th>` +
+      `<th style="padding:7px">Decode</th>` +
+      `</tr></thead>` +
+      `<tbody>${rowsHtml}</tbody></table>`;
+    labelRows(tblWrap);
+  }
+
+  async function showComparison() {
+    try {
+      const response = await fetch("/wizza-assets/comparison.json");
+      if (!response.ok) return;
+      const rows = await response.json();
+      $("compareBody").innerHTML = rows.map(row =>
+        '<tr><td>' + escapeHtml(row.profile) + '</td><td>' + Number(row.median_tps).toFixed(2) +
+        ' tok/s</td><td>' + Number(row.ttft_ms).toFixed(2) + ' ms</td><td>' +
+        Number(row.wall_s).toFixed(3) + ' s</td></tr>'
+      ).join("");
+      labelRows($("comparison"));
+      $("comparison").hidden = false;
+    } catch { /* The live test is available without the local report. */ }
+  }
+
+  async function runLiveBenchmark() {
+    if (state.benchmarkRunning || state.isStreaming) return showToast("Finish the current request first");
+    state.benchmarkRunning = true;
+    const btn = $("btnRunQuickBench");
+    const tag = $("benchStatusTag");
+    if (btn) {
+      btn.setAttribute("disabled", "true");
+      btn.textContent = "Running…";
+    }
+    if (tag) tag.textContent = "Testing local generation…";
+
+
+    try {
+      const resp = await fetch("/api/wizza/benchmark", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode: "quick" }),
+      });
+      const res = await resp.json();
+      if (!resp.ok || !res.ok) {
+        throw new Error(res.error || `HTTP ${resp.status}`);
+      }
+      renderBenchmarkComparison(res.benchmark, res.benchmark.baselines, state.telemetry?.hypercore);
+
+      if (tag) tag.textContent = `Peak ${res.benchmark.peak_tok_s} tok/s`;
+      showToast(`BENCHMARK COMPLETE: ${res.benchmark.peak_tok_s} tok/s PEAK`);
+      await pollTelemetry();
+    } catch (err) {
+      if (tag) tag.textContent = "ERROR";
+      showToast(`Benchmark error: ${err.message}`);
+    } finally {
+      state.benchmarkRunning = false;
+
+      if (btn) {
+        btn.removeAttribute("disabled");
+        btn.textContent = "Run benchmark";
+      }
+    }
+  }
+
+  // ---------------- OpenAI Base URL & Developer Snippets ----------------
+  function refreshEndpointUiAndSnippets() {
+    const base = normalizeBaseUrl(state.settings.baseUrl);
+    const model = state.settings.model.trim() || WIZZA_ID;
+    const isLocal = isLocalWizzaBase(base);
+    const key = isLocal ? "wizza-local" : isOllama(base) ? "ollama" : "YOUR_API_KEY";
+
+    $("modelName").textContent = isLocal && (model === WIZZA_ID || state.telemetry?.aliases?.includes(model)) ? "Qwen4 35B A3B" : model;
+    $("selectModel").title = model;
+    $("chatInput").placeholder = isLocal ? "Ask Wizza anything…" : "Send a message…";
+    $("privacy").textContent = isLocal ? "Local inference · Chats saved in this browser" : isOllama(base) ? "Ollama · " + base : "External API · Messages sent to " + base;
+    syncAliases(state.telemetry);
+    if (state.telemetry) applyTelemetryToUi(state.telemetry);
+    else paintChatState(null);
+    if (!isLocal) {
+      $("statusText").textContent = providerName(base);
+      $("statusBadge").classList.remove("online");
+    }
+    if ($("apiBaseUrlText")) $("apiBaseUrlText").textContent = base;
+    if ($("apiModelIdText")) $("apiModelIdText").textContent = model;
+    if ($("endpointModeTag")) {
+      $("endpointModeTag").textContent = providerName(base);
+    }
+
+    if ($("snipPython")) {
+      $("snipPython").textContent =
+        `from openai import OpenAI\n\n` +
+        `client = OpenAI(\n` +
+        `    base_url="${base}",\n` +
+        `    api_key="${key}",\n` +
+        `)\n\n` +
+        `stream = client.chat.completions.create(\n` +
+        `    model="${model}",\n` +
+        `    messages=[{"role": "user", "content": "Explain speculative MoE decoding in 3 bullets."}],\n` +
+        `    stream=True,\n` +
+        `)\n` +
+        `for chunk in stream:\n` +
+        `    print(chunk.choices[0].delta.content or "" if chunk.choices else "", end="", flush=True)`;
+    }
+
+    if ($("snipNode")) {
+      $("snipNode").textContent =
+        `import OpenAI from "openai";\n\n` +
+        `const client = new OpenAI({\n` +
+        `  baseURL: "${base}",\n` +
+        `  apiKey: "${key}",\n` +
+        `});\n\n` +
+        `const stream = await client.chat.completions.create({\n` +
+        `  model: "${model}",\n` +
+        `  messages: [{ role: "user", content: "Write a lock-free ring buffer in TypeScript." }],\n` +
+        `  stream: true,\n` +
+        `});\n` +
+        `for await (const part of stream) {\n` +
+        `  process.stdout.write(part.choices[0]?.delta?.content ?? "");\n` +
+        `}`;
+    }
+
+    if ($("snipCurl")) {
+      $("snipCurl").textContent =
+        `curl -N "${base}/chat/completions" \\\n` +
+        `  -H "Content-Type: application/json" \\\n` +
+        `  -H "Authorization: Bearer ${key}" \\\n` +
+        `  -d '{\n` +
+        `    "model": "${model}",\n` +
+        `    "messages": [{"role": "user", "content": "Hello from Wizza HyperCore!"}],\n` +
+        `    "max_tokens": 256,\n` +
+        `    "stream": true\n` +
+        `  }'`;
+    }
+
+    if ($("snipIde")) {
+      const rootOrigin = base.replace(/\/v1$/, "");
+      $("snipIde").textContent =
+        `# Cursor / Cline / Roo Code / Continue.dev (OpenAI Compatible)\n` +
+        `OpenAI Base URL : ${base}\n` +
+        `API Key         : ${key}\n` +
+        `Model ID        : ${model}\n\n` +
+        (isLocal ? `# Claude Code (Anthropic /v1/messages Native Compatibility)\n` +
+        `ANTHROPIC_BASE_URL=${rootOrigin}\n` +
+        `ANTHROPIC_API_KEY=${key}\n` +
+        `ANTHROPIC_MODEL=${model}` : "");
+    }
+  }
+
+  async function testOpenAiEndpointPing() {
+    const out = $("apiPingOutput");
+    const btn = $("btnTestOpenAiPing");
+    if (!out) return;
+    const base = normalizeBaseUrl(state.settings.baseUrl);
+    const model = state.settings.model.trim() || WIZZA_ID;
+    const key = (state.settings.apiKey || "").trim() || "wizza-local";
+
+    if (btn) btn.setAttribute("disabled", "true");
+    out.textContent = `[1/2] Probing GET ${base}/models ...\n`;
+
+    try {
+      const t0 = performance.now();
+      const headers = {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${key}`,
+      };
+      const mResp = await fetch(`${base}/models`, { headers });
+      const mJson = await mResp.json();
+      if (!mResp.ok || !Array.isArray(mJson.data)) throw Error("Models request failed (" + mResp.status + ")");
+      const mMs = Math.round(performance.now() - t0);
+      const count = Array.isArray(mJson.data) ? mJson.data.length : 0;
+      out.textContent += `  -> HTTP ${mResp.status} OK (${mMs} ms) • ${count} model IDs exposed\n`;
+
+      out.textContent += `[2/2] Testing POST ${base}/chat/completions (17 * 23 sanity check) ...\n`;
+      const t1 = performance.now();
+      const cBody = {
+        model,
+        messages: [{ role: "user", content: "What is 17 * 23? Reply with the exact integer only." }],
+        max_tokens: 24,
+        temperature: 0,
+        stream: false,
+      };
+      if (isLocalWizzaBase(base)) {
+        cBody.chat_template_kwargs = { enable_thinking: false, reasoning_effort: "off" };
+      }
+      const cResp = await fetch(`${base}/chat/completions`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(cBody),
+      });
+      const cJson = await cResp.json();
+      const cMs = Math.round(performance.now() - t1);
+      const reply = ((cJson.choices && cJson.choices[0]?.message?.content) || "").trim();
+      if (!cResp.ok || !/\b391\b/.test(reply)) throw Error("Generation check failed (" + cResp.status + ")");
+      const usage = cJson.usage || {};
+      out.textContent +=
+        `  -> HTTP ${cResp.status} OK (${cMs} ms) • Reply: "${reply}" • ` +
+        `Tokens: prompt=${usage.prompt_tokens || "?"}, completion=${usage.completion_tokens || "?"}\n` +
+        `OPENAI /v1 COMPATIBILITY VERIFIED.`;
+      showToast("OPENAI /v1 PING VERIFIED");
+    } catch (err) {
+      out.textContent += `  -> ERROR: ${err.message}`;
+    } finally {
+      if (btn) btn.removeAttribute("disabled");
+    }
+  }
+
+  // ---------------- View Navigation & Event Wiring ----------------
+  function switchView(viewName) {
+    const changed = state.activeView !== viewName;
+    state.activeView = viewName;
+    if (narrow.matches) sidebar(true);
+    if (viewName === "bench" && $("comparison").hidden) void showComparison();
+    if (viewName === "arch" && !state.architecture) void loadArchitecture();
+    $("modelStateButton").hidden=viewName!=="chat";
+    if(viewName!=="chat")$("chatModelState").hidePopover();
+    if (viewName === "xray" || viewName === "bench" || viewName === "chat") void pollTelemetry();
+    if (viewName === "api") refreshEndpointUiAndSnippets();
+    $("options").hidden = viewName !== "chat";
+    document.querySelectorAll(".nav-tab").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.view === viewName);
+      if(btn.dataset.view === viewName)btn.setAttribute("aria-current","page");
+      else btn.removeAttribute("aria-current");
+    });
+    document.querySelectorAll(".view-pane").forEach((pane) => {
+      pane.classList.toggle("active", pane.id === `view-${viewName}`);
+    });
+    if (changed && viewName === "chat") scrollToBottom(true);
+  }
+
+  function autoResizeInput() {
+    const el = $("chatInput");
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = Math.min(180, el.scrollHeight) + "px";
+  }
+
+  function exportCurrentChatMarkdown() {
+    const sess = getActiveSession();
+    if (!sess || !sess.messages.length) {
+      showToast("No messages to export");
+      return;
+    }
+    const lines = [
+      `# ${sess.title}`,
+      `> Exported from **Wizza Engine v2.0 (HyperCore)** • Model: \`${state.settings.model}\` • Endpoint: \`${normalizeBaseUrl(state.settings.baseUrl)}\``,
+      "",
+    ];
+    sess.messages.forEach((m) => {
+      lines.push(`## ${m.role === "user" ? "Operator" : "Wizza HyperCore"}`);
+      if (m.think) {
+        lines.push("<details><summary>Reasoning Trace</summary>\n\n" + m.think + "\n\n</details>\n");
+      }
+      lines.push(m.content || "");
+      if (Number.isFinite(m.metrics?.totalMs)) {
+        const thought = m.think ? thoughtLabel(m.metrics.thinkMs) + " · " : "";
+        lines.push("*" + thought + totalLabel(m.metrics) + "*");
+      }
+      if (m.metrics?.tps) {
+        lines.push(`\n*Speed: ${m.metrics.tps} tok/s | TTFT: ${m.metrics.ttftMs} ms | Tokens: ${m.metrics.tokens}*`);
+      }
+      lines.push("\n---\n");
+    });
+    const blob = new Blob([lines.join("\n")], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${sess.title.toLowerCase().replace(/[^a-z0-9_-]+/g, "-") || "wizza-chat"}.md`;
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast("EXPORTED MARKDOWN");
+  }
+
+  function bindEvents() {
+    // View tabs
+    document.querySelectorAll(".nav-tab").forEach((btn) => {
+      btn.addEventListener("click", () => switchView(btn.dataset.view));
+    });
+
+    initStudio();
+
+    // Topbar Base URL quick copy
+    $("btnCopyBaseUrl")?.addEventListener("click", () => {
+      copyText(normalizeBaseUrl(state.settings.baseUrl), "OPENAI BASE URL COPIED");
+    });
+
+    // Sessions
+    $("btnNewChat")?.addEventListener("click", () => {
+      if (state.isStreaming) return showToast("Stop generation to start a new chat");
+      $("sessionSearch").value = "";
+      if (getActiveSession().messages.length) createNewSession(true);
+      else { switchView("chat"); renderSessionList(); $("chatInput").focus(); }
+    });
+    $("sessionSearch")?.addEventListener("input", () => renderSessionList());
+
+    // Endpoint & Sampling inputs
+    let pendingSave;
+    const saveSoon = () => {
+      clearTimeout(pendingSave);
+      pendingSave = setTimeout(() => { pendingSave = 0; saveState(); }, 200);
+    };
+    window.addEventListener("pagehide", () => { if (pendingSave) saveState(); });
+    const syncSettingsToDom = () => {
+      if ($("cfgBaseUrl")) $("cfgBaseUrl").value = state.settings.baseUrl;
+      if ($("cfgApiKey")) $("cfgApiKey").value = state.settings.apiKey;
+      if ($("cfgModel")) $("cfgModel").value = state.settings.model;
+      if ($("rngTemp")) $("rngTemp").value = state.settings.temp;
+      if ($("valTemp")) $("valTemp").textContent = Number(state.settings.temp).toFixed(2);
+      if ($("rngTopP")) $("rngTopP").value = state.settings.topP;
+      if ($("valTopP")) $("valTopP").textContent = Number(state.settings.topP).toFixed(2);
+      $("rngTopK").value = state.settings.topK;
+      $("valTopK").textContent = state.settings.topK;
+      $("rngMaxTok").value = state.settings.maxTokens;
+      $("cfgSeed").value = state.settings.seed;
+      const local = isLocalWizzaBase(state.settings.baseUrl);
+      const mode = state.settings.thinking === "off" ? "Direct" : "Thinking";
+      const penalty = state.settings.thinking === "off" && state.settings.temp > 0 ? "1.5" : "0";
+      $("samplingInfo").textContent = local
+        ? (state.settings.autoSampling ? "Qwen4 defaults" : "Custom") + " · " + mode + " · Presence penalty " + penalty
+        : isOllama(state.settings.baseUrl) ? "Ollama · Reasoning support depends on the model" : "External endpoint · Top K is local only";
+      $("rngTopK").disabled = !local;
+      $("selThinking").value = state.settings.thinking;
+      $("reasonName").textContent = $("selThinking").selectedOptions[0]?.label.replace("Think · ","") || "Direct";
+      if ($("valThink")) $("valThink").textContent = String(state.settings.thinking).toUpperCase();
+      if ($("cfgSystemPrompt")) $("cfgSystemPrompt").value = state.settings.systemPrompt;
+      document.querySelectorAll("#sysPresets .chip").forEach((c) => {
+        c.classList.toggle("active", c.dataset.preset === state.settings.preset);
+      });
+      refreshEndpointUiAndSnippets();
+    };
+
+    initPickers(syncSettingsToDom);
+    syncSettingsToDom();
+
+    $("cfgBaseUrl")?.addEventListener("input", (e) => {
+      if (state.settings.apiKey) {
+        state.settings.apiKey = "";
+        $("cfgApiKey").value = "";
+        showToast("Enter a key for the new endpoint if needed");
+      }
+      state.settings.baseUrl = e.target.value;
+      saveSoon();
+      syncSettingsToDom();
+    });
+    $("btnResetBaseUrl")?.addEventListener("click", () => {
+      state.settings.baseUrl = DEFAULT_LOCAL_BASE;
+      state.settings.apiKey = "";
+      state.settings.model = "wizza/qwen4-35b-a3b-uncensored";
+      saveSoon();
+      syncSettingsToDom();
+      showToast("ROUTED TO LOCAL WIZZA HYPERCORE");
+    });
+    $("cfgApiKey")?.addEventListener("input", (e) => {
+      state.settings.apiKey = e.target.value;
+      saveSoon();
+      refreshEndpointUiAndSnippets();
+    });
+    $("cfgModel")?.addEventListener("input", (e) => {
+      state.settings.model = e.target.value;
+      saveSoon();
+      refreshEndpointUiAndSnippets();
+    });
+
+    for (const [id, field] of [["rngTemp","temp"],["rngTopP","topP"],["rngTopK","topK"]]) {
+      $(id).addEventListener("input", (e) => {
+        const s = state.settings;
+        s[field] = Number(e.target.value);
+        const defaults = modelSampling(s.thinking);
+        s.autoSampling = Object.keys(defaults).every(k => s[k] === defaults[k]);
+        saveSoon();
+        syncSettingsToDom();
+      });
+    }
+    for (const [id,field] of [["rngMaxTok","maxTokens"],["cfgSeed","seed"]]) {
+      $(id).addEventListener("input", ({target}) => {
+        state.settings[field] = target.validity.valid && Number.isSafeInteger(target.valueAsNumber) ? target.valueAsNumber : "";
+        saveSoon();
+      });
+      $(id).addEventListener("change", () => { $(id).value = state.settings[field]; });
+    }
+    $("selThinking").addEventListener("change", (e) => {
+      const s = state.settings;
+      s.thinking = e.target.value;
+      if (s.autoSampling) Object.assign(s,modelSampling(s.thinking));
+      saveSoon();
+      syncSettingsToDom();
+    });
+
+    $("btnResetSampling").addEventListener("click", () => {
+      Object.assign(state.settings, modelSampling("off"), {autoSampling:true, maxTokens:"", seed:"", thinking:"off"});
+      saveSoon();
+      syncSettingsToDom();
+      showToast("Qwen4 defaults restored");
+    });
+
+    document.querySelectorAll("#sysPresets .chip").forEach((chip) => {
+      chip.addEventListener("click", () => {
+        const key = chip.dataset.preset;
+        state.settings.preset = key;
+        state.settings.systemPrompt = SYSTEM_PRESETS[key] || "";
+        saveSoon();
+        syncSettingsToDom();
+      });
+    });
+
+    $("cfgSystemPrompt")?.addEventListener("input", (e) => {
+      state.settings.systemPrompt = e.target.value;
+      state.settings.preset = "custom";
+      document.querySelectorAll("#sysPresets .chip").forEach((c) => c.classList.remove("active"));
+      saveSoon();
+    });
+
+    // Starter cards
+    document.querySelectorAll(".starter-card").forEach((card) => {
+      card.addEventListener("click", () => {
+        const p = card.dataset.prompt;
+        if (p) {
+          $("chatInput").setRangeText(p,0,0,"end");
+          autoResizeInput();
+          $("chatInput").focus();
+        }
+      });
+    });
+
+    // Composer
+    $("chatInput")?.addEventListener("input", autoResizeInput);
+    $("chatInput")?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+        e.preventDefault();
+        sendPrompt();
+      }
+    });
+    $("btnSend")?.addEventListener("click", () => sendPrompt());
+    $("btnStopGen")?.addEventListener("click", () => {
+      if (state.abortCtrl) state.abortCtrl.abort();
+    });
+    $("btnExportChat")?.addEventListener("click", exportCurrentChatMarkdown);
+    $("btnClearChat")?.addEventListener("click", () => {
+      if (state.isStreaming) return;
+      const sess = getActiveSession();
+      if (sess && sess.messages.length && confirm("Clear all messages in this chat?")) {
+        sess.messages = [];
+        sess.title = "New chat";
+        saveState();
+        renderSessionList();
+        renderChatMessages();
+        showToast("THREAD CLEARED");
+      }
+    });
+
+    // Delegated clicks inside message list (copy code, copy msg, regenerate)
+    $("messageList")?.addEventListener("click", (e) => {
+      const codeBtn = e.target.closest(".copy-code-btn");
+      if (codeBtn) {
+        const code = codeBtn.closest(".code-block-wrap").querySelector("code").textContent || "";
+        void copyText(code, "").then(ok=>{
+          if(!ok) return showToast("Could not copy code");
+          codeBtn.textContent="Copied";
+          codeBtn.classList.add("copied");
+          clearTimeout(codeBtn.resetTimer);
+          codeBtn.resetTimer=setTimeout(()=>{
+            codeBtn.textContent="Copy code";
+            codeBtn.classList.remove("copied");
+          },1600);
+        });
+        return;
+      }
+      const copyMsgBtn = e.target.closest(".act-copy-msg");
+      if (copyMsgBtn) {
+        const sess = getActiveSession();
+        const msg = sess?.messages[Number(copyMsgBtn.dataset.idx)];
+        if (msg) copyText(msg.content || "", "Message copied");
+        return;
+      }
+      const regenBtn = e.target.closest(".act-regen-msg");
+      if (regenBtn) {
+        regenerateLast();
+      }
+    });
+
+    // X-Ray & Benchmark & API actions
+    $("btnRefreshXray")?.addEventListener("click", async () => {
+      showToast(await pollTelemetry() ? "Updated" : "Engine offline");
+    });
+    $("btnRunQuickBench")?.addEventListener("click", runLiveBenchmark);
+    $("btnTestOpenAiPing")?.addEventListener("click", testOpenAiEndpointPing);
+
+    // Copy buttons in API Hub
+    document.querySelectorAll("[data-copy-target]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const el = $(btn.dataset.copyTarget);
+        if (el) copyText(el.textContent.trim(), "CREDENTIAL COPIED");
+      });
+    });
+    document.querySelectorAll("[data-copy-el]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const el = $(btn.dataset.copyEl);
+        if (el) copyText(el.textContent, "SNIPPET COPIED");
+      });
+    });
+  }
+
+  // ---------------- Boot Sequence ----------------
+  document.addEventListener("DOMContentLoaded", () => {
+
+    initLayerMatrix();
+    loadState();
+    bindEvents();
+    renderSessionList();
+    renderChatMessages();
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) clearTimeout(timer);
+      else void pollTelemetry();
+    });
+    pollTelemetry();
+  });
+})();
+
+

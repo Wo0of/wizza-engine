@@ -1,0 +1,44 @@
+{
+  "timestamp": "2026-12-18T11:21:11+0700",
+  "arithmetic_391_verified": true,
+  "runs": [
+    {
+      "prompt_tokens": 38,
+      "completion_tokens": 128,
+      "ttft_ms": 205.7,
+      "decode_tok_s": 126.31,
+      "finish_reason": "length",
+      "preview": "# ประโยชน์ของ GPU L2 Cache (5 ข้อ)\n\n1. **ลดความล่าช้าของการเข้าถึงหน่วยความจำ** — ข้อมูลที่มักถูกใช้งานถูกเก็บไว้ใน L2 cache ทำให้ GPU ดึงข้อมูลได้เร็วกว่าไปอ่านจาก VRAM โดยตรง\n\n2. **ลดความกดดันต่อหน่",
+      "suite": "Thai · HyperMTP Auto"
+    },
+    {
+      "prompt_tokens": 40,
+      "completion_tokens": 128,
+      "ttft_ms": 143.7,
+      "decode_tok_s": 114.96,
+      "finish_reason": "length",
+      "preview": "# GPU Memory Hierarchies and Warp Scheduling\n\n## Memory Hierarchy\n\n### Registers\n- Fastest storage, per-thread private\n- Allocated at kernel launch; each thread holds its own register file slice\n- Reg",
+      "suite": "English · DFlash2 Auto"
+    },
+    {
+      "prompt_tokens": 41,
+      "completion_tokens": 160,
+      "ttft_ms": 139.7,
+      "decode_tok_s": 150.96,
+      "finish_reason": "length",
+      "preview": "# Thread-Safe LRU Cache\n\n```python\n\"\"\"Thread-safe LRU (Least Recently Used) cache implementation.\"\"\"\n\nfrom __future__ import annotations\n\nimport threading\nfrom collections import OrderedDict\nfrom typi",
+      "suite": "Python Code · DFlash2 Auto"
+    }
+  ],
+  "median_prose_tok_s": 126.31,
+  "peak_tok_s": 150.96,
+  "best_ttft_ms": 139.7,
+  "baselines": {
+    "v1_baseline_mean_tok_s": 106.35,
+    "v2_lossless_mean_tok_s": 120.95,
+    "v2_hyper_mean_tok_s": 137.26,
+    "v2_turbo_mean_tok_s": 142.06,
+    "v2_turbo_prefill_16k_tok_s": 5332.0,
+    "v2_turbo_prefill_16k_ttft_s": 3.08
+  }
+}

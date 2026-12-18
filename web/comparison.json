@@ -1,0 +1,26 @@
+[
+  {
+    "profile": "Wizza HyperCore v2.0 · Turbo (p2.2)",
+    "median_tps": 142.06,
+    "ttft_ms": 189.3,
+    "wall_s": 9.38
+  },
+  {
+    "profile": "Wizza HyperCore v2.0 · Hyper (p1.8)",
+    "median_tps": 137.26,
+    "ttft_ms": 193.2,
+    "wall_s": 9.72
+  },
+  {
+    "profile": "Wizza HyperCore v2.0 · Lossless",
+    "median_tps": 120.95,
+    "ttft_ms": 284.9,
+    "wall_s": 11.42
+  },
+  {
+    "profile": "Wizza v1.0 · Baseline",
+    "median_tps": 106.35,
+    "ttft_ms": 268.4,
+    "wall_s": 12.68
+  }
+]

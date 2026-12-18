@@ -1,0 +1,41 @@
+@echo off
+setlocal EnableExtensions
+chcp 65001 >nul
+
+set "WIZZA_DIR=%~dp0"
+if "%WIZZA_DIR:~-1%"=="\" set "WIZZA_DIR=%WIZZA_DIR:~0,-1%"
+for %%I in ("%WIZZA_DIR%\..") do set "SETUP_DIR=%%~fI"
+
+set "PYTHONUTF8=1"
+set "PYTHONIOENCODING=utf-8"
+set "PYTHONDONTWRITEBYTECODE=1"
+set "PYTHONNOUSERSITE=1"
+set "PYTHONHOME="
+set "PYTHONPATH="
+set "WIZZA_COLOR=1"
+
+if exist "%WIZZA_DIR%\bin" set "PATH=%WIZZA_DIR%\bin;%PATH%"
+if defined CUDA_PATH if exist "%CUDA_PATH%\bin" set "PATH=%PATH%;%CUDA_PATH%\bin"
+if exist "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.9\bin" set "PATH=%PATH%;C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.9\bin"
+
+set "WIZZA_PY="
+if exist "%WIZZA_DIR%\python\python.exe" set "WIZZA_PY=%WIZZA_DIR%\python\python.exe"
+if not defined WIZZA_PY if exist "%SETUP_DIR%\runtime\terminal\current\python\python.exe" set "WIZZA_PY=%SETUP_DIR%\runtime\terminal\current\python\python.exe"
+if not defined WIZZA_PY if exist "%LOCALAPPDATA%\Programs\Python\Python313\python.exe" set "WIZZA_PY=%LOCALAPPDATA%\Programs\Python\Python313\python.exe"
+if not defined WIZZA_PY if exist "%LOCALAPPDATA%\Programs\Python\Python312\python.exe" set "WIZZA_PY=%LOCALAPPDATA%\Programs\Python\Python312\python.exe"
+if not defined WIZZA_PY if exist "%LOCALAPPDATA%\Programs\Python\Python311\python.exe" set "WIZZA_PY=%LOCALAPPDATA%\Programs\Python\Python311\python.exe"
+if not defined WIZZA_PY if exist "%LOCALAPPDATA%\Programs\Python\Python310\python.exe" set "WIZZA_PY=%LOCALAPPDATA%\Programs\Python\Python310\python.exe"
+if not defined WIZZA_PY (
+    for /f "delims=" %%P in ('where python.exe 2^>nul') do if not defined WIZZA_PY set "WIZZA_PY=%%P"
+)
+if not defined WIZZA_PY (
+    echo.
+    echo [wizza] ERROR: Python 3.10+ not found on this PC.
+    echo Please install Python 3.10+ from https://www.python.org/downloads/ and tick "Add Python to PATH".
+    echo.
+    pause
+    exit /b 1
+)
+
+"%WIZZA_PY%" "%WIZZA_DIR%\server\wizza_launcher.py" %*
+exit /b %ERRORLEVEL%
