@@ -196,7 +196,7 @@ This populates the exact expected layout under `models/qwen4-35b-a3b/`:
 ```text
 models/qwen4-35b-a3b/
 ├── Qwen4-AtomicChat-IQ4_XS-trunk40.gguf   # Unmodified target trunk weights
-├── AtomicChat-PLE-Q5_1-exact.gguf         # Per-Layer Embeddings (mmap)
+├── AtomicChat-PLE-Q5_1-exact.ple          # Per-Layer Embeddings (mmap)
 ├── expert-profile.bin                     # MoE routing frequency profile
 ├── pack/                                  # Packed MoE experts + tokenizer/
 ├── mtp-wizza-iq4nl/                       # HyperMTP draft layer + draft_vocab.bin
