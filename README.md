@@ -5,6 +5,7 @@
 <br/>
 
 [![Release](https://img.shields.io/badge/release-v2.0.0-BDFF39?style=for-the-badge&logo=github&logoColor=070B07&labelColor=111911)](https://github.com/siriwiz/wizza-engine/releases/tag/v2.0.0)
+[![Hugging Face](https://img.shields.io/badge/Model%20Pack-Hugging%20Face-FFD21E?style=for-the-badge&logo=huggingface&logoColor=FFD21E&labelColor=111911)](https://huggingface.co/siriwiz/Qwen4-35B-A3B-Uncensored-Wizza-Pack)
 [![NVIDIA CUDA](https://img.shields.io/badge/CUDA-sm__75%20%E2%86%92%20sm__120-22C55E?style=for-the-badge&logo=nvidia&logoColor=white&labelColor=111911)](#-smart-auto-hardware-tuner)
 [![C++20 / AVX-512](https://img.shields.io/badge/Core-C%2B%2B20%20%2B%20AVX--512-38BDF8?style=for-the-badge&logo=cplusplus&logoColor=white&labelColor=111911)](#-building-from-source)
 [![API](https://img.shields.io/badge/API-OpenAI%20%2B%20Anthropic-A3E635?style=for-the-badge&labelColor=111911)](#-api-integration)
@@ -181,9 +182,16 @@ wizza-engine/
 
 > **Requirements:** Windows 10/11 x64 · Python 3.10+ · NVIDIA Driver ≥ 550 (CUDA 12+ compatible). No CUDA Toolkit installation is required when using the bundled `bin/` package.
 
-### 2. Place Your Model Weights
+### 2. Download the Ready-to-Run Model Pack (1 Command)
 
-Place the unmodified `Qwen4-35B-A3B` files under `models/qwen4-35b-a3b/`:
+Pull the complete pre-packaged `Qwen4-35B-A3B` bundle (trunk GGUF, exact Q5_1 PLE, packed MoE/tokenizer, HyperMTP, RadixArk DFlash2 Q4, and routing profile — `35.95 GiB`) directly from [**Hugging Face**](https://huggingface.co/siriwiz/Qwen4-35B-A3B-Uncensored-Wizza-Pack):
+
+```powershell
+pip install -U huggingface_hub
+hf download siriwiz/Qwen4-35B-A3B-Uncensored-Wizza-Pack --local-dir models/qwen4-35b-a3b
+```
+
+This populates the exact expected layout under `models/qwen4-35b-a3b/`:
 
 ```text
 models/qwen4-35b-a3b/
