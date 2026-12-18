@@ -19,7 +19,6 @@ set "BAR_GR=%C_G1%==============%C_G2%==============%C_G3%==============%C_G4%==
 
 set "WIZZA_DIR=%~dp0"
 if "%WIZZA_DIR:~-1%"=="\" set "WIZZA_DIR=%WIZZA_DIR:~0,-1%"
-for %%I in ("%WIZZA_DIR%\..") do set "SETUP_DIR=%%~fI"
 
 set "PYTHONUTF8=1"
 set "PYTHONIOENCODING=utf-8"
@@ -30,16 +29,20 @@ set "PYTHONPATH="
 set "WIZZA_COLOR=1"
 
 if exist "%WIZZA_DIR%\bin" set "PATH=%WIZZA_DIR%\bin;%PATH%"
-set "CUDA_BIN=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.9\bin"
-if exist "%CUDA_BIN%" set "PATH=%PATH%;%CUDA_BIN%"
+if defined CUDA_PATH if exist "%CUDA_PATH%\bin" set "PATH=%PATH%;%CUDA_PATH%\bin"
+if exist "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.9\bin" set "PATH=%PATH%;C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.9\bin"
 
-set "WIZZA_PY=%SETUP_DIR%\runtime\terminal\current\python\python.exe"
-if not exist "%WIZZA_PY%" set "WIZZA_PY=%LOCALAPPDATA%\Programs\Python\Python310\python.exe"
-if not exist "%WIZZA_PY%" (
-    for /f "delims=" %%P in ('where python.exe 2^>nul') do if not defined WIZZA_PY set "WIZZA_PY=%%P"
+set "WIZZA_PY="
+if exist "%WIZZA_DIR%\python\python.exe" set "WIZZA_PY=%WIZZA_DIR%\python\python.exe"
+if not defined WIZZA_PY if exist "%LOCALAPPDATA%\Programs\Python\Python313\python.exe" set "WIZZA_PY=%LOCALAPPDATA%\Programs\Python\Python313\python.exe"
+if not defined WIZZA_PY if exist "%LOCALAPPDATA%\Programs\Python\Python312\python.exe" set "WIZZA_PY=%LOCALAPPDATA%\Programs\Python\Python312\python.exe"
+if not defined WIZZA_PY if exist "%LOCALAPPDATA%\Programs\Python\Python311\python.exe" set "WIZZA_PY=%LOCALAPPDATA%\Programs\Python\Python311\python.exe"
+if not defined WIZZA_PY if exist "%LOCALAPPDATA%\Programs\Python\Python310\python.exe" set "WIZZA_PY=%LOCALAPPDATA%\Programs\Python\Python310\python.exe"
+if not defined WIZZA_PY (
+    for /f "delims=" %%P in ('where python.exe 2^>nul ^| findstr /I /V "WindowsApps"') do if not defined WIZZA_PY set "WIZZA_PY=%%P"
 )
-if not exist "%WIZZA_PY%" (
-    echo %C_RED%[wizza] ERROR: Python runtime not found.%C_RST%
+if not defined WIZZA_PY (
+    echo %C_RED%[wizza] ERROR: Python 3.10+ runtime not found.%C_RST%
     pause
     exit /b 1
 )
