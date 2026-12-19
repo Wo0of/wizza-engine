@@ -4,7 +4,7 @@
 
 <br/>
 
-[![Release](https://img.shields.io/badge/release-v2.0.0-BDFF39?style=for-the-badge&logo=github&logoColor=070B07&labelColor=111911)](https://github.com/siriwiz/wizza-engine/releases/tag/v2.0.0)
+[![Release](https://img.shields.io/badge/release-v2.1.0-BDFF39?style=for-the-badge&logo=github&logoColor=070B07&labelColor=111911)](https://github.com/siriwiz/wizza-engine/releases/tag/v2.1.0)
 [![Hugging Face](https://img.shields.io/badge/Model%20Pack-Hugging%20Face-FFD21E?style=for-the-badge&logo=huggingface&logoColor=FFD21E&labelColor=111911)](https://huggingface.co/siriwiz/Qwen4-35B-A3B-Uncensored-Wizza-Pack)
 [![NVIDIA CUDA](https://img.shields.io/badge/CUDA-sm__75%20%E2%86%92%20sm__121%20%2B%20DGX%20Spark-22C55E?style=for-the-badge&logo=nvidia&logoColor=white&labelColor=111911)](#-autotune-v3--hardware-scaling)
 [![C++20 / AVX-512](https://img.shields.io/badge/Core-C%2B%2B20%20%2B%20AVX--512-38BDF8?style=for-the-badge&logo=cplusplus&logoColor=white&labelColor=111911)](#-building-from-source)
