@@ -7,9 +7,28 @@
   Run language models on your own computer.
 </p>
 
+<p align="center">
+  <a href="https://github.com/siriwiz/wizza-engine/releases/tag/v2.1.0"><img src="https://img.shields.io/badge/release-v2.1.0-BDFF39?style=for-the-badge&amp;logo=github&amp;logoColor=070B07&amp;labelColor=111911" alt="Release v2.1.0"></a>
+  <a href="https://huggingface.co/siriwiz/Qwen4-35B-A3B-Uncensored-Wizza-Pack"><img src="https://img.shields.io/badge/Model%20Pack-Hugging%20Face-FFD21E?style=for-the-badge&amp;logo=huggingface&amp;logoColor=FFD21E&amp;labelColor=111911" alt="Model pack on Hugging Face"></a>
+  <a href="native-v2/build.cmd"><img src="https://img.shields.io/badge/CUDA-sm__75%20%E2%86%92%20sm__121%20%2B%20DGX%20Spark-22C55E?style=for-the-badge&amp;logo=nvidia&amp;logoColor=white&amp;labelColor=111911" alt="CUDA SM 75 to SM 121 and DGX Spark"></a>
+  <br>
+  <a href="native-v2/engine/CMakeLists.txt"><img src="https://img.shields.io/badge/Core-C%2B%2B20%20%2B%20AVX--512-38BDF8?style=for-the-badge&amp;logo=cplusplus&amp;logoColor=white&amp;labelColor=111911" alt="C++20 and AVX-512"></a>
+  <a href="server/wizza_server.py"><img src="https://img.shields.io/badge/API-OpenAI%20%2B%20Anthropic-A3E635?style=for-the-badge&amp;labelColor=111911" alt="OpenAI and Anthropic APIs"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-E2E8F0?style=for-the-badge&amp;labelColor=111911" alt="MIT License"></a>
+</p>
+
+## Models
+
+| Model | Edition | Files |
+| --- | --- | --- |
+| Qwen4 35B A3B | [AtomicChat · Uncensored](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF) | [Wizza Pack · IQ4_XS](https://huggingface.co/siriwiz/Qwen4-35B-A3B-Uncensored-Wizza-Pack) |
+| Qwen3.8 Flash-Next | [SC117 · Abliterated](https://huggingface.co/SC117/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF) | [IQ2_XS · Both parts](https://huggingface.co/SC117/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF/tree/main/IQ2_XS) |
+| Muse Glimmer 1.5 30B | [AtomicChat · Uncensored](https://huggingface.co/AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF) | [IQ2_S · GGUF](https://huggingface.co/AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF/blob/main/Muse-Glimmer-1.5-30B-Uncensored-IQ2_S.gguf) |
+| Mistral 5 Nano 95B A7B | [AtomicChat · Uncensored](https://huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-Preview-Uncensored-GGUF) | [IQ2_XXS · GGUF](https://huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-Preview-Uncensored-GGUF/blob/main/NemoChonk-Nano-95B-A7B-Preview-Uncensored-IQ2_XXS/NemoChonk-Nano-95B-A7B-Preview-Uncensored-IQ2_XXS.gguf) |
+
 ## Installation
 
-For Windows 10 or 11 (64-bit) with an NVIDIA GPU, [Python 3.10+](https://www.python.org/downloads/windows/) and 45 GB of free space.
+The Qwen4 setup below requires Windows 10 or 11 (64-bit), an NVIDIA GPU, [Python 3.10+](https://www.python.org/downloads/windows/) and 45 GB of free space.
 
 **1. Get Wizza**
 
