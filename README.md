@@ -4,7 +4,7 @@
     <img src="docs/assets/wizza-light.svg" width="560" alt="Wizza Engine">
   </picture>
   <br>
-  Run language models on your own computer.
+  Local AI. Maximum performance.
 </p>
 
 <p align="center">
