@@ -65,6 +65,12 @@ public:
     /// `why` (optional): on a decline (false, `err` empty) the reason, a static string.
     bool draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0,
                   std::string& err, const char** why = nullptr);
+
+    /// Recency-decayed per-(layer, expert) routing histogram accumulated during prefill chunks
+    /// (for prefill-warmed expert cache seeding, WIZZA_PREFILL_WARM_CACHE).
+    void clear_route_hist();
+    const std::vector<float>& route_hist() const;
+    bool has_route_hist() const;
     Prefill();
     ~Prefill();
     Prefill(const Prefill&) = delete;

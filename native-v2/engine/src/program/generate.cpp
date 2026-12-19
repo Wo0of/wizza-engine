@@ -3756,6 +3756,19 @@ int main(int argc, char** argv) {
     // pipe or a file is block-buffered, so a program that dies loses every line it had already printed - which
     // turns "it crashed at step 7" into "it crashed somewhere", and the difference is a debugging session.
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+#if !defined(WIZZA_USE_HIP) && !defined(WIZZA_GPU_METAL)
+    // Default CUDA_MODULE_LOADING=LAZY before any CUDA context init: eliminates ~350-450 MiB of eager
+    // unused cubin + cuBLAS/cuBLASLt module residency and cuts warm-up latency.
+    // Respects any explicit user setting (e.g. CUDA_MODULE_LOADING=EAGER).
+    if (std::getenv("CUDA_MODULE_LOADING") == nullptr) {
+#if defined(_WIN32)
+        _putenv_s("CUDA_MODULE_LOADING", "LAZY");
+        SetEnvironmentVariableA("CUDA_MODULE_LOADING", "LAZY");
+#else
+        setenv("CUDA_MODULE_LOADING", "LAZY", 0);
+#endif
+    }
+#endif
 #if defined(WIZZA_USE_HIP) && defined(__linux__)
     // #4866 (PR #4867): keep the kernel's NUMA scanner off the memory the GPU reads, before any thread is made or anything allocated
     // (include/wizza/platform/numa_balancing.hpp: it evicted the GPU queues for minutes per start on a two-socket host).  AMD only:
@@ -8585,12 +8598,27 @@ int main(int argc, char** argv) {
         if (df2_expect_share) return 0;   // (its logits are in the 48 MiB the callers add)
         if (wizza::core::Dflash2Drafter::head_native()) return (int64_t) 7 * n_vocab * (int64_t) sizeof(float);   // WIZZA_DF2_HEAD=native: no pruned copy, the logits of every row
         if (!df2_solo) return (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab);
-        int64_t bytes = (int64_t) std::min(o.spec, (int) wizza::kernels::kVerifyNarrowT) * n_vocab * (int64_t) sizeof(float);
+        int64_t vocab_rows = 0;
         if (FILE* f = std::fopen(df2_vocab_path().c_str(), "rb")) {
             std::fseek(f, 0, SEEK_END);
             const long size = std::ftell(f);
             std::fclose(f);
-            if (size >= 4 && size % 4 == 0) bytes += (int64_t) (size / 4) * (int64_t) native_head.row_bytes() + (int64_t) size;
+            if (size >= 4 && size % 4 == 0) vocab_rows = (int64_t) (size / 4);
+        }
+        int64_t ctx_rows = 1024;
+        if (const char* ce = std::getenv("WIZZA_DF2_CTX_ROWS"); ce != nullptr && ce[0] != '\0')
+            ctx_rows = std::max<int64_t>(0, std::atoll(ce));
+        const int64_t total_rows = vocab_rows > 0 ? std::min<int64_t>(n_vocab, vocab_rows + ctx_rows) : n_vocab;
+        const bool indexed = vocab_rows > 0 && !multi_gpu && !native_head.is_split() &&
+                             wizza::core::Dflash2Drafter::indexed_head_usable(native_head.type(), o.spec - 1, total_rows);
+        int64_t bytes = (int64_t) wizza::core::Dflash2Drafter::kDrafts * total_rows * (int64_t) sizeof(float);
+        if (vocab_rows > 0) bytes += total_rows * (int64_t) sizeof(int32_t);
+        if (vocab_rows > 0) bytes += (24ll << 20);   // pruned selector codebook VRAM cache (~22 MiB for Q4_0)
+        if (vocab_rows > 0 && !indexed) {
+            const char* q4e = std::getenv("WIZZA_DF2_HEAD_Q4");
+            const bool q4_head = q4e != nullptr && q4e[0] == '1';
+            const int64_t rb = q4_head ? (int64_t) (g.n_embd / 32) * 18 : (int64_t) native_head.row_bytes();
+            bytes += (q4_head ? vocab_rows : total_rows) * rb;
         }
         return bytes;
     };
@@ -9360,7 +9388,11 @@ int main(int argc, char** argv) {
             for (const auto& d : slot_mtp)
                 mtp_bind += (int64_t) d->bind_bytes(native_head.row_bytes(), n_vocab);
 #if defined(WIZZA_HAVE_DFLASH2)
-        if (use_df2 && native_head.loaded()) mtp_bind += df2_head_bytes() + (48 << 20) + (o.serve ? (112 << 20) : 0);   // DFlash2's own draft head and logits (serve: and the prompt staging), bound after this
+        if (use_df2 && native_head.loaded()) {
+            // df2_head_bytes() already prices draft head (0 when indexed), dvocab, pruned codebooks, and logits.
+            const int64_t df2_extra = df2_solo ? (112ll << 20) : ((48ll << 20) + (o.serve ? (112ll << 20) : 0));
+            mtp_bind += df2_head_bytes() + df2_extra;
+        }
 #endif
         const int64_t reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first;
         const int64_t max_blob = (int64_t) nibble_max_slot_bytes();   // max_blob (WIZZA_EXPERT_NIBBLE: or a larger 4-bit slot)
@@ -13689,6 +13721,9 @@ int main(int argc, char** argv) {
 #endif
         peer_autonomous_guard(peer, host_res, g.n_layers, g.n_expert);
         if (peer.valid()) ver.set_peer(&peer, 0);
+        if (!multi_gpu && stages.empty() && !o.pcie_frac_auto && o.pcie_frac <= 0.0 && o.batch == 0 &&
+            !peer.valid() && !remote_opt && !o.adapt_async && o.pipeline_windows <= 0 && !pcie_balance() && !o.spec_split)
+            ver.set_no_pcie_share(true);
         if (!ver.init(wt, g, ss, vh, native_head.loaded() || prefill_head_alias_bound ? &native_head : nullptr,
                       batch_max_t(), err) ||
             (use_mtp && !prefill_head_alias_bound && !mtp.bind(last_st && !mtp_first ? last_st->wt : wt, last_st ? &last_st->head : &native_head,
@@ -20759,6 +20794,95 @@ int main(int argc, char** argv) {
             // waited for - the same copies into the same slots, so the same cache; one stage: refill_one exactly.
             // WIZZA_REFILL_SERIAL=1: stage after stage, as 0.1.30/0.1.31.
             static const bool refill_serial = std::getenv("WIZZA_REFILL_SERIAL") != nullptr;
+            int prefill_warm_burst = 0;
+            bool prefill_warm_had_decode = false;
+            static const bool prefill_warm_cache_on = [] {
+                const char* v = std::getenv("WIZZA_PREFILL_WARM_CACHE");
+                return v == nullptr || v[0] != '0';
+            }();
+            auto warm_cache_from_prefill = [&](PfPart& p) {
+                if (!prefill_warm_cache_on || g_deterministic || o.batch > 1 || o.no_pool || o.prefill_head_alias ||
+                    o.vram_elastic || !stages.empty() || multi_gpu || peer.valid() || remote_caches ||
+                    d_res == nullptr || p.cache != &xcache || srcp == nullptr || !sp.has_route_hist())
+                    return;
+                const auto& hist = sp.route_hist();
+                const size_t n_all = (size_t) g.n_layers * (size_t) g.n_expert;
+                if (hist.size() != n_all || host_res.size() != n_all) {
+                    sp.clear_route_hist();
+                    return;
+                }
+                const bool has_usage = (drive.d.usage.size() == n_all);
+                const bool cold_start = (resume == 0) && !prefill_warm_had_decode;
+                prefill_warm_had_decode = true;
+                std::vector<float> pf_u(n_all, 0.0f);
+                for (int64_t l = 0; l < g.n_layers; ++l) {
+                    const size_t base = (size_t) l * (size_t) g.n_expert;
+                    float hmax = 0.0f;
+                    for (int64_t e = 0; e < g.n_expert; ++e)
+                        if (hist[base + (size_t) e] > hmax) hmax = hist[base + (size_t) e];
+                    if (hmax <= 0.0f) continue;
+                    const float inv = 12.0f / hmax;
+                    for (int64_t e = 0; e < g.n_expert; ++e) {
+                        const float u = hist[base + (size_t) e] * inv;
+                        pf_u[base + (size_t) e] = u;
+                        if (has_usage) {
+                            float& dst = drive.d.usage[base + (size_t) e];
+                            dst = cold_start ? u : std::max(dst, 0.5f * u);
+                        }
+                    }
+                }
+                if (has_usage && cold_start) prefill_warm_burst = 4;
+                size_t total_lent = p.lent.size(), reassigned = 0;
+                if (!p.lent.empty()) {
+                    const bool comp = (srcp == &src) && src.complement_ready();
+                    std::vector<std::vector<size_t>> by_layer((size_t) g.n_layers);
+                    for (size_t k = 0; k < p.lent.size(); ++k) {
+                        const int32_t old_idx = p.lent[k].first;
+                        const int32_t slot = p.lent[k].second;
+                        if (old_idx < 0 || (size_t) old_idx >= n_all) continue;
+                        const int64_t l = old_idx / g.n_expert, e = old_idx % g.n_expert;
+                        if (xcache.device_slot(slot) == nullptr || host_res[(size_t) old_idx] != wizza::core::kNotResident)
+                            continue;
+                        if (!pinned_pair.empty() && pinned_pair[(size_t) old_idx] != 0) continue;
+                        if (comp && (!src.has_resident(l, e) || !src.pinned(l, e))) continue;
+                        by_layer[(size_t) l].push_back(k);
+                    }
+                    struct Cand { float sc; int32_t e; uint8_t was_lent; };
+                    std::vector<Cand> cands;
+                    std::vector<uint8_t> was_lent((size_t) g.n_expert, 0);
+                    for (int64_t l = 0; l < g.n_layers; ++l) {
+                        const auto& idxs = by_layer[(size_t) l];
+                        if (idxs.empty()) continue;
+                        std::fill(was_lent.begin(), was_lent.end(), 0);
+                        for (size_t k : idxs) was_lent[(size_t) (p.lent[k].first % g.n_expert)] = 1;
+                        cands.clear();
+                        const size_t base = (size_t) l * (size_t) g.n_expert;
+                        for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
+                            const size_t idx = base + (size_t) e;
+                            if (host_res[idx] != wizza::core::kNotResident) continue;
+                            if (helper_holds(l, e) || (remote_opt && remote_opt->owns(l, e))) continue;
+                            if (comp && (src.resident_blob(l, e) == nullptr || !src.pinned(l, e))) continue;
+                            const float sc = has_usage ? drive.d.usage[idx] : pf_u[idx];
+                            cands.push_back({sc, e, was_lent[(size_t) e]});
+                        }
+                        if (cands.size() < idxs.size()) continue;
+                        std::partial_sort(cands.begin(), cands.begin() + (ptrdiff_t) idxs.size(), cands.end(),
+                                          [](const Cand& a, const Cand& b) {
+                                              if (a.sc != b.sc) return a.sc > b.sc;
+                                              if (a.was_lent != b.was_lent) return a.was_lent > b.was_lent;
+                                              return a.e < b.e;
+                                          });
+                        for (size_t j = 0; j < idxs.size(); ++j) {
+                            const int32_t new_idx = (int32_t) (base + (size_t) cands[j].e);
+                            p.lent[idxs[j]].first = new_idx;
+                            if (!cands[j].was_lent) ++reassigned;
+                        }
+                    }
+                }
+                std::fprintf(stderr, "wizza serve: prefill-warmed cache: reassigned %zu/%zu lent slots (cold=%d, burst=%d)\n",
+                             reassigned, total_lent, cold_start ? 1 : 0, prefill_warm_burst);
+                sp.clear_route_hist();
+            };
             auto refill = [&](std::string& e) -> bool {
                 const auto t_rf = Clock::now();
                 int64_t n_lent = 0, n_parts = 0;
@@ -21777,6 +21901,8 @@ int main(int argc, char** argv) {
                 std::sort(cuts.begin(), cuts.end());   // the skipped -1s first, n - 1 still last
             }
             int64_t at = read_from;
+            sp.clear_route_hist();
+            prefill_warm_burst = 0;
             // WIZZA_ADMIT_MERGE_FIRST: the last part, when it goes through the windows, leaves its last tokens (up to
             // max_t with the last prompt token) to the first window, which starts at merge_at (-1: the first window
             // holds the last prompt token alone).  Only where every window row is the same in any window: a batch
@@ -21816,9 +21942,12 @@ int main(int argc, char** argv) {
                 if (to <= at) continue;
                 err.clear();
                 const bool win = windows_ok(at, to);
-                if (win && !refill(err)) {
-                    std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
-                    return 1;
+                if (win) {
+                    if (!cancelled && !pipe && pf_parts.size() == 1) warm_cache_from_prefill(pf_parts[0]);
+                    if (!refill(err)) {
+                        std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
+                        return 1;
+                    }
                 }
                 // a read going on in a planned segment gets the loan it was read with (what is left would size
                 // another, and the loan decides which experts are read in place: bits)
@@ -21886,6 +22015,7 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "wizza serve: message boundary checkpoint: %lld tokens, %lld tail\n",
                                  (long long) message_at, (long long) (turn_at - message_at));
             }
+            if (!cancelled && max_new > 0 && !pipe && pf_parts.size() == 1) warm_cache_from_prefill(pf_parts[0]);
             if (!refill(err)) {
                 std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
                 return 1;
@@ -23388,7 +23518,10 @@ int main(int argc, char** argv) {
                 std::thread adapt_thr;   // the adaptive tier beside the commit and the draft (as in generate)
                 bool adapt_ok = true;
                 // (--adapt-async 1: the asynchronous tier above instead, ticked before the window)
-                if (!drive.d.usage.empty() && !ajob && pending.empty() && ((rounds + 1) % o.adapt_iv(rounds)) == 0) {
+                const bool adapt_due = !drive.d.usage.empty() && !ajob && pending.empty() &&
+                                       (prefill_warm_burst > 0 || ((rounds + 1) % o.adapt_iv(rounds)) == 0);
+                if (adapt_due && prefill_warm_burst > 0) --prefill_warm_burst;
+                if (adapt_due) {
                     auto usnap = snapshot_usage();
                     adapt_thr = std::thread([&, u = std::move(usnap)] { wizza::platform::name_this_thread("wizza-adapt"); wizza::aux_cpus::pin_current_thread(); adapt_ok = adapt(u); });
                 }
@@ -24279,17 +24412,31 @@ int main(int argc, char** argv) {
             if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1) {
                 // KV streaming, cumulative over the process: blocks the selections named vs blocks read from RAM
                 // (this device's owned ordinals; a split's other stages hold theirs)
-                uint64_t miss = 0, look = 0;
+                uint64_t miss = 0, look = 0, pf_miss = 0, pf_look = 0, pf_calls = 0;
                 bool over = false;
                 for (int64_t j = 0; j < ss.qsa_alloc; ++j) {
                     const wizza::kernels::KvStreamCounters c =
                         wizza::kernels::kv_stream_counters(ss.qsa_states[ss.qsa_ord0 + j].map);
                     miss += c.misses; look += c.lookups; over = over || c.overflow;
+                    pf_miss += c.pf_misses; pf_look += c.pf_lookups; pf_calls += c.pf_calls;
                 }
-                std::fprintf(stderr, "wizza serve: KV streaming: %.2f%% of %llu block reads hit VRAM, %.1f MiB read "
-                                     "from RAM%s\n", look ? 100.0 * (double) (look - miss) / (double) look : 100.0,
-                             (unsigned long long) look, (double) miss * 4224.0 / 1048576.0,
-                             over ? " - OVERFLOW (too few resident cells)" : "");
+                const double blk_mib = (double) wizza::kernels::kv_block_bytes(
+                    wizza::core::qsa_shapes(g), wizza::core::qsa_kv_format(ss.qsa_states[ss.qsa_primary()])) / 1048576.0;
+                if (pf_calls > 0) {
+                    std::fprintf(stderr, "wizza serve: KV streaming: %.2f%% of %llu block reads hit VRAM, %llu misses "
+                                         "(%.1f MiB read from RAM); early pf: %llu blocks (%.1f MiB, %llu lookups)%s\n",
+                                 look ? 100.0 * (double) (look - miss) / (double) look : 100.0,
+                                 (unsigned long long) look, (unsigned long long) miss, (double) miss * blk_mib,
+                                 (unsigned long long) pf_miss, (double) pf_miss * blk_mib,
+                                 (unsigned long long) pf_look,
+                                 over ? " - OVERFLOW (too few resident cells)" : "");
+                } else {
+                    std::fprintf(stderr, "wizza serve: KV streaming: %.2f%% of %llu block reads hit VRAM, %llu misses "
+                                         "(%.1f MiB read from RAM)%s\n",
+                                 look ? 100.0 * (double) (look - miss) / (double) look : 100.0,
+                                 (unsigned long long) look, (unsigned long long) miss, (double) miss * blk_mib,
+                                 over ? " - OVERFLOW (too few resident cells)" : "");
+                }
             }
             if (sfx_windows > 0)
                 std::fprintf(stderr, "wizza serve: suffix drafts: %lld windows, %lld of %lld drafts accepted\n",
@@ -24873,6 +25020,9 @@ int main(int argc, char** argv) {
 #endif
         peer_autonomous_guard(peer, host_res, g.n_layers, g.n_expert);
         if (peer.valid()) ver.set_peer(&peer, 0);
+        if (!multi_gpu && !o.pcie_frac_auto && o.pcie_frac <= 0.0 && !peer.valid() &&
+            !pcie_balance() && !o.spec_split)
+            ver.set_no_pcie_share(true);
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
             std::fprintf(stderr, "wizza generate: %s\n", err.c_str());
             return 1;
@@ -25751,6 +25901,33 @@ int main(int argc, char** argv) {
             std::printf("%-24s %.3f ms/round drafting (%lld rounds), MTP prompt %.1f ms, %.0f MiB of VRAM\n", "mtp",
                         mtp.ms_draft / (double) mtp.rounds, (long long) mtp.rounds, mtp.ms_prefill,
                         (double) mtp.vram_bytes() / 1048576.0);
+        if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1) {
+            uint64_t miss = 0, look = 0, pf_miss = 0, pf_look = 0, pf_calls = 0;
+            bool over = false;
+            for (int64_t j = 0; j < ss.qsa_alloc; ++j) {
+                const wizza::kernels::KvStreamCounters c =
+                    wizza::kernels::kv_stream_counters(ss.qsa_states[ss.qsa_ord0 + j].map);
+                miss += c.misses; look += c.lookups; over = over || c.overflow;
+                pf_miss += c.pf_misses; pf_look += c.pf_lookups; pf_calls += c.pf_calls;
+            }
+            const double blk_mib = (double) wizza::kernels::kv_block_bytes(
+                wizza::core::qsa_shapes(g), wizza::core::qsa_kv_format(ss.qsa_states[ss.qsa_primary()])) / 1048576.0;
+            if (pf_calls > 0) {
+                std::printf("%-24s %.2f%% of %llu block reads hit VRAM, %llu misses (%.1f MiB); early pf: %llu blocks "
+                            "(%.1f MiB, %llu lookups)%s\n",
+                            "kv streaming",
+                            look ? 100.0 * (double) (look - miss) / (double) look : 100.0,
+                            (unsigned long long) look, (unsigned long long) miss, (double) miss * blk_mib,
+                            (unsigned long long) pf_miss, (double) pf_miss * blk_mib, (unsigned long long) pf_look,
+                            over ? " - OVERFLOW" : "");
+            } else {
+                std::printf("%-24s %.2f%% of %llu block reads hit VRAM, %llu misses (%.1f MiB)%s\n",
+                            "kv streaming",
+                            look ? 100.0 * (double) (look - miss) / (double) look : 100.0,
+                            (unsigned long long) look, (unsigned long long) miss, (double) miss * blk_mib,
+                            over ? " - OVERFLOW" : "");
+            }
+        }
     }
 
     if (dump != nullptr && std::fclose(dump) != 0) {

@@ -785,6 +785,16 @@ int64_t qsa_kv_resident_min() {
 }
 uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
 
+namespace {
+// When both native RoPE (on-the-fly cos/sin) and native QSA indexer are enabled and no caller asked for
+// WIZZA_ROPE_TABLE=1, the precomputed cos_tab/sin_tab (64 MiB at 256K) is never read.
+bool qsa_need_rope_table() {
+    if (!wizza::kernels::native_rope_enabled() || !wizza::kernels::native_qsa_indexer_enabled()) return true;
+    const char* rt = std::getenv("WIZZA_ROPE_TABLE");
+    return rt != nullptr && rt[0] != '\0' && rt[0] != '0';
+}
+}  // namespace
+
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells) {
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
@@ -798,7 +808,7 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
     n += (uint64_t) s.idx_dim * 4;                                             // dead
     n += (uint64_t) p.pooled_rows * s.idx_dim * 4;                             // pooled
     n += 16;                                                                   // block_pos
-    if (with_rope) n += (uint64_t) max_cells * (s.n_rot / 2) * 4 * 2;          // cos + sin tables
+    if (with_rope && qsa_need_rope_table()) n += (uint64_t) max_cells * (s.n_rot / 2) * 4 * 2;          // cos + sin tables
     n += wizza::kernels::qsa_step_bytes() + 16;                               // counts and aligned attention status
     n += (uint64_t) s.n_head * 4;                                              // pos_dev
     return align_up16(n) + 256;
@@ -899,12 +909,16 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.idx_pooled_allocation = st.idx_pooled;
     st.idx_pooled_allocation_bytes = (size_t) (c.used - idx_pooled_begin);
     st.idx_block_pos = c.take<int32_t>(1);
+    const bool need_rope = qsa_need_rope_table();
     if (share_rope != nullptr) {
         st.cos_tab = share_rope->cos_tab;
         st.sin_tab = share_rope->sin_tab;
-    } else {
+    } else if (need_rope) {
         st.cos_tab = c.take<float>((uint64_t) max_cells * (s.n_rot / 2));
         st.sin_tab = c.take<float>((uint64_t) max_cells * (s.n_rot / 2));
+    } else {
+        st.cos_tab = nullptr;
+        st.sin_tab = nullptr;
     }
     st.step = c.take<int32_t>((uint64_t) wizza::kernels::kStepCount);
     st.attention_status = c.take<int32_t>(1);
@@ -962,7 +976,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     // frequencies in float64 and reproducing that on device means double-precision `pow`/`cos` that need not
     // agree with the host's libm.  A table shorter than the sequence would have the rotation read past it.
     // The process's rope scaling (none by default) is INSIDE the table - the rotation kernels cannot tell.
-    if (share_rope == nullptr) {
+    if (share_rope == nullptr && need_rope) {
         std::vector<float> hc((size_t) max_cells * (s.n_rot / 2)), hs((size_t) max_cells * (s.n_rot / 2));
         wizza::kernels::build_rope_table((int) s.n_rot, wizza::kernels::rope_scaling(), (int) max_cells,
                                           hc.data(), hs.data());

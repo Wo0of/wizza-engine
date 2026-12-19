@@ -1,5 +1,5 @@
 {
-  "engine_brand": "WIZZA ENGINE v2.0 — HYPERCORE (QWEN 3.8 FLASH-NEXT IQ2_XS + DFLASH2 Q4)",
+  "engine_brand": "WIZZA ENGINE v2.2 — HYPERCORE (QWEN 3.8 FLASH-NEXT IQ2_XS + INDEXED DFLASH2)",
   "exe": "bin/wizza-flashnext.exe",
   "auto_tune": true,
   "lib_dirs": [
@@ -50,7 +50,13 @@
     "WIZZA_TOPP_COALESCE": "1",
     "WIZZA_ROUTE_TAIL_SKIP": "0",
     "WIZZA_GDN_TC": "1",
-    "WIZZA_GDN_TC_NP": "1"
+    "WIZZA_GDN_TC_NP": "1",
+    "WIZZA_DF2_INDEXED_HEAD": "1",
+    "WIZZA_DF2_CB_HOST": "1",
+    "WIZZA_DF2_CB_PRUNED_VRAM": "1",
+    "WIZZA_DF2_CTX_ROWS": "1024",
+    "WIZZA_PREFILL_WARM_CACHE": "1",
+    "WIZZA_KV_EARLY_PF": "1"
   },
   "args": [
     "--pack",
@@ -90,7 +96,7 @@
     "--max-context",
     "131072",
     "--vram-reserve-mib",
-    "576",
+    "704",
     "--conversation-cache-mib",
     "2048",
     "--conversation-cache-min-free-mib",

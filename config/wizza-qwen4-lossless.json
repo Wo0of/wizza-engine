@@ -1,5 +1,5 @@
 {
-  "engine_brand": "WIZZA ENGINE v2.0 — HYPERCORE",
+  "engine_brand": "WIZZA ENGINE v2.2 — HYPERCORE LOSSLESS",
   "exe": "bin/wizza-engine.exe",
   "auto_tune": true,
   "lib_dirs": [
@@ -72,7 +72,13 @@
     "WIZZA_Q_STREAM": "1",
     "WIZZA_DF2_EARLY_LAUNCH": "1",
     "WIZZA_DECODE_TIMING": "1",
-    "WIZZA_ROUTE_TAIL_SKIP": "0"
+    "WIZZA_ROUTE_TAIL_SKIP": "0",
+    "WIZZA_DF2_INDEXED_HEAD": "1",
+    "WIZZA_DF2_CB_HOST": "1",
+    "WIZZA_DF2_CB_PRUNED_VRAM": "1",
+    "WIZZA_DF2_CTX_ROWS": "1024",
+    "WIZZA_PREFILL_WARM_CACHE": "1",
+    "WIZZA_KV_EARLY_PF": "1"
   },
   "args": [
     "--pack",
@@ -103,7 +109,7 @@
     "--max-context",
     "262144",
     "--vram-reserve-mib",
-    "640",
+    "768",
     "--conversation-cache-mib",
     "6144",
     "--conversation-cache-min-free-mib",

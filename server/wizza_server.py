@@ -785,6 +785,25 @@ class _WizzaServerRuntime:
             self.tok: WizzaTokenizer | None = None
             print("[wizza] native GGUF tokenizer + Jinja template active (handled by backend)", flush=True)
         else:
+            # Self-healing Auto-Pack: if --pack is missing/corrupt/stale for --native, rebuild automatically in ~3-8s
+            _args = cfg.get("args") or []
+            if "--pack" in _args and "--native" in _args:
+                _pi = _args.index("--pack")
+                _ni = _args.index("--native")
+                if _pi + 1 < len(_args) and _ni + 1 < len(_args):
+                    _p_raw = Path(str(_args[_pi + 1]))
+                    _n_raw = Path(str(_args[_ni + 1]))
+                    _p_abs = _p_raw if _p_raw.is_absolute() else (WIZZA_ROOT / _p_raw).resolve()
+                    _n_abs = _n_raw if _n_raw.is_absolute() else (WIZZA_ROOT / _n_raw).resolve()
+                    if _n_abs.is_file():
+                        _tools = WIZZA_ROOT / "tools"
+                        if _tools.is_dir() and str(_tools) not in sys.path:
+                            sys.path.insert(0, str(_tools))
+                        from wizza_autopack import ensure_wizza_pack, pack_is_valid
+
+                        if not pack_is_valid(_p_abs, _n_abs)[0]:
+                            ensure_wizza_pack(_n_abs, _p_abs, log=lambda m: print(m, flush=True))
+
             tok_dir = cfg.get("tokenizer")
             if not tok_dir:
                 pack = None
@@ -2088,7 +2107,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Wizza Engine v2.0 — Standalone HyperCore Gateway")
     ap.add_argument("--config", default=str(WIZZA_ROOT / "config" / "wizza-qwen4-hyper.json"))
     ap.add_argument("--model", default=None, help="Auto-route any model name, folder in models/, or .gguf path")
-    ap.add_argument("--mode", default="hyper", choices=["hyper", "turbo", "lossless"], help="HyperCore tuning mode when auto-routing qwen4exp")
+    ap.add_argument("--mode", default="focus", choices=["focus", "hyper", "turbo", "lossless"], help="HyperCore tuning mode when auto-routing qwen4exp")
     ap.add_argument("--host", default=None)
     ap.add_argument("--port", type=int, default=None)
     ap.add_argument("--engine", default="wizza")

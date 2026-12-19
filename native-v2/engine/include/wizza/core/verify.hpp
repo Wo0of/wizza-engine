@@ -692,13 +692,15 @@ private:
     cudaStream_t df_side_[2] = {};
     cudaEvent_t df_fork_ = nullptr;
     cudaEvent_t df_join_[2] = {};
-    // [sel_long_][T]: 1 is the long-context QSA select (WIZZA_SELECT_LONG=1: multi-CTA top-k, shuffle-free decode
-    // scores; see run()); without it only [0] is ever captured
+    // [graph_slot()][T]: bit 0 = sel_long_ (WIZZA_SELECT_LONG=1), bit 1 = kv_pf_now_ (early KV prefetch active past kv_pf_min_pos_)
     // (per window size T = 1..kVerifyLongT: a solo window is at most 8 rows (16 with --lookup-max-t), but a merge window of a wide batch is not)
-    cudaGraphExec_t exec_[2][wizza::kernels::kVerifyLongT + 1] = {};
-    cudaGraphExec_t exec_nr_[2][wizza::kernels::kVerifyLongT + 1] = {};   // #871: the doorbell variant of a stage that is all-resident otherwise
-    bool launched_[2][wizza::kernels::kVerifyLongT + 1] = {}, launched_nr_[2][wizza::kernels::kVerifyLongT + 1] = {};   ///< this graph has been launched once (early_ple_flag: a cold first launch raises the PLE flag first)
+    cudaGraphExec_t exec_[4][wizza::kernels::kVerifyLongT + 1] = {};
+    cudaGraphExec_t exec_nr_[4][wizza::kernels::kVerifyLongT + 1] = {};   // #871: the doorbell variant of a stage that is all-resident otherwise
+    bool launched_[4][wizza::kernels::kVerifyLongT + 1] = {}, launched_nr_[4][wizza::kernels::kVerifyLongT + 1] = {};   ///< this graph has been launched once (early_ple_flag: a cold first launch raises the PLE flag first)
     int sel_long_ = 0;
+    bool kv_pf_now_ = false;
+    int64_t kv_pf_min_pos_ = 0;
+    int graph_slot() const { return (sel_long_ & 1) | (kv_pf_now_ ? 2 : 0); }
     // fork 34a35db (WIZZA_SIDE_MIXER=1): the GDN gates and the QSA indexer on a branch of the window's graph beside the
     // mixer's projections, joined before the recurrence / the attention
     cudaStream_t side_ = nullptr;
@@ -706,6 +708,16 @@ private:
     // fork b063c13 (WIZZA_SIDE_MIXER=2): a second branch for the GDN gate projection and the QSA queries' chain
     cudaStream_t side2_ = nullptr;
     cudaEvent_t pfork_ = nullptr, pjoin_ = nullptr;
+    // Early speculative KV prefetch (default ON when KV streaming is active; WIZZA_KV_EARLY_PF=0 disables):
+    // runs the target QSA layer's indexer from layer -1 on a CUDA-graph-capturable side stream and prefetches
+    // up to kv_pf_max_miss_ missed KV blocks from host RAM so they arrive before exact resolve.
+    bool kv_pf_on_ = false;
+    int kv_pf_lead_ = 1;
+    int kv_pf_hc_ = 1;
+    int kv_pf_rows_ = 0;
+    int64_t kv_pf_max_miss_ = 512;
+    cudaStream_t kv_pf_stream_ = nullptr;
+    cudaEvent_t kv_pf_fork_ = nullptr, kv_pf_idx_done_ = nullptr, kv_pf_join_ = nullptr;
     bool capture_oom_ = false;          // the last capture's instantiate found no VRAM (prepare)
     cudaGraphExec_t commit_exec_ = nullptr;
 
@@ -803,6 +815,9 @@ private:
     float* tail_snap_ = nullptr;                              // per QSA layer
     int32_t* sel_ = nullptr;
     int32_t* topk_scratch_ = nullptr;   // qsa_block_topk_long's multi-CTA exchange (WIZZA_SELECT_LONG=1 only)
+    float *pf_R_ = nullptr, *pf_mixed_ = nullptr, *pf_lo_ = nullptr, *pf_rs_ = nullptr, *pf_xn_ = nullptr;
+    float *pf_qidx_ = nullptr, *pf_scores_ = nullptr;
+    int32_t* pf_sel_ = nullptr;
     float *logits_ = nullptr, *w_ = nullptr, *shared_ = nullptr, *parts_ = nullptr, *hit_out_ = nullptr;
     int32_t *ids_ = nullptr, *hit_slot_ = nullptr, *hit_dst_ = nullptr, *hit_count_ = nullptr;
     int32_t* plan_ = nullptr;                                     // device copy of the plan block

@@ -295,7 +295,7 @@ def _print_status(color: bool) -> None:
 
 
 def _render_menu(color: bool) -> None:
-    _set_title("WIZZA ENGINE v2.0 - SMART LAUNCHER")
+    _set_title("WIZZA ENGINE v2.2 - SMART LAUNCHER")
     online = _port_open("127.0.0.1", 8090)
     hw = probe_hardware(WIZZA_ROOT)
     cp = WIZZA_ROOT / "config" / "wizza-qwen4-focus.json"
@@ -338,7 +338,7 @@ def _render_menu(color: bool) -> None:
         print(_grad(ln, (s0, s1, s2), bold=True, color=color))
     print(
         "  "
-        + _grad("  HYPERCORE v2.0  //  PURE WIZZA  //  SMART AUTO-HARDWARE TUNER  (ZERO-CONFIG PORTABLE)", bold=True, color=color)
+        + _grad("  HYPERCORE v2.2  //  PURE WIZZA  //  AUTO-PACK + SMART AUTO-TUNER  (ZERO-CONFIG PORTABLE)", bold=True, color=color)
     )
     print(_grad(bar, bold=True, color=color))
 
@@ -373,7 +373,7 @@ def _render_menu(color: bool) -> None:
     print(
         f"    {_c('[1]', (215, 255, 30), True, color)} {_c('START FOCUS', (215, 255, 30), True, color)}      "
         f"{_c('(Recommended · Fastest)', (165, 255, 95), False, color)}  "
-        f"{_c('Qwen4 Exact DFlash2 · Zero Bias · Prefill ~5,400 · 117-299 tok/s', (120, 195, 130), False, color)}"
+        f"{_c('Qwen4 Indexed Q8_0 DFlash2 · Zero Bias · Prefill-Warm · 167-220 tok/s', (120, 195, 130), False, color)}"
     )
     print(
         f"    {_c('[2]', (120, 250, 75), True, color)} {_c('START TURBO', (120, 250, 75), True, color)}      "
@@ -461,6 +461,20 @@ def main(argv: list[str] | None = None) -> int:
         if cmd in ("run", "load", "auto") and len(args) >= 2:
             sub_mode = args[2].strip().lower() if len(args) >= 3 and args[2].strip().lower() in ("focus", "hyper", "turbo", "lossless") else "focus"
             return _launch_auto(args[1], color, mode=sub_mode)
+        if cmd in ("pack", "autopack") and len(args) >= 2:
+            tools_dir = WIZZA_ROOT / "tools"
+            if str(tools_dir) not in sys.path:
+                sys.path.insert(0, str(tools_dir))
+            from wizza_autopack import _cli_main as autopack_cli
+
+            target = Path(args[1])
+            if target.is_dir():
+                ggufs = [p for p in sorted(target.rglob("*.gguf")) if not p.name.lower().startswith(("mtp-", "dflash-"))]
+                if not ggufs:
+                    print(_c(f"  [wizza-pack] ERROR: No .gguf found inside {target}", (255, 95, 95), True, color))
+                    return 1
+                target = ggufs[0]
+            return autopack_cli(["--gguf", str(target), *args[2:]])
         if cmd in ("models", "list", "ls"):
             _print_discovered_models(color)
             return 0
@@ -476,7 +490,7 @@ def main(argv: list[str] | None = None) -> int:
             webbrowser.open("http://127.0.0.1:8090/")
             return 0
         if cmd in ("-h", "--help", "help"):
-            print("Usage: WIZZA.cmd [focus|turbo|hyper|lossless|flashnext|mistral5|muse [adaptive|fixed|stock]|models|run <path-or-name>|check|status|studio|stop]")
+            print("Usage: WIZZA.cmd [focus|turbo|hyper|lossless|flashnext|mistral5|muse [adaptive|fixed|stock]|models|run <path-or-name>|pack <gguf>|check|status|studio|stop]")
             return 0
         # Direct drop-in: `WIZZA.cmd path\to\model.gguf`
         if Path(args[0]).exists():

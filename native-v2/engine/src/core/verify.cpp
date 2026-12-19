@@ -785,6 +785,7 @@ Verifier::~Verifier() {
     }
     if (cs_) cudaStreamSynchronize(cs_);
     if (sh_cs_) cudaStreamSynchronize(sh_cs_);
+    if (kv_pf_stream_) cudaStreamSynchronize(kv_pf_stream_);
     for (auto& row : exec_)
         for (auto& e : row)
             if (e) cudaGraphExecDestroy(e);
@@ -821,6 +822,10 @@ Verifier::~Verifier() {
     if (side2_) cudaStreamDestroy(side2_);
     for (cudaEvent_t e : {mfork_, mjoin_, pfork_, pjoin_})
         if (e) cudaEventDestroy(e);
+    if (kv_pf_stream_) cudaStreamDestroy(kv_pf_stream_);
+    if (kv_pf_fork_) cudaEventDestroy(kv_pf_fork_);
+    if (kv_pf_idx_done_) cudaEventDestroy(kv_pf_idx_done_);
+    if (kv_pf_join_) cudaEventDestroy(kv_pf_join_);
     if (commit_done_) cudaEventDestroy(commit_done_);
     if (ev_done_) cudaEventDestroy(ev_done_);
     if (ev_commit_) cudaEventDestroy(ev_commit_);
@@ -1206,6 +1211,62 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         const auto& lay = wizza::kernels::cpu::expert_layout();
         for (size_t l = 0; lay.native && l < lay.fmt.size(); ++l) had_gu_any = had_gu_any || lay.fmt[l].had_gu;
     }
+    // Early speculative KV prefetch: default ON whenever KV streaming (kv_mode == 1) is active on this stage.
+    // WIZZA_KV_EARLY_PF=0 disables; knobs: WIZZA_KV_EARLY_LEAD (default 1), WIZZA_KV_EARLY_HC (default 1),
+    // WIZZA_KV_EARLY_ROWS (default 0 = all rows), WIZZA_KV_EARLY_MAX_MISS (default 512 blocks/slots).
+    kv_pf_on_ = false;
+    kv_pf_now_ = false;
+    kv_pf_min_pos_ = 0;
+    kv_pf_lead_ = 1;
+    kv_pf_hc_ = 1;
+    kv_pf_rows_ = 0;
+    kv_pf_max_miss_ = 512;
+#if !defined(WIZZA_GPU_METAL)
+    {
+        const char* v = std::getenv("WIZZA_KV_EARLY_PF");
+        const bool enabled = (v == nullptr || v[0] == '\0') ? true : (std::atoi(v) != 0);
+        if (enabled && g.qsa_interval >= 2) {
+            int64_t qi_scan = 0;
+            bool any_streamed_qsa = false;
+            int64_t min_res_cells = 0;
+            for (int64_t l = 0; l < g.n_layers; ++l) {
+                if (is_qsa_layer(g, l)) {
+                    if (l >= lb_ && l < le_ && ss.qsa_states != nullptr &&
+                        qi_scan >= ss.qsa_ord0 && qi_scan < ss.qsa_ord0 + ss.qsa_alloc &&
+                        ss.qsa_states[qi_scan].kv_mode == 1) {
+                        any_streamed_qsa = true;
+                        const int64_t slots = ss.qsa_states[qi_scan].n_slots;
+                        const int64_t rc = (slots > 1 ? (slots - 1) : slots) * s.page_size;
+                        if (rc > 0 && (min_res_cells == 0 || rc < min_res_cells)) min_res_cells = rc;
+                    }
+                    ++qi_scan;
+                }
+            }
+            if (any_streamed_qsa) {
+                kv_pf_on_ = true;
+                kv_pf_min_pos_ = min_res_cells;
+                if (const char* e = std::getenv("WIZZA_KV_EARLY_MIN_POS"); e != nullptr && e[0] != 0) {
+                    kv_pf_min_pos_ = (int64_t) std::atoll(e);
+                    if (kv_pf_min_pos_ < 0) kv_pf_min_pos_ = 0;
+                }
+                if (const char* e = std::getenv("WIZZA_KV_EARLY_LEAD"); e != nullptr && e[0] != 0)
+                    kv_pf_lead_ = std::atoi(e);
+                if (kv_pf_lead_ < 1) kv_pf_lead_ = 1;
+                if (kv_pf_lead_ >= (int) g.qsa_interval) kv_pf_lead_ = (int) g.qsa_interval - 1;
+                if (const char* e = std::getenv("WIZZA_KV_EARLY_HC"); e != nullptr && e[0] != 0)
+                    kv_pf_hc_ = std::atoi(e) != 0 ? 1 : 0;
+                if (const char* e = std::getenv("WIZZA_KV_EARLY_ROWS"); e != nullptr && e[0] != 0) {
+                    kv_pf_rows_ = std::atoi(e);
+                    if (kv_pf_rows_ < 0) kv_pf_rows_ = 0;
+                }
+                if (const char* e = std::getenv("WIZZA_KV_EARLY_MAX_MISS"); e != nullptr && e[0] != 0) {
+                    kv_pf_max_miss_ = (int64_t) std::atoll(e);
+                    if (kv_pf_max_miss_ < 0) kv_pf_max_miss_ = 0;
+                }
+            }
+        }
+    }
+#endif
     // ---- the device arena: the same sequence counted, then carved
     auto carve = [&](Bump& b) {
         tok_ = b.take<int32_t>(T); step_ = b.take<int32_t>(T * wizza::kernels::kStepCount);
@@ -1228,6 +1289,16 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         scores_ = b.take<float>(T * (uint64_t) max_blocks_); sel_ = b.take<int32_t>(T * (uint64_t) cap_);
         if (select_long_on() && wizza::kernels::qsa_topk_multi_scratch_ints(T) > 0)   // WIZZA_SELECT_LONG only
             topk_scratch_ = b.take<int32_t>((uint64_t) wizza::kernels::qsa_topk_multi_scratch_ints(T));
+        if (kv_pf_on_) {
+            pf_R_ = b.take<float>(T * HC * N);
+            pf_mixed_ = b.take<float>(T * N);
+            pf_lo_ = b.take<float>(T * (uint64_t) g.hc_lr);
+            pf_rs_ = b.take<float>(T * HC);
+            pf_xn_ = b.take<float>(T * HC * N);
+            pf_qidx_ = b.take<float>(T * IQ * ID);
+            pf_scores_ = b.take<float>(T * (uint64_t) max_blocks_);
+            pf_sel_ = b.take<int32_t>(T * (uint64_t) cap_);
+        }
         attn_ = b.take<float>(T * NH * HD); attn32_ = b.take<float>(T * NH * HD);
         attn_scratch_ = b.take<float>(T * (uint64_t) attn_scratch_floats_);
         tail_snap_ = b.take<float>(nQ * TS);
@@ -1236,7 +1307,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         hit_slot_ = b.take<int32_t>(T * K); hit_dst_ = b.take<int32_t>(T * K); hit_count_ = b.take<int32_t>(4);
         plan_ = b.take<int32_t>(2 * ((uint64_t) plan_i32_ + 16));
         hit_plan_ = b.take<int32_t>(2 * ((uint64_t) plan_i32_ + 16));
-        staging_ = b.take<uint8_t>((uint64_t) kStagingBlobs * wizza::kernels::cpu::expert_layout().max_blob);
+        staging_ = !no_pcie_share_ ? b.take<uint8_t>((uint64_t) kStagingBlobs * wizza::kernels::cpu::expert_layout().max_blob) : nullptr;
         hit_xq_ = b.take<uint8_t>(T * (N / 32) * 34); hit_xs_ = b.take<float>(T * (N / 32));
         nat_xq_ = b.take<uint8_t>(T * (N / 32) * 36);
         nat_xr_ = had_gu_any ? b.take<float>(T * N) : nullptr;
@@ -1314,7 +1385,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         had_sh_ = wizza::kernels::hadamard_device_signs(wizza::kernels::cpu::hadamard_signs((int) g.n_ff), (int) g.n_ff);
     }
     sink_.staging = (unsigned long long) staging_;
-    sink_.staging_cap = kStagingBlobs;
+    sink_.staging_cap = staging_ ? kStagingBlobs : 0;
     (void) TS;
     // WIZZA_GRAPH_PRIO=1 (opt-in): the window's streams carry priorities that their captured kernel
     // nodes keep (the window graph is instantiated with cudaGraphInstantiateFlagUseNodePriority): the GDN gates / QSA
@@ -1434,6 +1505,30 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         cudaEventCreateWithFlags(&pjoin_, cudaEventDisableTiming) != cudaSuccess)) {
         err = "verify: the mixer branch's stream / events could not be created";
         return false;
+    }
+    if (kv_pf_on_) {
+        bool pf_ok = false;
+#if !defined(WIZZA_USE_HIP) && !defined(WIZZA_HIP_GFX906)
+        int pf_lo = 0, pf_hi = 0;
+        if (cudaDeviceGetStreamPriorityRange(&pf_lo, &pf_hi) == cudaSuccess && pf_lo != pf_hi &&
+            cudaStreamCreateWithPriority(&kv_pf_stream_, cudaStreamNonBlocking, pf_lo) == cudaSuccess) {
+            pf_ok = true;
+        } else {
+            (void) cudaGetLastError();
+        }
+#endif
+        if (!pf_ok && cudaStreamCreateWithFlags(&kv_pf_stream_, cudaStreamNonBlocking) != cudaSuccess) {
+            err = "verify: early KV prefetch stream could not be created";
+            return false;
+        }
+        if (cudaEventCreateWithFlags(&kv_pf_fork_, cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&kv_pf_idx_done_, cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&kv_pf_join_, cudaEventDisableTiming) != cudaSuccess) {
+            err = "verify: early KV prefetch events could not be created";
+            return false;
+        }
+        std::fprintf(stderr, "wizza verify: early KV prefetch on (lead=%d, hc=%d, rows=%d, max_miss=%lld, min_pos=%lld)\n",
+                     kv_pf_lead_, kv_pf_hc_, kv_pf_rows_, (long long) kv_pf_max_miss_, (long long) kv_pf_min_pos_);
     }
     // E-6: a layer whose routed experts are all resident is planned on the device (WIZZA_VERIFY_DEVICE_PLAN=1 or
     // WIZZA_VERIFY_DEVICE_HITS=1: bitwise exact, off by default unless arch defaults opt in).  WIZZA_VERIFY_DEVICE_HITS=1
@@ -1739,6 +1834,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         }
     }
 
+    const bool kv_pf_active = kv_pf_on_ && kv_pf_now_ && !batch_rec_;
+    int64_t kv_pf_pending_qsa = -1;
+    int64_t kv_pf_idx_pending_qsa = -1;
+
     // ---------------------------------------------------------------- pre(l, group): up to the ring
     auto pre = [&](int64_t l, int grp) -> bool {
         const int tb = tb_[grp], te = te_[grp], n = te - tb;
@@ -1898,6 +1997,145 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             inputs_pending = false;
         }
         stamp(l, 1, grp);
+#if !defined(WIZZA_GPU_METAL)
+        // Early speculative KV prefetch: fork right after gr_read_group(0) at layer l = l_target - lead so
+        // R_/mixed_ and step_/pos_ are ready on cs before cs mutates R_ or mixed_. Runs on kv_pf_stream_ using
+        // dedicated scratch and joins before target QSA layer's idx_append / qsa_kv_resolve.
+        if (kv_pf_active && (grp == 0 ? (kv_pf_pending_qsa < 0) : (kv_pf_pending_qsa >= 0))) {
+            const int64_t l_target = l + kv_pf_lead_;
+            int64_t qi_target = -1;
+            if (l_target < le_ && is_qsa_layer(g, l_target)) {
+                qi_target = qsa_idx[(size_t) l_target];
+            }
+            const bool grp_ok = (grp == 0) || (qi_target == kv_pf_pending_qsa);
+            const int pf_n = (kv_pf_rows_ > 0) ? std::max(0, std::min(n, kv_pf_rows_ - tb)) : n;
+            if (grp_ok && pf_n > 0 && qi_target >= 0 && ss.qsa_states[(size_t) qi_target].kv_mode == 1) {
+                const QsaState& st_t = ss.qsa_states[(size_t) qi_target];
+                const LayerView vt(wt, l_target);
+                const WeightRef* wiq_t = need(vt, "indexer.q_proj.weight", err);
+                const WeightRef* wiqn_t = need(vt, "indexer.q_norm.weight", err);
+                if (!wiq_t || !wiqn_t) return false;
+                const WeightRef *wn_t = nullptr, *wd_t = nullptr, *wu_t = nullptr;
+                if (kv_pf_hc_ != 0) {
+                    wn_t = need(vt, "hc_attn_norm.weight", err);
+                    wd_t = need(vt, "hc_attn_down.weight", err);
+                    wu_t = need(vt, "hc_attn_up.weight", err);
+                    if (!wn_t || !wd_t || !wu_t) return false;
+                }
+                float* pf_R_g = pf_R_ + (size_t) tb * HC * N;
+                float* pf_mixed_g = pf_mixed_ + (size_t) tb * N;
+                float* pf_xn_g = pf_xn_ + (size_t) tb * HC * N;
+                float* pf_qidx_g = pf_qidx_ + (size_t) tb * IQ * ID;
+                float* pf_scores_g = pf_scores_ + (size_t) tb * max_blocks_;
+                int32_t* pf_sel_g = pf_sel_ + (size_t) tb * cap_;
+                if (kv_pf_hc_ != 0) {
+                    if (cudaMemcpyAsync(pf_R_g, Rt(tb), (size_t) pf_n * HC * N * sizeof(float),
+                                        cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
+                        err = "verify: early KV prefetch R copy failed";
+                        return false;
+                    }
+                } else {
+                    if (cudaMemcpyAsync(pf_mixed_g, mixed_ + (size_t) tb * N, (size_t) pf_n * N * sizeof(float),
+                                        cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
+                        err = "verify: early KV prefetch mixed copy failed";
+                        return false;
+                    }
+                }
+                if (cudaEventRecord(kv_pf_fork_, cs) != cudaSuccess ||
+                    cudaStreamWaitEvent(kv_pf_stream_, kv_pf_fork_, 0) != cudaSuccess) {
+                    err = "verify: early KV prefetch fork failed";
+                    return false;
+                }
+                try {
+                    if (kv_pf_hc_ != 0) {
+                        FusedGrArgs pfa[kFusedGrWideT];
+                        for (int k = 0; k < pf_n; ++k) {
+                            FusedGrArgs& a = pfa[k];
+                            a.R = pf_R_g + (size_t) k * HC * N;
+                            a.R_out = nullptr;
+                            a.apply = false;
+                            a.w_norm = (const float*) wn_t->data;
+                            a.w_down = (const uint16_t*) wd_t->data;
+                            a.w_up = (const uint16_t*) wu_t->data;
+                            a.w_inject = nullptr;
+                            a.q8_down = (const uint8_t*) wd_t->hc_q8;
+                            a.q8_up = (const uint8_t*) wu_t->hc_q8;
+                            a.q8_inject = nullptr;
+                            a.s_down = wd_t->q8_scale;
+                            a.s_up = wu_t->q8_scale;
+                            a.eps = EPS;
+                            a.lo = pf_lo_ + (size_t) (tb + k) * g.hc_lr;
+                            a.rs = pf_rs_ + (size_t) (tb + k) * HC;
+                            a.inject_out = nullptr;
+                            a.mixed = pf_mixed_g + (size_t) k * N;
+                        }
+                        fused_gr_read_multi(pfa, pf_n, pf_xn_g, kv_pf_stream_);
+                    }
+                    if (pf_n > 1) {
+                        bf16_gemv_fp32_mmvf_multi(pf_mixed_g, N, (const uint16_t*) wiq_t->data, pf_qidx_g,
+                                                  IQ * ID, N, IQ * ID, pf_n, kv_pf_stream_);
+                    } else {
+                        bf16_gemv_fp32_mmvf(pf_mixed_g, (const uint16_t*) wiq_t->data, pf_qidx_g,
+                                            (int) N, (int) (IQ * ID), kv_pf_stream_);
+                    }
+                    const int pf_rows = (int) (pf_n * IQ);
+                    const int32_t* pf_pos = pos_i + (size_t) tb * IQ;
+                    if (native_qsa_enabled() && native_rope_enabled() &&
+                        native_norm_rope_usable((int) ID, (int) s.n_rot)) {
+                        native_qsa_rms_norm_rope(pf_qidx_g, (int) ID, (const float*) wiqn_t->data, pf_qidx_g,
+                                                 pf_rows, (int) ID, (int) s.n_rot, EPS, rope_scaling(),
+                                                 pf_pos, kv_pf_stream_);
+                    } else {
+                        if (native_qsa_enabled())
+                            native_qsa_rms_norm_weighted(pf_qidx_g, (const float*) wiqn_t->data, pf_qidx_g,
+                                                         (int) ID, pf_rows, EPS, kv_pf_stream_);
+                        else
+                            rms_norm_weighted(pf_qidx_g, (const float*) wiqn_t->data, pf_rows, (int) ID,
+                                              EPS, kv_pf_stream_);
+                        if (native_rope_enabled())
+                            native_rope_apply(pf_qidx_g, pf_qidx_g, pf_rows, (int) ID, (int) s.n_rot,
+                                              rope_scaling(), pf_pos, kv_pf_stream_);
+                        else
+                            rope_neox_apply(pf_qidx_g, pf_qidx_g, pf_rows, (int) ID, (int) s.n_rot,
+                                            st_t.cos_tab, st_t.sin_tab, pf_pos, kv_pf_stream_);
+                    }
+                    if (sel_long_) {
+                        qsa_block_scores_long(st_t.idx_pooled, st_t.idx_dead, pf_qidx_g,
+                                              step_ + (size_t) tb * kStepCount, pf_n, max_blocks_, s,
+                                              pf_scores_g, kv_pf_stream_, -1);
+                        qsa_block_topk_long(pf_scores_g, step_ + (size_t) tb * kStepCount, pf_n,
+                                            max_blocks_, cap_, s, pf_sel_g, kv_pf_stream_, -1, topk_scratch_);
+                        if (cudaEventRecord(kv_pf_idx_done_, kv_pf_stream_) != cudaSuccess) {
+                            err = "verify: early KV prefetch idx_done record failed";
+                            return false;
+                        }
+                    } else {
+                        qsa_block_scores(st_t.idx_pooled, st_t.idx_dead, pf_qidx_g,
+                                         step_ + (size_t) tb * kStepCount, pf_n, max_blocks_, s,
+                                         pf_scores_g, kv_pf_stream_);
+                        if (cudaEventRecord(kv_pf_idx_done_, kv_pf_stream_) != cudaSuccess) {
+                            err = "verify: early KV prefetch idx_done record failed";
+                            return false;
+                        }
+                        qsa_block_topk(pf_scores_g, step_ + (size_t) tb * kStepCount, pf_n, max_blocks_,
+                                       cap_, s, pf_sel_g, kv_pf_stream_);
+                    }
+                    kv_stream_prefetch(st_t.map, qsa_attn_pools(st_t), st_t.host, qsa_kv_format(st_t),
+                                       pf_sel_g, step_ + (size_t) tb * kStepCount, step_, pf_n, cap_,
+                                       kv_pf_max_miss_, s, kv_pf_stream_);
+                } catch (const std::exception& e) {
+                    err = std::string("verify early KV prefetch: ") + e.what();
+                    return false;
+                }
+                if (cudaEventRecord(kv_pf_join_, kv_pf_stream_) != cudaSuccess) {
+                    err = "verify: early KV prefetch join record failed";
+                    return false;
+                }
+                kv_pf_pending_qsa = qi_target;
+                kv_pf_idx_pending_qsa = qi_target;
+            }
+        }
+#endif
         float* xm = mixed_ + tb * N;
         bool il_ready = false;   // xil_ holds xq_'s interleaved copy (reset whenever xq_ is rewritten)
         // a projection input's q8_1 blocks and their interleaved copy in one launch (native_quantize_q8_1_il, the same
@@ -2390,6 +2628,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     if (!branch(mfork_, cs, side_, "fork")) return false;
                     idx_key(side_);
                     idx_snap(side_);
+                    if (kv_pf_idx_pending_qsa == qi) {
+                        if (cudaStreamWaitEvent(side_, kv_pf_idx_done_, 0) != cudaSuccess) {
+                            err = "verify: early KV prefetch idx_done join failed";
+                            return false;
+                        }
+                        kv_pf_idx_pending_qsa = -1;
+                    }
                     idx_append(side_);
                     idx_query(side_);
                     idx_select(side_);
@@ -2479,7 +2724,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     } else
                         kv_append_step(st.k_pool, st.v_pool, st.page_table, step_t, kc, vc, s, cs, &st.host);
                 }
-                if (!sidem) idx_append(cs);
+                if (!sidem) {
+                    if (kv_pf_idx_pending_qsa == qi) {
+                        if (cudaStreamWaitEvent(cs, kv_pf_idx_done_, 0) != cudaSuccess) {
+                            err = "verify: early KV prefetch idx_done join failed";
+                            return false;
+                        }
+                        kv_pf_idx_pending_qsa = -1;
+                    }
+                    idx_append(cs);
+                }
                 stamp(l, 9, grp);
                 if (qbr) {
                     join(1);   // the indexer query, for the block scores
@@ -2643,6 +2897,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     return false;
                 }
                 stamp(l, 11, grp);
+                if (kv_pf_pending_qsa == qi) {
+                    if (cudaStreamWaitEvent(cs, kv_pf_join_, 0) != cudaSuccess) {
+                        err = "verify: early KV prefetch join failed";
+                        return false;
+                    }
+                    kv_pf_pending_qsa = -1;
+                }
                 // KV streaming: the n selections' blocks resident (device-side, inside the graph)
                 qsa_kv_resolve(st, *g_, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, n, cap_, cs);
                 stamp(l, 12, grp);
@@ -3159,6 +3420,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             if (!post(l, grp)) return false;
             if (l + 1 < le_ && !pre(l + 1, grp)) return false;
         }
+    if (kv_pf_pending_qsa >= 0) {
+        if (cudaStreamWaitEvent(cs, kv_pf_join_, 0) != cudaSuccess) {
+            err = "verify: early KV prefetch trailing join failed";
+            return false;
+        }
+        kv_pf_pending_qsa = -1;
+    }
     if (le_ < g.n_layers) {   // a layer split's earlier stage: hand the residual on, no head
         float* hout = hand_out_ + (size_t) hrow0 * HB;
         if (hflag_out_d_ != nullptr && !batch_rec_) {   // the overlapped split: payload + the next stage's flag
@@ -3425,7 +3693,8 @@ void Verifier::refresh_ar() {
 
 bool Verifier::capture(int T, std::string& err) {
     const auto cap_t0 = std::chrono::steady_clock::now();
-    cudaGraphExec_t& exec_t = ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T];
+    const int gs = graph_slot();
+    cudaGraphExec_t& exec_t = ar_off_ ? exec_nr_[gs][T] : exec_[gs][T];
     if (exec_t != nullptr) return true;
     {   // said before the capture: a process that exits inside it (#1275: Windows, 313 MiB free) leaves this line as the trace
         size_t free_b = 0, total_b = 0;
@@ -3883,7 +4152,8 @@ bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string
     const OnDevice on_device(device_);
     prelaunched_ = 0;
     sel_long_ = select_long_on() && pos0 + T >= select_long_at() ? 1 : 0;   // the variant the previous stage captured
-    cudaGraphExec_t exec_t = ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T];   // #871: the variant the previous stage refreshed
+    kv_pf_now_ = kv_pf_on_ && (pos0 + T > kv_pf_min_pos_);
+    cudaGraphExec_t exec_t = ar_off_ ? exec_nr_[graph_slot()][T] : exec_[graph_slot()][T];   // #871: the variant the previous stage refreshed
     if (T < 1 || T > max_t_ || exec_t == nullptr) { err = "verify: prelaunch before the window was captured"; return false; }
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU (#267); restart the engine"; return false; }
     if (pos0 + T > ss_->qsa_states[ss_->qsa_primary()].max_cells) { err = "verify: the window runs past the context"; return false; }
@@ -4008,12 +4278,14 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     if (!pre) refresh_ar();
     // WIZZA_SELECT_LONG: the select kernels this window's context pays off with (the same on every stage)
     sel_long_ = select_long_on() && pos0 + T >= select_long_at() ? 1 : 0;
+    kv_pf_now_ = kv_pf_on_ && (pos0 + T > kv_pf_min_pos_);
     if (!capture(T, err) || !capture_commit(err)) return false;
     const bool chain = chain_overlap();
     if (chain) {   // capture the next stage's window here, on this thread, so the helper only stages and launches
         const OnDevice on_next(next_->device_);
         next_->refresh_ar();                     // #871: the variant its prelaunch and its run() will both use
         next_->sel_long_ = sel_long_;
+        next_->kv_pf_now_ = next_->kv_pf_on_ && (pos0 + T > next_->kv_pf_min_pos_);
         if (!next_->capture(T, err) || !next_->capture_commit(err)) return false;
     }
     VDBG("captured; staging\n");
@@ -4036,7 +4308,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 #endif
     const bool test_stall = g_test_stall > 0 && windows + 1 == g_test_stall;   // #267 test hook (off: false)
     bool flag_raised = false;   // the PLE flag went up before the launch (early_ple_flag_mode)
-    bool& graph_launched = ar_off_ ? launched_nr_[sel_long_][T] : launched_[sel_long_][T];
+    bool& graph_launched = ar_off_ ? launched_nr_[graph_slot()][T] : launched_[graph_slot()][T];
     if (!pre && ar_on() && !test_stall && (early_ple_flag_mode() == 1 || (early_ple_flag_mode() == 2 && !graph_launched))) {
         if (do_ple) {
             const Clock::time_point tp = Clock::now();
@@ -4108,7 +4380,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 return false;
             }
         }
-        launch_o.emplace(ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T], cs_, device_, threaded_launch,
+        launch_o.emplace(ar_off_ ? exec_nr_[graph_slot()][T] : exec_[graph_slot()][T], cs_, device_, threaded_launch,
                          [this] { (void) release_gpu_waits(5000); });
         const cudaError_t le = launch_o->status();
         if (probe_this) {
@@ -4127,7 +4399,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 return false;
             }
         }
-        const cudaError_t le = cudaGraphLaunch(ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T], cs_);
+        const cudaError_t le = cudaGraphLaunch(ar_off_ ? exec_nr_[graph_slot()][T] : exec_[graph_slot()][T], cs_);
 #endif
         trace_ev("LAUNCHED", -1, -1, (int64_t) le);
         graph_launched = true;
@@ -4590,9 +4862,9 @@ void Verifier::set_plan_slot(int grp) {
     sink_.dst2 = (unsigned long long*) (base + dst2_off_);
     const int G = last_batch_ ? 1 : (groups_[last_t_] > 0 ? groups_[last_t_] : 1);
     const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
-    sink_.staging = (unsigned long long) (staging_ + (size_t) (grp * per) * wizza::kernels::cpu::expert_layout().max_blob);
+    sink_.staging = staging_ ? (unsigned long long) (staging_ + (size_t) (grp * per) * wizza::kernels::cpu::expert_layout().max_blob) : 0;
     sink_.device_hits_only = !last_batch_ && device_hits_active();
-    sink_.staging_cap = per;
+    sink_.staging_cap = staging_ ? per : 0;
     const int tb = G == 2 && grp == 1 ? (last_t_ + 1) / 2 : 0;
     // WIZZA_P2P_DECODE_SCATTER=1 (opt-in; #6023 had it always on): the decode peer writes its experts' outputs straight into this
     // buffer over P2P (expert_pool_dispatch_multi); unset, they come back through the host as before.
@@ -4928,6 +5200,7 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err
     for (int t = 0; t < S; ++t) brow_[t] = rows[t];
     std::string rerr;
     sel_long_ = 0;   // batch rows: the one-CTA select
+    kv_pf_now_ = false;
     const bool ok = record_window(S, cs_, rerr);
     batch_rec_ = false;
     row_base_ = 0;
@@ -5326,7 +5599,7 @@ bool Verifier::drop_window_graphs(int& dropped, std::string& err) {
         err = "verify: synchronizing before dropping the window graphs failed";
         return false;
     }
-    for (int s = 0; s < 2; ++s)
+    for (int s = 0; s < 4; ++s)
         for (int t = 0; t <= wizza::kernels::kVerifyLongT; ++t) {
             for (cudaGraphExec_t* e : {&exec_[s][t], &exec_nr_[s][t]})
                 if (*e != nullptr) {
@@ -5344,17 +5617,18 @@ bool Verifier::evict_window_graph(int keep_t, bool& evicted, std::string& err) {
     if (no_window_eviction_ || keep_t < 1) return true;
     bool have[wizza::kernels::kWindowMaxT + 1] = {};
     const int top = std::min<int>(max_t_, wizza::kernels::kWindowMaxT);
-    for (int t = 1; t <= top; ++t) have[t] = (ar_off_ ? exec_nr_[sel_long_][t] : exec_[sel_long_][t]) != nullptr;
+    const int gs = graph_slot();
+    for (int t = 1; t <= top; ++t) have[t] = (ar_off_ ? exec_nr_[gs][t] : exec_[gs][t]) != nullptr;
     const int victim = wizza::core::pick_window_victim(have, top, keep_t, prelaunched_);
     if (victim == 0) return true;
     if (cudaStreamSynchronize(cs_) != cudaSuccess) {
         err = "verify: synchronizing before window graph eviction failed";
         return false;
     }
-    cudaGraphExec_t& e = ar_off_ ? exec_nr_[sel_long_][victim] : exec_[sel_long_][victim];
+    cudaGraphExec_t& e = ar_off_ ? exec_nr_[gs][victim] : exec_[gs][victim];
     cudaGraphExecDestroy(e);
     e = nullptr;
-    (ar_off_ ? launched_nr_ : launched_)[sel_long_][victim] = false;   // the next graph of that size is a cold first launch again
+    (ar_off_ ? launched_nr_ : launched_)[gs][victim] = false;   // the next graph of that size is a cold first launch again
     evicted = true;
     return true;
 }
@@ -5514,7 +5788,7 @@ bool Verifier::prepare(int T, bool& no_vram, std::string& err) {
     if (next_ != nullptr || lb_ > 0) return true;
     const OnDevice on_device(device_);
     refresh_ar();
-    if ((ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]) != nullptr) return true;
+    if ((ar_off_ ? exec_nr_[graph_slot()][T] : exec_[graph_slot()][T]) != nullptr) return true;
     capture_oom_ = false;
     if (capture(T, err)) return true;
     no_vram = capture_oom_;
@@ -6150,12 +6424,16 @@ bool Verifier::capture_all(std::string& err) {
     } no_evict(no_window_eviction_);
     // WIZZA_SELECT_LONG: both select variants (see select_long_at): pl_launch takes the one its window's context
     // needs, and nothing can be captured once pipelined windows are in flight.  Without it only [0]
-    for (int sl = 0; sl < (select_long_on() ? 2 : 1); ++sl) {
-        sel_long_ = sl;
-        for (int T = 1; T <= max_t_; ++T)
-            if (!capture(T, err)) return false;
+    for (int pf = 0; pf < (kv_pf_on_ ? 2 : 1); ++pf) {
+        kv_pf_now_ = (pf != 0);
+        for (int sl = 0; sl < (select_long_on() ? 2 : 1); ++sl) {
+            sel_long_ = sl;
+            for (int T = 1; T <= max_t_; ++T)
+                if (!capture(T, err)) return false;
+        }
     }
     sel_long_ = 0;
+    kv_pf_now_ = false;
     if (!capture_commit(err)) return false;
     if ((ev_done_ == nullptr && cudaEventCreateWithFlags(&ev_done_, cudaEventDisableTiming) != cudaSuccess) ||
         (ev_commit_ == nullptr && cudaEventCreateWithFlags(&ev_commit_, cudaEventDisableTiming) != cudaSuccess)) {
@@ -6210,7 +6488,8 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     if (T < 1 || T > max_t_ || T > wizza::kernels::kVerifyMaxT) { err = "verify: window size out of range"; return false; }
     SessionState& ss = *ss_;
     if (pos0 + T > ss.qsa_states[ss.qsa_primary()].max_cells) { err = "verify: the window runs past the context"; return false; }
-    const int sl = select_long_on() && pos0 + T >= select_long_at() ? 1 : 0;   // the variant this window's context pays off with
+    const int sl = (select_long_on() && pos0 + T >= select_long_at() ? 1 : 0) |
+                   ((kv_pf_on_ && pos0 + T > kv_pf_min_pos_) ? 2 : 0);   // the variant this window's context pays off with
     if (exec_[sl][T] == nullptr || commit_exec_ == nullptr || ev_done_ == nullptr || pl_ple_rows_.empty()) {
         err = "verify: pipelined window not prepared (capture_all)";
         return false;

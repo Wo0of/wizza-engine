@@ -1,5 +1,5 @@
 {
-  "engine_brand": "WIZZA ENGINE v2.0 — HYPERCORE",
+  "engine_brand": "WIZZA ENGINE v2.2 — HYPERCORE",
   "exe": "bin/wizza-engine.exe",
   "auto_tune": true,
   "lib_dirs": [
@@ -84,7 +84,13 @@
     "WIZZA_TOPP_MIN_K": "4",
     "WIZZA_TOPP_COALESCE": "1",
     "WIZZA_VERIFY_DEVICE_HITS": "1",
-    "WIZZA_ROUTE_TAIL_SKIP": "0"
+    "WIZZA_ROUTE_TAIL_SKIP": "0",
+    "WIZZA_DF2_INDEXED_HEAD": "1",
+    "WIZZA_DF2_CB_HOST": "1",
+    "WIZZA_DF2_CB_PRUNED_VRAM": "1",
+    "WIZZA_DF2_CTX_ROWS": "1024",
+    "WIZZA_PREFILL_WARM_CACHE": "1",
+    "WIZZA_KV_EARLY_PF": "1"
   },
   "args": [
     "--pack",

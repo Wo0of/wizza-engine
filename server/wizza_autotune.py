@@ -1934,6 +1934,15 @@ def auto_tune_config(
     is_spark_uma = primary.is_dgx_spark or (primary.is_uma and v_gib >= 48.0)
     is_pcie5_x16 = (primary.pcie_gen >= 5 and primary.pcie_width >= 16 and not primary.is_uma)
     env["WIZZA_PF_HC_REGION"] = "1"
+    # Wizza v2.2 HyperCore lossless defaults (all NVIDIA CUDA series sm_75..sm_121):
+    # Zero-VRAM indexed Q8_0 draft head + 1,024 dynamic context rows + pruned VRAM codebooks +
+    # zero-D2H prefill-warmed expert cache + context-gated async early KV prefetch.
+    env.setdefault("WIZZA_DF2_INDEXED_HEAD", "1")
+    env.setdefault("WIZZA_DF2_CB_HOST", "1")
+    env.setdefault("WIZZA_DF2_CB_PRUNED_VRAM", "1")
+    env.setdefault("WIZZA_DF2_CTX_ROWS", "1024")
+    env.setdefault("WIZZA_PREFILL_WARM_CACHE", "1")
+    env.setdefault("WIZZA_KV_EARLY_PF", "1")
     env.pop("WIZZA_KV_SPILL_MIB", None)
     env.pop("WIZZA_PREFILL_STREAM_MIN", None)
     env.pop("WIZZA_BRANCH", None)
@@ -1992,7 +2001,7 @@ def auto_tune_config(
             max_ctx = 131072
             _set_arg(args, "--kv", kv_mode)
             _set_arg(args, "--max-context", str(max_ctx))
-            _set_arg(args, "--vram-reserve-mib", "576")
+            _set_arg(args, "--vram-reserve-mib", "704")
             _set_arg(args, "--prefill", "auto:16384")
             env["WIZZA_PREFILL_LEND_PCT"] = "90"
             env.pop("WIZZA_PREFILL_RING", None)
@@ -2003,7 +2012,7 @@ def auto_tune_config(
             max_ctx = 262144
             _set_arg(args, "--kv", kv_mode)
             _set_arg(args, "--max-context", str(max_ctx))
-            reserve_q4 = "640" if preset in ("focus", "lossless") else ("896" if preset == "turbo" else "960")
+            reserve_q4 = "768" if preset in ("focus", "lossless") else ("896" if preset == "turbo" else "960")
             _set_arg(args, "--vram-reserve-mib", reserve_q4)
             _set_arg(args, "--prefill", "auto:24576")
             env["WIZZA_PREFILL_LEND_PCT"] = "95"
@@ -2011,7 +2020,7 @@ def auto_tune_config(
                 env.pop("WIZZA_SPEC_COST", None)
             env.pop("WIZZA_PREFILL_RING", None)  # dynamic 512-slot PCIe streaming ring
             if preset == "focus":
-                # Focus: exact unbiased router + DFlash2 solo + tight 640 MiB reserve for maximum GPU MoE cache
+                # Focus v2.2: exact unbiased router + zero-VRAM Indexed Q8_0 DFlash2 + WDDM-safe 768 MiB reserve
                 env["WIZZA_ROUTE_PRIOR"] = "0"
                 env["WIZZA_TOPP_ENERGY"] = "0"
                 env["WIZZA_TOPP_COALESCE"] = "0"
@@ -2247,11 +2256,11 @@ def auto_tune_config(
     cfg["env"] = env
 
     if preset == "focus":
-        drafter_label = "DFlash2 Q4 Focus (Exact Router)"
+        drafter_label = "DFlash2 Indexed Q8_0 Focus (Exact Router)"
     elif env.get("WIZZA_DRAFT_AUTO_LANG") == "1":
-        drafter_label = "Hybrid MTP+DFlash2"
+        drafter_label = "Hybrid MTP+DFlash2 Indexed Q8_0"
     else:
-        drafter_label = "DFlash2 Q4"
+        drafter_label = "DFlash2 Indexed Q8_0"
     gdn_tc_label = (
         f"GDN-TC NP={env.get('WIZZA_GDN_TC_NP', '3')}"
         if env.get("WIZZA_GDN_TC") == "1"
