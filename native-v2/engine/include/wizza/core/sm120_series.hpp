@@ -41,6 +41,21 @@ inline bool sm120_series() {
 /// the device (raw cudaDevAttrComputeCapabilityMajor / Minor) is a 12.0 card, or emulates one (WIZZA_EMULATE_CC=120)
 inline bool is_sm120(int major, int minor) { return cc_major_of(major) == 12 && cc_minor_of(minor) == 0; }
 
+/// the device is a Blackwell Datacenter GPU (B100 / B200 / GB200: compute capability 10.0 / 10.3)
+inline bool is_sm100(int major, int minor) { return cc_major_of(major) == 10 && (cc_minor_of(minor) == 0 || cc_minor_of(minor) == 3); }
+
+/// WIZZA_SM100_PERF (read once): unset or anything but "0" = on
+inline bool sm100_series() {
+    static const bool on = [] {
+        const char* e = std::getenv("WIZZA_SM100_PERF");
+        return e == nullptr || std::atoi(e) != 0;
+    }();
+    return on;
+}
+
+/// Blackwell Datacenter default switch: on for sm_100 / sm_103 unless WIZZA_SM100_PERF=0
+inline bool sm100_default(int major, int minor) { return is_sm100(major, minor) && sm100_series(); }
+
 /// WIZZA_PLE_BATCH (the prompt path's batched PLE post-ops) when the user set nothing.  ON everywhere except one toolchain: an engine built with CUDA 12.8
 /// (CUDART_VERSION 12080..12089) running on a compute capability 12.0 card faults in the prompt path with it ("an illegal memory access", first error in the
 /// native PLE postops launch; RTX PRO 6000, driver 580, srv118; issues #220, #224; CMake already warns for a CUDA < 13.0 sm_120 build).  The same source built
@@ -57,8 +72,8 @@ inline bool ple_batch_resolve(const char* env, int cudart_version, bool hip, int
     return ple_batch_default(cudart_version, hip, major, minor);
 }
 
-/// the default of a bitwise switch of the set: on for a 12.0 card unless WIZZA_SM120_PERF=0
-inline bool sm120_default(int major, int minor) { return is_sm120(major, minor) && sm120_series(); }
+/// the default of a bitwise switch of the Blackwell set: on for sm_120 (RTX 50 / PRO Blackwell) or sm_100/103 (B100/B200) unless turned off
+inline bool sm120_default(int major, int minor) { return (is_sm120(major, minor) && sm120_series()) || sm100_default(major, minor); }
 
 /// the device is a GB10 (NVIDIA DGX Spark, compute capability 12.1, or emulates one)
 inline bool is_sm121(int major, int minor) { return cc_major_of(major) == 12 && cc_minor_of(minor) == 1; }

@@ -542,7 +542,8 @@ __global__ void doorbell_publish_res_kernel(const float* __restrict__ x, const i
     if ((int) threadIdx.x < k) {
         const int32_t id = ids[threadIdx.x];
         ids_out[threadIdx.x] = id;
-        if (d_res == nullptr || id < 0 || id >= n_expert || d_res[id] < 0) any_miss = 1;
+        // id == -1: pruned by WIZZA_TOPP_ENERGY (host skips it; no activation copy needed if no real misses remain)
+        if (id != -1 && (d_res == nullptr || id < 0 || id >= n_expert || d_res[id] < 0)) any_miss = 1;
     }
     if (__syncthreads_or(any_miss)) {
         for (int i = threadIdx.x; i < n; i += blockDim.x) x_out[i] = x[i];

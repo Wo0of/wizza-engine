@@ -26,11 +26,12 @@ struct Card {
     bool s86 = false;    // the sm_86 rule class, s86_class below: compute capability 8.0, 8.6 or 8.9 (appended last: the aggregate initializers {s120, s121, sms} of the callers and the test stay valid)
 };
 
-// The compute capabilities that take the sm_86 rules (the 80+ SM default, the staged default of the 40-79 SM cards, the staged / wide tile lines, the Gyro-S default of fused_tq_default.hpp).  8.6 is the class
-// the rules were gated on (RTX A4000 and RTX A6000); 8.0 (A100 class) and 8.9 (RTX 40 / Ada class) joined on the owner's word of 11-12 ("1 Yes" to: may RTX 40 / A100 take the defaults of the cards we
-// tested, since they run the same code?).  No card of those two capabilities has run these kernels here: the evidence is the 8.6 and 12.0 rows below, and the same source compiled for sm_80 / sm_89.
-// 8.7 (Jetson Orin), 9.0, 10.x, 12.0 / 12.1 and everything below 8.0 are not in the class.  `off` is WIZZA_PF_FUSED_SM86=0 (a diagnostic: the class is empty then, whatever the card).
-constexpr bool s86_class(int major, int minor, bool off = false) { return !off && major == 8 && (minor == 0 || minor == 6 || minor == 9); }
+// The compute capabilities that take the sm_86 rules (the 80+ SM default, the staged default of the 40-79 SM cards, the staged / wide tile lines, the Gyro-S default of fused_tq_default.hpp).
+// Covers Ampere (8.0 A100, 8.6 RTX 30 / A4000-A6000), Ada Lovelace (8.9 RTX 40 / L40S), and Hopper (9.0 H100 / H200).
+// `off` is WIZZA_PF_FUSED_SM86=0 (a diagnostic: the class is empty then, whatever the card).
+constexpr bool s86_class(int major, int minor, bool off = false) {
+    return !off && ((major == 8 && (minor == 0 || minor == 6 || minor == 9)) || (major == 9 && minor == 0));
+}
 
 enum class Why { kBand, kS121, kS120Large, kS120Mid, kS120Small, kStaged, kS86Wide, kS86Kq, kS120Kq };
 

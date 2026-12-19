@@ -16,23 +16,32 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
 endif()
 
-# ---- Model Geometry: Qwen4-35B-A3B (q4_lite) ---------------------------------
-set(_wizza_geo_header "${CMAKE_CURRENT_SOURCE_DIR}/include/wizza/core/geometries/q4_lite.hpp")
+# ---- Model Geometry: q4_lite (Qwen4-35B-A3B 40L) | flash_next (Qwen3.8-Flash-Next 48L) ---
+set(WIZZA_GEOMETRY "q4_lite" CACHE STRING "Target model geometry header name (q4_lite or flash_next)")
+set(_wizza_geo_header "${CMAKE_CURRENT_SOURCE_DIR}/include/wizza/core/geometries/${WIZZA_GEOMETRY}.hpp")
+if(NOT EXISTS "${_wizza_geo_header}")
+  message(FATAL_ERROR "Wizza: unknown WIZZA_GEOMETRY='${WIZZA_GEOMETRY}' (missing ${_wizza_geo_header})")
+endif()
 set(_wizza_geo_out "${CMAKE_BINARY_DIR}/wizza_geometry")
 file(MAKE_DIRECTORY "${_wizza_geo_out}/wizza/core")
 file(WRITE "${_wizza_geo_out}/wizza/core/geometry_selected.hpp.tmp"
-     "// Wizza Engine v2.0 — Qwen4-35B-A3B (q4_lite) geometry\n#pragma once\n#include \"${_wizza_geo_header}\"\n")
+     "// Wizza Engine v2.0 — ${WIZZA_GEOMETRY} geometry\n#pragma once\n#include \"${_wizza_geo_header}\"\n")
 configure_file("${_wizza_geo_out}/wizza/core/geometry_selected.hpp.tmp"
                "${_wizza_geo_out}/wizza/core/geometry_selected.hpp" COPYONLY)
 include_directories(BEFORE "${_wizza_geo_out}")
-message(STATUS "Wizza: target model geometry = Qwen4-35B-A3B (q4_lite)")
+message(STATUS "Wizza: target model geometry = ${WIZZA_GEOMETRY}")
 
-# ---- NVIDIA CUDA Multi-Series Toolchain --------------------------------------
+# ---- NVIDIA CUDA Multi-Series Toolchain (Turing -> Blackwell + DGX Spark GB10)
 if(MSVC AND NOT DEFINED CMAKE_CUDA_RUNTIME_LIBRARY)
   set(CMAKE_CUDA_RUNTIME_LIBRARY Shared)
 endif()
 if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT DEFINED ENV{CUDAARCHS})
-  set(CMAKE_CUDA_ARCHITECTURES "75;80;86;89;90;120-real;120-virtual" CACHE STRING "NVIDIA CUDA architectures")
+  set(CMAKE_CUDA_ARCHITECTURES "75-real;80-real;86-real;89-real;90-real;100-real;120-real;121-real;121-virtual" CACHE STRING "NVIDIA CUDA architectures (RTX 20/30/40/50 + A100/H100/B200 + DGX Spark GB10)")
+endif()
+
+set(WIZZA_HOST_X86 FALSE)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|i[3-6]86|x86)$")
+  set(WIZZA_HOST_X86 TRUE)
 endif()
 
 enable_language(CUDA)
@@ -70,8 +79,8 @@ add_library(wizza_artifact INTERFACE)
 target_include_directories(wizza_artifact INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(wizza_artifact INTERFACE wizza_warnings)
 
-# ---- 1. wizza_quant (Own x86 AVX / AVX2 / AVX-512 Quantization Layer) -------
-add_library(wizza_quant STATIC
+# ---- 1. wizza_quant (x86 AVX/AVX2/AVX-512 + ARM64 Grace/NEON Quant Layer) ----
+set(_wizza_quant_srcs
   src/quant/types.cpp
   src/quant/isa.cpp
   src/quant/dispatch.cpp
@@ -81,30 +90,39 @@ add_library(wizza_quant STATIC
   src/quant/dequant.cpp
   src/quant/sk_dispatch.cpp
   src/quant/sk_codecs_base.cpp
-  src/quant/x86/dot_avx.cpp
-  src/quant/x86/act_avx.cpp
-  src/quant/x86/dot_avx2.cpp
-  src/quant/x86/act_avx2.cpp
-  src/quant/x86/dot_avx512.cpp
-  src/quant/x86/act_avx512.cpp
-  src/quant/x86/sk_codecs_avx2.cpp
-  src/quant/x86/sk_codecs_avx512.cpp
 )
+if(WIZZA_HOST_X86)
+  list(APPEND _wizza_quant_srcs
+    src/quant/x86/dot_avx.cpp
+    src/quant/x86/act_avx.cpp
+    src/quant/x86/dot_avx2.cpp
+    src/quant/x86/act_avx2.cpp
+    src/quant/x86/dot_avx512.cpp
+    src/quant/x86/act_avx512.cpp
+    src/quant/x86/sk_codecs_avx2.cpp
+    src/quant/x86/sk_codecs_avx512.cpp
+  )
+endif()
+add_library(wizza_quant STATIC ${_wizza_quant_srcs})
 target_include_directories(wizza_quant PUBLIC include PRIVATE src/quant)
-target_compile_definitions(wizza_quant PRIVATE WIZZA_QUANT_X86_TIERS=1 WIZZA_SK_X86_TIERS=1)
+if(WIZZA_HOST_X86)
+  target_compile_definitions(wizza_quant PRIVATE WIZZA_QUANT_X86_TIERS=1 WIZZA_SK_X86_TIERS=1)
+endif()
 
-if(MSVC)
-  set_source_files_properties(src/quant/x86/dot_avx.cpp src/quant/x86/act_avx.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX")
-  set_source_files_properties(src/quant/x86/dot_avx2.cpp src/quant/x86/act_avx2.cpp src/quant/x86/sk_codecs_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
-  set_source_files_properties(src/quant/x86/dot_avx512.cpp src/quant/x86/act_avx512.cpp src/quant/x86/sk_codecs_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
-else()
-  set_source_files_properties(src/quant/dot_generic.cpp src/quant/act_ref.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
-  set_source_files_properties(src/quant/sk_codecs_base.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-mno-avx;-mno-avx2;-mno-fma;-mno-f16c")
-  set_source_files_properties(src/quant/x86/dot_avx.cpp src/quant/x86/act_avx.cpp PROPERTIES COMPILE_OPTIONS "-mavx;-mno-avx2;-mno-fma;-mno-f16c;-ffp-contract=fast")
-  set_source_files_properties(src/quant/x86/dot_avx2.cpp src/quant/x86/act_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-ffp-contract=fast")
-  set_source_files_properties(src/quant/x86/sk_codecs_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-ffp-contract=off")
-  set_source_files_properties(src/quant/x86/dot_avx512.cpp src/quant/x86/act_avx512.cpp PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx2;-mfma;-mf16c;-ffp-contract=fast")
-  set_source_files_properties(src/quant/x86/sk_codecs_avx512.cpp PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx2;-mfma;-mf16c;-ffp-contract=off")
+if(WIZZA_HOST_X86)
+  if(MSVC)
+    set_source_files_properties(src/quant/x86/dot_avx.cpp src/quant/x86/act_avx.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX")
+    set_source_files_properties(src/quant/x86/dot_avx2.cpp src/quant/x86/act_avx2.cpp src/quant/x86/sk_codecs_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    set_source_files_properties(src/quant/x86/dot_avx512.cpp src/quant/x86/act_avx512.cpp src/quant/x86/sk_codecs_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+  else()
+    set_source_files_properties(src/quant/dot_generic.cpp src/quant/act_ref.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+    set_source_files_properties(src/quant/sk_codecs_base.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-mno-avx;-mno-avx2;-mno-fma;-mno-f16c")
+    set_source_files_properties(src/quant/x86/dot_avx.cpp src/quant/x86/act_avx.cpp PROPERTIES COMPILE_OPTIONS "-mavx;-mno-avx2;-mno-fma;-mno-f16c;-ffp-contract=fast")
+    set_source_files_properties(src/quant/x86/dot_avx2.cpp src/quant/x86/act_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-ffp-contract=fast")
+    set_source_files_properties(src/quant/x86/sk_codecs_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-ffp-contract=off")
+    set_source_files_properties(src/quant/x86/dot_avx512.cpp src/quant/x86/act_avx512.cpp PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx2;-mfma;-mf16c;-ffp-contract=fast")
+    set_source_files_properties(src/quant/x86/sk_codecs_avx512.cpp PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx2;-mfma;-mf16c;-ffp-contract=off")
+  endif()
 endif()
 
 # ---- 2. wizza_spec (Speculative Decoding Policy & Suffix Drafter) -----------
@@ -116,85 +134,94 @@ add_library(wizza_spec STATIC
 )
 target_include_directories(wizza_spec PUBLIC include)
 
-# ---- 3. wizza_kernels_cpu (Hybrid x86 AVX2 / AVX-512 Expert Pool) -----------
-add_library(wizza_kernels_cpu STATIC
-  src/kernels/cpu/expert.cpp
+# ---- 3. wizza_kernels_cpu (Hybrid x86 AVX2/AVX-512 & ARM64 Grace Pool) -------
+set(_wizza_cpu_srcs
   src/kernels/cpu/pool.cpp
   src/kernels/cpu/expert_layout.cpp
-  src/kernels/cpu/q2_avx2.cpp
   src/kernels/cpu/hadamard.cpp
   src/kernels/cpu/native_expert.cpp
-  src/kernels/cpu/iq_avx512.cpp
-  src/kernels/cpu/iq_avx2.cpp
-  src/kernels/cpu/iq_avx1.cpp
-  src/kernels/cpu/kq_avx512.cpp
-  src/kernels/cpu/kq_avx2.cpp
-  src/kernels/cpu/kq_dots_avx2.cpp
-  src/kernels/cpu/kq_avx1.cpp
-  src/kernels/cpu/q2_avx1.cpp
-  src/kernels/cpu/nvfp4_avx512.cpp
-  src/kernels/cpu/nvfp4_avx2.cpp
   src/kernels/cpu/tq_cpu.cpp
-  src/kernels/cpu/tq_avx2.cpp
-  src/kernels/cpu/tq_avx512.cpp
 )
+if(WIZZA_HOST_X86)
+  list(APPEND _wizza_cpu_srcs
+    src/kernels/cpu/expert.cpp
+    src/kernels/cpu/q2_avx2.cpp
+    src/kernels/cpu/iq_avx512.cpp
+    src/kernels/cpu/iq_avx2.cpp
+    src/kernels/cpu/iq_avx1.cpp
+    src/kernels/cpu/kq_avx512.cpp
+    src/kernels/cpu/kq_avx2.cpp
+    src/kernels/cpu/kq_dots_avx2.cpp
+    src/kernels/cpu/kq_avx1.cpp
+    src/kernels/cpu/q2_avx1.cpp
+    src/kernels/cpu/nvfp4_avx512.cpp
+    src/kernels/cpu/nvfp4_avx2.cpp
+    src/kernels/cpu/tq_avx2.cpp
+    src/kernels/cpu/tq_avx512.cpp
+  )
+else()
+  list(APPEND _wizza_cpu_srcs
+    src/kernels/cpu/arm64_stubs.cpp
+  )
+endif()
+add_library(wizza_kernels_cpu STATIC ${_wizza_cpu_srcs})
 target_include_directories(wizza_kernels_cpu PUBLIC include PRIVATE third_party/ggml)
 target_compile_definitions(wizza_kernels_cpu PUBLIC WIZZA_NATIVE_EXPERTS=1 WIZZA_OWN_CPU_QUANT=1)
 target_link_libraries(wizza_kernels_cpu PUBLIC wizza_quant Threads::Threads)
 
-include(CheckCXXSourceCompiles)
-set(CMAKE_REQUIRED_FLAGS "$<IF:$<CXX_COMPILER_ID:MSVC>,/arch:AVX2,-mavx2 -mfma -mf16c>")
-if(MSVC)
-  set(CMAKE_REQUIRED_FLAGS "/arch:AVX2")
-else()
-  set(CMAKE_REQUIRED_FLAGS "-mavx2 -mfma -mf16c")
-endif()
-check_cxx_source_compiles([=[
-#include <immintrin.h>
-#if defined(__GNUC__) || defined(__clang__)
-__attribute__((target("avxvnni")))
-#endif
-static __m256i dots(__m256i a, __m256i b) { return _mm256_dpbusd_avx_epi32(_mm256_dpwssd_avx_epi32(a, a, b), a, b); }
-int main() {
-    volatile int x = 1;
-    return _mm256_extract_epi32(dots(_mm256_set1_epi32(x), _mm256_set1_epi32(x)), 0) == 0;
-}
-]=] WIZZA_HAVE_AVXVNNI_INTRINSICS)
-unset(CMAKE_REQUIRED_FLAGS)
-set(_wizza_avxvnni "WIZZA_AVXVNNI=$<IF:$<BOOL:${WIZZA_HAVE_AVXVNNI_INTRINSICS}>,1,0>")
-if(WIZZA_HAVE_AVXVNNI_INTRINSICS)
-  set(_wizza_avxvnni WIZZA_AVXVNNI=1)
-else()
-  set(_wizza_avxvnni WIZZA_AVXVNNI=0)
-endif()
-set_property(SOURCE src/kernels/cpu/q2_avx2.cpp src/kernels/cpu/iq_avx2.cpp APPEND PROPERTY COMPILE_DEFINITIONS ${_wizza_avxvnni})
+if(WIZZA_HOST_X86)
+  include(CheckCXXSourceCompiles)
+  if(MSVC)
+    set(CMAKE_REQUIRED_FLAGS "/arch:AVX2")
+  else()
+    set(CMAKE_REQUIRED_FLAGS "-mavx2 -mfma -mf16c")
+  endif()
+  check_cxx_source_compiles([=[
+  #include <immintrin.h>
+  #if defined(__GNUC__) || defined(__clang__)
+  __attribute__((target("avxvnni")))
+  #endif
+  static __m256i dots(__m256i a, __m256i b) { return _mm256_dpbusd_avx_epi32(_mm256_dpwssd_avx_epi32(a, a, b), a, b); }
+  int main() {
+      volatile int x = 1;
+      return _mm256_extract_epi32(dots(_mm256_set1_epi32(x), _mm256_set1_epi32(x)), 0) == 0;
+  }
+  ]=] WIZZA_HAVE_AVXVNNI_INTRINSICS)
+  unset(CMAKE_REQUIRED_FLAGS)
+  if(WIZZA_HAVE_AVXVNNI_INTRINSICS)
+    set(_wizza_avxvnni WIZZA_AVXVNNI=1)
+  else()
+    set(_wizza_avxvnni WIZZA_AVXVNNI=0)
+  endif()
+  set_property(SOURCE src/kernels/cpu/q2_avx2.cpp src/kernels/cpu/iq_avx2.cpp APPEND PROPERTY COMPILE_DEFINITIONS ${_wizza_avxvnni})
 
-if(MSVC)
-  set_source_files_properties(
-    src/kernels/cpu/expert.cpp src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/kq_avx512.cpp
-    src/kernels/cpu/nvfp4_avx512.cpp src/kernels/cpu/tq_avx512.cpp
-    PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
-  set_source_files_properties(
-    src/kernels/cpu/q2_avx2.cpp src/kernels/cpu/iq_avx2.cpp src/kernels/cpu/kq_avx2.cpp
-    src/kernels/cpu/kq_dots_avx2.cpp src/kernels/cpu/nvfp4_avx2.cpp src/kernels/cpu/tq_avx2.cpp
-    PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
-  set_source_files_properties(
-    src/kernels/cpu/q2_avx1.cpp src/kernels/cpu/iq_avx1.cpp src/kernels/cpu/kq_avx1.cpp
-    PROPERTIES COMPILE_OPTIONS "/arch:AVX")
-else()
-  set_source_files_properties(
-    src/kernels/cpu/expert.cpp src/kernels/cpu/kq_avx512.cpp src/kernels/cpu/tq_avx512.cpp
-    PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mavx2;-mfma;-mf16c")
-  set_source_files_properties(
-    src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/nvfp4_avx512.cpp
-    PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mavx512vpopcntdq;-mbmi2;-mf16c;-mfma")
-  set_source_files_properties(
-    src/kernels/cpu/q2_avx2.cpp src/kernels/cpu/iq_avx2.cpp src/kernels/cpu/kq_avx2.cpp
-    src/kernels/cpu/kq_dots_avx2.cpp src/kernels/cpu/nvfp4_avx2.cpp src/kernels/cpu/tq_avx2.cpp
-    PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
-  set_source_files_properties(
-    src/kernels/cpu/q2_avx1.cpp src/kernels/cpu/iq_avx1.cpp src/kernels/cpu/kq_avx1.cpp
-    PROPERTIES COMPILE_OPTIONS "-msse4.2;-mavx;-mno-avx2;-mno-fma;-mno-f16c")
+  if(MSVC)
+    set_source_files_properties(
+      src/kernels/cpu/expert.cpp src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/kq_avx512.cpp
+      src/kernels/cpu/nvfp4_avx512.cpp src/kernels/cpu/tq_avx512.cpp
+      PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+    set_source_files_properties(
+      src/kernels/cpu/q2_avx2.cpp src/kernels/cpu/iq_avx2.cpp src/kernels/cpu/kq_avx2.cpp
+      src/kernels/cpu/kq_dots_avx2.cpp src/kernels/cpu/nvfp4_avx2.cpp src/kernels/cpu/tq_avx2.cpp
+      PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    set_source_files_properties(
+      src/kernels/cpu/q2_avx1.cpp src/kernels/cpu/iq_avx1.cpp src/kernels/cpu/kq_avx1.cpp
+      PROPERTIES COMPILE_OPTIONS "/arch:AVX")
+  else()
+    set_source_files_properties(
+      src/kernels/cpu/expert.cpp src/kernels/cpu/kq_avx512.cpp src/kernels/cpu/tq_avx512.cpp
+      PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mavx2;-mfma;-mf16c")
+    set_source_files_properties(
+      src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/nvfp4_avx512.cpp
+      PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mavx512vpopcntdq;-mbmi2;-mf16c;-mfma")
+    set_source_files_properties(
+      src/kernels/cpu/q2_avx2.cpp src/kernels/cpu/iq_avx2.cpp src/kernels/cpu/kq_avx2.cpp
+      src/kernels/cpu/kq_dots_avx2.cpp src/kernels/cpu/nvfp4_avx2.cpp src/kernels/cpu/tq_avx2.cpp
+      PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+    set_source_files_properties(
+      src/kernels/cpu/q2_avx1.cpp src/kernels/cpu/iq_avx1.cpp src/kernels/cpu/kq_avx1.cpp
+      PROPERTIES COMPILE_OPTIONS "-msse4.2;-mavx;-mno-avx2;-mno-fma;-mno-f16c")
+  endif()
 endif()
 
 # ---- 4. wizza_core (Device Runtime, 2MB Large-Page Pinned Arena, Graphs) ----
@@ -216,7 +243,9 @@ set(_wizza_fp4_archs)
 if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0)
   foreach(_a IN LISTS CMAKE_CUDA_ARCHITECTURES)
     string(REGEX REPLACE "(a|-.*$)" "" _base "${_a}")
-    if(_base STREQUAL "120")
+    if(_base STREQUAL "100")
+      list(APPEND _wizza_fp4_archs 100a-real)
+    elseif(_base STREQUAL "120")
       list(APPEND _wizza_fp4_archs 120a-real)
     elseif(_base STREQUAL "121")
       list(APPEND _wizza_fp4_archs 121a-real)
@@ -310,10 +339,12 @@ add_library(wizza_kernels STATIC
 target_include_directories(wizza_kernels PRIVATE third_party/ggml)
 target_link_libraries(wizza_kernels PUBLIC wizza_core wizza_artifact wizza_pf_fp4)
 
-if(MSVC)
-  set_source_files_properties(src/kernels/ngram.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
-else()
-  set_source_files_properties(src/kernels/ngram.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+if(WIZZA_HOST_X86)
+  if(MSVC)
+    set_source_files_properties(src/kernels/ngram.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+  else()
+    set_source_files_properties(src/kernels/ngram.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+  endif()
 endif()
 
 set_source_files_properties(

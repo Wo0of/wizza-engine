@@ -5407,6 +5407,11 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
 
     for (int64_t i = 0; i < k; ++i) {
         const int64_t e = ids[i];
+        if (e == -1) {
+            std::memset(out + (size_t) i * (size_t) n_embd, 0, (size_t) n_embd * sizeof(float));
+            ++d.topp_pruned;
+            continue;
+        }
         if (e < 0 || e >= d.n_expert) {
             d.failed = true;
             static thread_local char oor_buf[160];
@@ -5647,7 +5652,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             const int32_t e = ids[i0];
             int kd = -1;
             unsigned long long ptr = 0;
-            if (skip_d[q]) {                       // WIZZA_ROUTE_TAIL_SKIP: neither copied nor computed
+            if (e == -1 || skip_d[q]) {            // WIZZA_TOPP_ENERGY or WIZZA_ROUTE_TAIL_SKIP: neither copied nor computed
                 for (int64_t i = i0; i < n; ++i)
                     if (first_of[i] == i0) kind[i] = -2;
                 continue;
@@ -5769,7 +5774,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     } else {
         for (int64_t i = 0; i < n; ++i) {
             const int32_t e = ids[i];
-            kind[i] = (e >= 0 && e < d.n_expert && d.host_res != nullptr &&
+            kind[i] = (e == -1) ? -2
+                    : (e >= 0 && e < d.n_expert && d.host_res != nullptr &&
                        d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0) ? 0
                     : (e >= 0 && e < d.n_expert && d.peer != nullptr && d.peer->has(d.layers, e)) ? 2 : -1;
         }
@@ -5819,8 +5825,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     if (d.dres_check != nullptr && any_cpu) {   // WIZZA_ADAPT_CHECKRES
         bool published = false;
         for (int64_t i = 0; i < n && !published; ++i)
-            published = ids[i] < 0 || ids[i] >= d.n_expert ||
-                        d.dres_check[(size_t) d.layers * (size_t) d.n_expert + (size_t) ids[i]] < 0;
+            published = ids[i] != -1 && (ids[i] < 0 || ids[i] >= d.n_expert ||
+                        d.dres_check[(size_t) d.layers * (size_t) d.n_expert + (size_t) ids[i]] < 0);
         if (!published) ++d.stale_x;
     }
     const auto c1 = std::chrono::steady_clock::now();
@@ -5888,6 +5894,12 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             if (!first_pass && (e < 0 || e >= d.n_expert || kind[i] != -1 || !take(e, want)))
                 continue;   // a later batch: only the CPU entries of the experts that just landed
             if (first_pass && kind[i] == -1 && e >= 0 && e < d.n_expert && !take(e, 0)) continue;   // being read: a later batch
+            if (kind[i] == -2) {            // WIZZA_TOPP_ENERGY / WIZZA_ROUTE_TAIL_SKIP: pruned expert contributes zero
+                std::memset(row, 0, (size_t) H * sizeof(float));
+                if (e == -1) ++d.topp_pruned;
+                else ++d.tail_skipped;
+                continue;
+            }
             if (e < 0 || e >= d.n_expert) {
                 d.failed = true;
                 static thread_local char oor_buf[160];
@@ -5898,11 +5910,6 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 d.fail_layer = d.layers;
                 d.fail_expert = e;
                 return;
-            }
-            if (kind[i] == -2) {            // WIZZA_ROUTE_TAIL_SKIP: a skipped tail expert contributes zero
-                std::memset(row, 0, (size_t) H * sizeof(float));
-                ++d.tail_skipped;
-                continue;
             }
             if (kind[i] >= 0) {             // CUDA0, PCIe, or a remote/peer result staged into this row below
                 if (kind[i] == 0) ++d.cache_hits;

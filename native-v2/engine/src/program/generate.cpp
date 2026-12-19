@@ -15143,6 +15143,18 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "wizza serve: WIZZA_ROUTE_TAIL_SKIP=%d is ON: a missed expert that every token of a verify window routes at rank %d or "
                                  "lower is skipped (answers differ slightly); it is off when WIZZA_ROUTE_TAIL_SKIP is not set or is 0\n",
                          wizza::core::tail_skip_rank(), wizza::core::tail_skip_rank());
+        if (const char* tp = std::getenv("WIZZA_TOPP_ENERGY"); tp != nullptr && tp[0] != '\0' && !all_experts_resident) {
+            const float te = std::strtof(tp, nullptr);
+            if (te > 0.0f && te < 1.0f) {
+                const char* mk = std::getenv("WIZZA_TOPP_MIN_K");
+                const int eff_mk = (mk != nullptr && mk[0] != '\0') ? std::max(1, std::atoi(mk)) : (g.n_expert_used >= 10 ? 4 : 3);
+                const char* mc = std::getenv("WIZZA_TOPP_COALESCE");
+                const int eff_mc = (mc == nullptr || mc[0] == '\0') ? 1 : (std::atoi(mc) != 0 ? 1 : 0);
+                std::fprintf(stderr, "wizza serve: WIZZA_TOPP_ENERGY=%.2f is ON (min_k=%d, coalesce=%d): GPU hits + top-%d experts always kept, "
+                                     "low-energy CPU/PCIe misses dynamically pruned & weights renormalized\n",
+                             te, eff_mk, eff_mc, eff_mk);
+            }
+        }
         // Issue #4870 + Track 6A + #6509 (v0.2.20): coverage-based adaptive defaults.
         // - Mid-coverage (15%..65% of total layer-experts): faster 2 / 192 / 0.92 curve (+8% hit rate; decode +6..9% on an RTX A4000 (CUDA), but
         //   up to 8% slower on an RX 7900 XT, slower in 10 of 13 cells, #6791), so since 0.2.21 it is on for the CUDA build and off for the HIP build;
@@ -24147,6 +24159,9 @@ int main(int argc, char** argv) {
             if (drive.d.tail_experts > 0)   // WIZZA_ROUTE_TAIL_SKIP, cumulative
                 std::fprintf(stderr, "wizza serve: route tail skip: %lld missed experts skipped (%lld entries) since the "
                                      "start\n", (long long) drive.d.tail_experts, (long long) drive.d.tail_skipped);
+            if (drive.d.topp_pruned > 0)    // WIZZA_TOPP_ENERGY, cumulative
+                std::fprintf(stderr, "wizza serve: dynamic top-p prune: %lld missed entries pruned on GPU since the start\n",
+                             (long long) drive.d.topp_pruned);
             // the resident RAM mode, cumulative: experts read from experts.bin since the copy was made (what the plain
             // mmap mode reads through the OS file cache, from the SSD when the RAM could not keep it)
             if (src.complement_ready())

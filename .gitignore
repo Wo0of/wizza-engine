@@ -6,6 +6,7 @@ bin/
 
 # Build artifacts & compiled objects
 native-v2/build/
+native-v2/build-*/
 build/
 *.obj
 *.o

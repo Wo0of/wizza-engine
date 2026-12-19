@@ -13,10 +13,12 @@ Endpoints:
 from __future__ import annotations
 
 import argparse
+import atexit
 import collections
 import ctypes
 import json
 import os
+import queue
 import re
 import signal
 import socket
@@ -38,7 +40,8 @@ if str(SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(SERVER_DIR))
 
 from wizza_autotune import AutoTuneReport, auto_tune_config, format_autotune_lines
-from wizza_engine import EngineError, WizzaEngineBridge, WizzaLogParser, WizzaNvml, WizzaWinSys
+from wizza_engine import EngineError, WizzaEngineBridge, WizzaLlamaCppBridge, WizzaLogParser, WizzaNvml, WizzaWinSys
+from wizza_router import build_auto_config
 from wizza_tokenizer import StreamUtf8Decoder, WizzaTokenizer, parse_qwen4_tool_calls
 
 WEB_DIR = WIZZA_ROOT / "web"
@@ -94,8 +97,8 @@ ARCHITECTURE_SPEC = {
             "id": "P4",
             "code": "Smart Auto-Tuner",
             "title": "Zero-Config Adaptive Hardware Allocator",
-            "detail": "Probes NVIDIA GPU architecture (sm_75–sm_120), VRAM tier (8 GB–32 GB+), multi-GPU peer caches, system RAM (16 GB–128 GB+), and hybrid Intel P/E cores before boot—dynamically tuning KV precision, prefill rings, drafters, and memory residency.",
-            "gain": "Plug-and-play · 8 GB to 32 GB+ & Multi-GPU",
+            "detail": "Probes NVIDIA GPU architecture (sm_75–sm_121 including RTX 20/30/40/50, A100, H100/H200, B100/B200, and DGX Spark GB10 128 GB UMA), VRAM/UMA tier (8 GB–180 GB), PCIe 5.0 links, multi-GPU peer caches, system RAM, and x86/ARM64 Grace CPU topology before boot.",
+            "gain": "Plug-and-play · 8 GB to 180 GB & DGX Spark",
         },
         {
             "id": "P5",
@@ -114,9 +117,9 @@ ARCHITECTURE_SPEC = {
         {
             "id": "P7",
             "code": "Multi-Series Kernels",
-            "title": "NVIDIA sm_75–sm_120 CUDA + AVX-512 VNNI",
-            "detail": "Single portable binary shipping native CUDA cubins across Turing, Ampere, Ada, Hopper, and Blackwell (plus PTX forward-compatibility) paired with bit-exact AVX2/AVX-512 VNNI CPU miss kernels and bundled CUDA 12 runtime DLLs.",
-            "gain": "6 NVIDIA generations · Zero CUDA install",
+            "title": "NVIDIA sm_75–sm_121 CUDA + AVX-512 / ARM64 Grace",
+            "detail": "Single fat binary shipping native CUDA cubins across Turing (RTX 20), Ampere (RTX 30 / A100), Ada (RTX 40), Hopper (H100 / H200), Blackwell (B100 / B200 / RTX 50), and DGX Spark GB10 (sm_121 + PTX forward-compatibility) paired with AVX2/AVX-512 VNNI and ARM64 Grace host support.",
+            "gain": "7 NVIDIA generations + DGX Spark GB10",
         },
         {
             "id": "P8",
@@ -159,6 +162,13 @@ def _enable_win_ansi() -> bool:
         return True
     try:
         k32 = ctypes.windll.kernel32
+        # Disable Windows Console QuickEdit Mode (0x0040) with ENABLE_EXTENDED_FLAGS (0x0080)
+        # on STD_INPUT_HANDLE (-10) so clicking inside the CMD window NEVER freezes stdout/HTTP requests!
+        h_in = k32.GetStdHandle(-10)
+        if h_in and h_in != ctypes.c_void_p(-1).value:
+            in_mode = ctypes.c_uint32()
+            if k32.GetConsoleMode(h_in, ctypes.byref(in_mode)):
+                k32.SetConsoleMode(h_in, (in_mode.value & ~0x0040) | 0x0080)
         ok = False
         for std_id in (-11, -12):
             h = k32.GetStdHandle(std_id)
@@ -215,35 +225,90 @@ def _grad_text(
 class _WizzaConsoleStream:
     """Colorizes live Wizza HyperCore console output in TrueColor Green-Lime."""
 
-    _RE_WIZZA_TAG = re.compile(r"(\[wizza(?:-hypercore|-ctl)?\])")
+    _RE_WIZZA_TAG = re.compile(r"(\[wizza(?:-hypercore|-gguf|-ctl)?\])")
     _RE_TIME = re.compile(r"(\b\d{2}:\d{2}:\d{2}\b)")
     _RE_BOOT = re.compile(r"(\bboot\s+\d/\d\b)")
     _RE_URL = re.compile(r"(https?://[^\s,)\]]+)")
-    _RE_TPS = re.compile(r"(\b\d+(?:\.\d+)?\s*tok/s\b)")
+    _RE_TPS = re.compile(r"(\b\d+(?:\.\d+)?\s*(?:tok/s|t/s)\b)")
     _RE_HIT = re.compile(r"(\b\d+(?:\.\d+)?%\s*hit\b)")
     _RE_THERM = re.compile(r"(\b\d+(?:\.\d+)?(?:°C|W)(?=\s|$|\|))")
-    _RE_SIZE = re.compile(r"(\b\d+(?:\.\d+)?\s*(?:GiB|MiB|GB/s|GiB/s|MB/s|ms)\b)")
+    _RE_SIZE = re.compile(r"(\b\d[\d,]*(?:\.\d+)?\s*(?:GiB|MiB|GB/s|GiB/s|MB/s|ms)\b)")
     _RE_BADGE_LIME = re.compile(r"\b(DONE|ONLINE|READY|BENCH|AUTOTUNE)\b")
-    _RE_BADGE_MINT = re.compile(r"\b(REQ|PREFILL|POST|GET|STUDIO|API|MODEL|MEMORY|ENGINE|LOGS|KV|CACHE|GRAPH)\b")
+    _RE_BADGE_MINT = re.compile(r"\b(REQ|GEN|LIVE|PREFILL|POST|GET|STUDIO|API|MODEL|MEMORY|ENGINE|LOGS|KV|CACHE|GRAPH|MOE)\b")
     _RE_BADGE_AMBER = re.compile(r"\b(RECOVER)\b")
     _RE_TECH = re.compile(
-        r"\b(DFlash2(?:\s+Q4)?|HyperMTP|MTP(?:\s+\(Thai\))?|DeviceHits|AVX-512|sm_\d+|"
-        r"2MB\s+Large\s+Pages|INT8|Q4_0|K8V4|GDN-TC|PCIe\s+\d\.\d\s+x\d+|R4|"
-        r"Turing|Ampere|Ada\s+Lovelace|Hopper|Blackwell|"
-        r"RTX\s+\d{4}(?:\s+(?:Ti|SUPER))?|A100|H100|H200)\b"
+        r"\b(DFlash2(?:\s+Q4)?|DFlash-2(?:\s+Q4_0)?|HyperMTP|MTP(?:\s+\(Thai\))?|DeviceHits|AVX-512|sm_\d+|"
+        r"2MB\s+Large\s+Pages|INT8|BF16|F16|Q8_0|Q6_K|Q4_K_M|Q4_K|Q4_0|IQ4_XS|IQ4_NL|IQ2_XXS|IQ2_XS|IQ2_S|IQ2_M|K8V4|GDN-TC|"
+        r"In-Graph(?:\s+GPU)?\s+MoE\s+Cache|GPU\s+MoE\s+Cache|Pinned\s+DMA|CUDA_Host|CPU_REPACK|"
+        r"FlashAttn|N-Gram|Universal\s+GGUF|CUDA|PCIe\s+\d\.\d\s+x\d+|R4|"
+        r"Turing|Ampere|Ada\s+Lovelace|Hopper|Blackwell(?:\s+GB10)?|DGX\s+Spark|"
+        r"RTX\s+\d{4}(?:\s+(?:Ti|SUPER))?|A100|H100|H200|B100|B200|GB10|GB200)\b"
     )
-    _RE_DONE = re.compile(r"(\bdone:|\bready:|\bexperts loaded:|\bdense weights ready:|\bGPU MoE cache filled:|\bElastic INT8 K/V ready:)")
+    _RE_DONE = re.compile(
+        r"(\bdone:|\bready:|\bexperts loaded:|\bdense weights ready:|\bGPU MoE cache filled:|"
+        r"\bGPU MoE cache ready:|\bElastic INT8 K/V ready:|\bCUDA FlashAttn \+ (?:Q8_0|BF16|Q4_0|F16) K/V ready:|"
+        r"\bDFlash-2 drafter ready:|\bmodel ready:)"
+    )
     _RE_WARN = re.compile(r"(\bWARNING:|\bWARN:|\bHTTP\s+4\d\d\b)")
     _RE_ERR = re.compile(r"(\bERROR:|\bERR\b|\bFAILED\b|\bTraceback\b|\bHTTP\s+5\d\d\b)")
 
     _TAG_WIZZA_GRAD = _grad_text("[wizza]", ((0, 215, 100), (140, 255, 45), (210, 255, 30)), bold=True)
     _TAG_HC_GRAD = _grad_text("[wizza-hypercore]", ((0, 195, 110), (105, 250, 50), (215, 255, 35)), bold=True)
+    _TAG_GGUF_GRAD = _grad_text("[wizza-gguf]", ((0, 205, 130), (95, 250, 65), (205, 255, 35)), bold=True)
 
-    def __init__(self, wrapped, use_color: bool) -> None:
+    def __init__(self, wrapped, use_color: bool, async_mode: bool = False) -> None:
         self._raw = wrapped
         self._color = use_color
         self._buf = ""
         self._lock = threading.Lock()
+        self._async = async_mode
+        self._q: queue.Queue[str | None] | None = None
+        self._writer_thr: threading.Thread | None = None
+        if self._async:
+            self._q = queue.Queue(maxsize=1024)
+            self._writer_thr = threading.Thread(target=self._writer_loop, name="wizza-console", daemon=True)
+            self._writer_thr.start()
+            atexit.register(self._drain_on_exit)
+
+    def _writer_loop(self) -> None:
+        assert self._q is not None
+        while True:
+            item = self._q.get()
+            if item is None:
+                return
+            try:
+                self._raw.write(item)
+                if self._q.empty():
+                    self._raw.flush()
+            except Exception:
+                pass
+
+    def _emit_styled(self, text: str) -> None:
+        if not self._async or self._q is None:
+            self._raw.write(text)
+            return
+        try:
+            self._q.put_nowait(text)
+        except queue.Full:
+            # Terminal paused/frozen (e.g. Pause/Break or Mark): drop oldest line, NEVER block HTTP/model!
+            try:
+                self._q.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self._q.put_nowait(text)
+            except queue.Full:
+                pass
+
+    def _drain_on_exit(self) -> None:
+        if not self._async or self._q is None or self._writer_thr is None:
+            return
+        try:
+            self.flush()
+            self._q.put_nowait(None)
+            self._writer_thr.join(timeout=0.5)
+        except Exception:
+            pass
 
     def _style_line(self, line: str) -> str:
         if not self._color or "\x1b[" in line:
@@ -255,7 +320,10 @@ class _WizzaConsoleStream:
             line = self._RE_WIZZA_TAG.sub("\x1b[1;38;2;255;215;60m\\1\x1b[0m", line)
             return self._RE_WARN.sub("\x1b[1;38;2;255;215;60m\\1\x1b[0m", line)
         line = self._RE_WIZZA_TAG.sub(
-            lambda m: self._TAG_HC_GRAD if "hypercore" in m.group(1) else self._TAG_WIZZA_GRAD,
+            lambda m: (
+                self._TAG_HC_GRAD if "hypercore" in m.group(1)
+                else (self._TAG_GGUF_GRAD if "gguf" in m.group(1) else self._TAG_WIZZA_GRAD)
+            ),
             line,
         )
         line = self._RE_URL.sub("\x1b[1;38;2;120;255;165m\\1\x1b[0m", line)
@@ -279,18 +347,19 @@ class _WizzaConsoleStream:
             self._buf += data
             while "\n" in self._buf:
                 line, self._buf = self._buf.split("\n", 1)
-                self._raw.write(self._style_line(line) + "\n")
+                self._emit_styled(self._style_line(line) + "\n")
             if self._buf and "\r" in self._buf:
-                self._raw.write(self._style_line(self._buf))
+                self._emit_styled(self._style_line(self._buf))
                 self._buf = ""
         return len(data)
 
     def flush(self) -> None:
         with self._lock:
             if self._buf:
-                self._raw.write(self._style_line(self._buf))
+                self._emit_styled(self._style_line(self._buf))
                 self._buf = ""
-            self._raw.flush()
+            if not self._async:
+                self._raw.flush()
 
     def isatty(self) -> bool:
         try:
@@ -312,9 +381,9 @@ def _install_wizza_console() -> bool:
         is_tty = False
     use_color = (not no_color) and (force_color or (is_tty and ansi_ok))
     if not isinstance(sys.stdout, _WizzaConsoleStream):
-        sys.stdout = _WizzaConsoleStream(sys.stdout, use_color)
+        sys.stdout = _WizzaConsoleStream(sys.stdout, use_color, async_mode=is_tty)
     if not isinstance(sys.stderr, _WizzaConsoleStream):
-        sys.stderr = _WizzaConsoleStream(sys.stderr, use_color)
+        sys.stderr = _WizzaConsoleStream(sys.stderr, use_color, async_mode=is_tty)
     return use_color
 
 
@@ -332,17 +401,46 @@ def _print_wizza_banner(cfg_path: Path, cfg: dict[str, Any], host: str, port: in
     disp_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
     prior = env.get("WIZZA_ROUTE_PRIOR", "0")
     min_rank = env.get("WIZZA_ROUTE_PRIOR_MIN_RANK", "0")
-    if env.get("WIZZA_DRAFT_AUTO_LANG") == "1":
+    is_universal = str(cfg.get("engine_kind") or "").lower() == "llamacpp"
+    if is_universal:
+        drafter_desc = str(cfg.get("drafter_label") or "In-Graph GPU MoE Cache + Pinned DMA + N-Gram")
+        kv_t = args[args.index("-ctk") + 1].upper() if ("-ctk" in args and args.index("-ctk") + 1 < len(args)) else "Q8_0"
+        ngl_v = args[args.index("-ngl") + 1] if ("-ngl" in args and args.index("-ngl") + 1 < len(args)) else "99"
+        sm_v = args[args.index("-sm") + 1] if ("-sm" in args and args.index("-sm") + 1 < len(args)) else "none"
+        mg_txt = "Multi-GPU " if sm_v == "layer" else ""
+        if "--moe-cache-fit" in args or "--moe-cache-mib" in args:
+            lm_v = args[args.index("-lm") + 1] if ("-lm" in args and args.index("-lm") + 1 < len(args)) else "auto"
+            cs_v = args[args.index("--moe-cache-cpu-share") + 1] if ("--moe-cache-cpu-share" in args and args.index("--moe-cache-cpu-share") + 1 < len(args)) else "0.00"
+            dma_lbl = "Pinned DMA" if lm_v == "none" else f"mmap ({lm_v})"
+            route_desc = f"{mg_txt}In-Graph CUDA MoE Cache (100% Lossless · {dma_lbl} · cpu_share={cs_v})"
+        elif "-ot" in args and "--no-host" in args:
+            route_desc = f"{mg_txt}Surgical GPU + AVX-512 CPU_REPACK (100% Lossless · {kv_t} KV · Low-CPU)"
+        elif ngl_v == "auto":
+            route_desc = f"{mg_txt}Live Auto-Fit GPU/CPU Spill ({kv_t} KV · Zero-OOM · Low-CPU)"
+        else:
+            route_desc = f"100% {mg_txt}Full-GPU CUDA FlashAttn ({kv_t} KV · Zero CPU Offload · ~2% CPU)"
+    elif env.get("WIZZA_DRAFT_AUTO_LANG") == "1":
         drafter_desc = "Hybrid Auto (Thai -> MTP | Code/EN -> DFlash2 Q4)"
+        route_desc = (
+            f"Rank-Protected PRIOR={prior} (top-{min_rank} exact) + DeviceHits"
+            if float(prior or 0) > 0
+            else "100% Lossless Exact Router"
+        )
     elif "--draft" in args and "dflash2" in args:
-        drafter_desc = "DFlash2 Q4 Solo (100% Lossless)"
+        is_focus_p = "focus" in cfg_path.stem.lower() or (float(prior or 0) <= 0 and env.get("WIZZA_GDN_TC") == "1")
+        drafter_desc = "DFlash2 Q4 Focus (Exact Router · Zero Bias)" if is_focus_p else "DFlash2 Q4 Solo (100% Lossless)"
+        route_desc = (
+            f"Rank-Protected PRIOR={prior} (top-{min_rank} exact) + DeviceHits"
+            if float(prior or 0) > 0
+            else "100% Lossless Exact Router (Zero Bias · Zero Pruning)"
+        )
     else:
         drafter_desc = "HyperMTP Native IQ4_NL"
-    route_desc = (
-        f"Rank-Protected PRIOR={prior} (top-{min_rank} exact) + DeviceHits"
-        if float(prior or 0) > 0
-        else "100% Lossless Exact Router"
-    )
+        route_desc = (
+            f"Rank-Protected PRIOR={prior} (top-{min_rank} exact) + DeviceHits"
+            if float(prior or 0) > 0
+            else "100% Lossless Exact Router"
+        )
     preset_tag = cfg_path.stem.upper()
 
     if use_color:
@@ -361,7 +459,11 @@ def _print_wizza_banner(cfg_path: Path, cfg: dict[str, Any], host: str, port: in
             c_mid = _lerp_rgb((45, 230, 65), (145, 255, 35), vy)
             c_right = _lerp_rgb((150, 255, 30), (225, 255, 55), vy)
             print(_grad_text(line, (c_left, c_mid, c_right), bold=True))
-        sub = "  [ HYPERCORE v2.0 // 100% PURE WIZZA // NVIDIA CUDA MULTI-SERIES + AVX-512 // 2MB PAGES ]"
+        sub = (
+            "  [ UNIVERSAL GGUF v2.0 // 100% PURE WIZZA // CUDA IN-GRAPH MoE CACHE + FLASHATTN ]"
+            if is_universal
+            else "  [ HYPERCORE v2.0 // 100% PURE WIZZA // NVIDIA CUDA MULTI-SERIES + AVX-512 // 2MB PAGES ]"
+        )
         print(_grad_text(sub, ((0, 200, 105), (110, 250, 50), (210, 255, 35)), bold=True))
         rule = "  " + ("─" * 89)
         print(_grad_text(rule, ((0, 145, 75), (75, 220, 55), (190, 255, 35))))
@@ -468,43 +570,96 @@ def run_wizza_benchmark(base_url: str, model: str, mode: str = "quick") -> dict[
 # Request Generation Helpers (Sampling Defaults + Loop Recovery + Stops)
 # ---------------------------------------------------------------------------
 QWEN4_SAMPLING_THINKING: dict[str, Any] = {
-    "temperature": 1.0,
-    "top_p": 0.95,
+    "temperature": 0.7,
+    "top_p": 0.90,
     "top_k": 20,
     "presence_penalty": 0.0,
 }
 QWEN4_SAMPLING_DIRECT: dict[str, Any] = {
     "temperature": 0.7,
-    "top_p": 0.8,
+    "top_p": 0.85,
     "top_k": 20,
-    "presence_penalty": 1.5,
+    "presence_penalty": 0.4,
 }
-LOOP_CHECK_EVERY = 256
-REPEAT_TOKEN_STOP = 64
+QWEN4_SAMPLING_DIRECT_THAI: dict[str, Any] = {
+    "temperature": 0.6,
+    "top_p": 0.85,
+    "top_k": 20,
+    "presence_penalty": 0.0,
+}
+LOOP_CHECK_EVERY = 128
+REPEAT_TOKEN_STOP_THINK = 128
+REPEAT_TOKEN_STOP_CONTENT = 256
 
 
-def _apply_qwen4_sampling_defaults(sampling: dict[str, Any], thinking_on: bool) -> dict[str, Any]:
-    """Fill absent sampling params with Qwen4 model-card defaults while honoring explicit client overrides."""
+def _has_thai_text(text: str, threshold: int = 4) -> bool:
+    n = 0
+    for ch in text:
+        if "\u0e00" <= ch <= "\u0e7f":
+            n += 1
+            if n >= threshold:
+                return True
+    return False
+
+
+def _extract_last_user_text(messages: list[dict[str, Any]]) -> str:
+    """Return text of the most recent user message (stripping appended <system-reminder> blocks)."""
+    for msg in reversed(messages or []):
+        if not isinstance(msg, dict) or msg.get("role") != "user":
+            continue
+        content = msg.get("content")
+        parts: list[str] = []
+        if isinstance(content, str):
+            parts.append(content)
+        elif isinstance(content, list):
+            for b in content:
+                if isinstance(b, dict) and isinstance(b.get("text"), str):
+                    parts.append(b["text"])
+        raw = "\n".join(parts)
+        cleaned = re.sub(r"<system-reminder>.*?</system-reminder>", " ", raw, flags=re.S | re.I)
+        if cleaned.strip():
+            return cleaned
+    return ""
+
+
+def _apply_qwen4_sampling_defaults(
+    sampling: dict[str, Any], thinking_on: bool, *, is_thai: bool = False
+) -> dict[str, Any]:
+    """Fill absent sampling params with Qwen4 defaults while preventing toxic presence_penalty on Thai."""
     out = dict(sampling or {})
     # Respect explicit greedy requests (temperature <= 0), e.g. deterministic benchmarks/tests
     if "temperature" in out and isinstance(out["temperature"], (int, float)) and not isinstance(out["temperature"], bool):
         if float(out["temperature"]) <= 0.0:
             return out
-    defaults = QWEN4_SAMPLING_THINKING if thinking_on else QWEN4_SAMPLING_DIRECT
+    if thinking_on:
+        defaults = QWEN4_SAMPLING_THINKING
+    else:
+        defaults = QWEN4_SAMPLING_DIRECT_THAI if is_thai else QWEN4_SAMPLING_DIRECT
     for k, v in defaults.items():
         if k not in out or out[k] is None:
             out[k] = v
+    # Thai subword tokens repeat heavily; high presence_penalty causes CJK/Viet/ASCII token corruption
+    if is_thai and isinstance(out.get("presence_penalty"), (int, float)) and float(out["presence_penalty"]) > 0.25:
+        out["presence_penalty"] = 0.0
     return out
 
 
 def detect_reasoning_loop(text: str) -> tuple[bool, float, str]:
-    """Pure-Wizza 3-layer repetitive reasoning detector (0/329 false positives on real DSH traces).
+    """Pure-Wizza 4-layer repetitive reasoning detector (fast motif + periodic + n-gram coverage).
 
     Returns (is_loop, coverage_score, rule_name).
     """
+    if len(text) < 400:
+        return False, 0.0, ""
+    # Layer 1a: Fast short-motif spiral detector (catches `"lessness" -> "lessness" -> ...` in <150 tokens)
+    short_tail = text[-600:].lower()
+    m_spiral = re.search(r"(.{3,64}?)(?:\s*[→\->,:;\n]+\s*\1){7,}", short_tail)
+    if m_spiral:
+        return True, 1.0, "short-motif-spiral"
+
     if len(text) < 1200:
         return False, 0.0, ""
-    # Layer 1: Periodic character tail (cycles of length 1..64 over last 2,048 chars)
+    # Layer 1b: Periodic character tail (cycles of length 1..64 over last 2,048 chars)
     tail = text[-2048:].lower()
     if len(tail) == 2048 and any(tail[p:] == tail[:-p] for p in range(1, 65)):
         return True, 1.0, "periodic-tail"
@@ -612,6 +767,8 @@ class _WizzaServerRuntime:
         self.host = host
         self.port = port
         self.autotune = autotune
+        self.engine_kind = str(cfg.get("engine_kind") or "wizza").lower()
+        self.family = str(cfg.get("family") or ("nemochonk" if self.engine_kind == "llamacpp" else "qwen4"))
         self.model = str(cfg.get("model_name") or "wizza/qwen4-35b-a3b-uncensored")
         self.aliases = list(cfg.get("aliases") or [])
         self.default_effort = str(cfg.get("effort") or cfg.get("reasoning_effort") or "off")
@@ -624,23 +781,27 @@ class _WizzaServerRuntime:
             self.loop_recovery = False
         self.api_key = str(os.environ.get("WIZZA_API_KEY") or cfg.get("api_key") or "").strip()
 
-        tok_dir = cfg.get("tokenizer")
-        if not tok_dir:
-            pack = None
-            args = cfg.get("args") or []
-            if "--pack" in args:
-                p_arg = Path(args[args.index("--pack") + 1])
-                pack = (p_arg if p_arg.is_absolute() else (WIZZA_ROOT / p_arg).resolve()) / "tokenizer"
-            tok_dir = str(pack) if pack else ""
+        if self.engine_kind == "llamacpp":
+            self.tok: WizzaTokenizer | None = None
+            print("[wizza] native GGUF tokenizer + Jinja template active (handled by backend)", flush=True)
         else:
-            tp = Path(str(tok_dir))
-            tok_dir = str(tp if tp.is_absolute() else (WIZZA_ROOT / tp).resolve())
-        t0 = time.perf_counter()
-        self.tok = WizzaTokenizer(tok_dir)
-        print(
-            f"[wizza] tokenizer ready ({self.tok.vocab_size:,} vocab, {(time.perf_counter() - t0) * 1000:.0f} ms)",
-            flush=True,
-        )
+            tok_dir = cfg.get("tokenizer")
+            if not tok_dir:
+                pack = None
+                args = cfg.get("args") or []
+                if "--pack" in args:
+                    p_arg = Path(args[args.index("--pack") + 1])
+                    pack = (p_arg if p_arg.is_absolute() else (WIZZA_ROOT / p_arg).resolve()) / "tokenizer"
+                tok_dir = str(pack) if pack else ""
+            else:
+                tp = Path(str(tok_dir))
+                tok_dir = str(tp if tp.is_absolute() else (WIZZA_ROOT / tp).resolve())
+            t0 = time.perf_counter()
+            self.tok = WizzaTokenizer(tok_dir)
+            print(
+                f"[wizza] tokenizer ready ({self.tok.vocab_size:,} vocab, {(time.perf_counter() - t0) * 1000:.0f} ms)",
+                flush=True,
+            )
 
         raw_log = cfg.get("log")
         if raw_log:
@@ -653,7 +814,10 @@ class _WizzaServerRuntime:
         self.nvml = WizzaNvml(int(cfg.get("gpu") or 0))
         self.gpu_name = self.nvml.name() if self.nvml.ok() else "NVIDIA CUDA GPU"
         self.gpu_arch = self.nvml.arch_label() if self.nvml.ok() else "NVIDIA CUDA"
-        self.engine = WizzaEngineBridge(cfg, self.log_path)
+        if self.engine_kind == "llamacpp":
+            self.engine: Any = WizzaLlamaCppBridge(cfg, self.log_path)
+        else:
+            self.engine = WizzaEngineBridge(cfg, self.log_path)
 
         self.series_lock = threading.Lock()
         self.gpu_series: dict[str, collections.deque[float]] = {
@@ -701,6 +865,19 @@ class _WizzaServerRuntime:
         cancel_ev: threading.Event | None = None,
     ):
         """Yields structured events: ('meta', {...}), ('reasoning', str), ('content', str), ('done', {...})."""
+        if self.engine_kind == "llamacpp":
+            yield from self.engine.chat_stream(
+                messages,
+                max_tokens=max_tokens,
+                sampling=sampling,
+                tools=tools,
+                reasoning_effort=reasoning_effort,
+                enable_thinking=enable_thinking,
+                stops=stops,
+                cancel_ev=cancel_ev,
+            )
+            return
+        assert self.tok is not None
         prompt_text, prompt_ids, thinking_on = self.tok.render_chat_prompt(
             messages,
             tools=tools,
@@ -708,8 +885,20 @@ class _WizzaServerRuntime:
             enable_thinking=enable_thinking,
             default_effort=self.default_effort,
         )
-        eff_sampling = _apply_qwen4_sampling_defaults(sampling, thinking_on)
-        tail_txt = self.tok.decode(prompt_ids[-128:], skip_special=True)
+        last_user_txt = _extract_last_user_text(messages)
+        tail_txt = last_user_txt + "\n" + self.tok.decode(prompt_ids[-512:], skip_special=True)
+        # Keep pure last-user text for content-aware drafter routing so English system prompts don't masquerade as code
+        drafter_txt = last_user_txt if last_user_txt.strip() else tail_txt
+        is_thai_req = _has_thai_text(tail_txt)
+        eff_sampling = _apply_qwen4_sampling_defaults(sampling, thinking_on, is_thai=is_thai_req)
+        if len(prompt_ids) >= self.engine.max_context - 8:
+            raise EngineError(
+                f"This model's maximum context length is {self.engine.max_context} tokens. "
+                f"However, your messages resulted in {len(prompt_ids)} tokens.",
+                status_code=400,
+                error_type="invalid_request_error",
+                error_code="context_length_exceeded",
+            )
         yield ("meta", {"prompt_tokens": len(prompt_ids), "thinking_on": thinking_on})
 
         stop_list = list(stops or [])
@@ -754,7 +943,15 @@ class _WizzaServerRuntime:
             run_tok: int | None = None
             run_len = 0
 
-            gen = self.engine.generate(cur_prompt_ids, rem_max, eff_sampling, cancel_ev, prompt_tail_text=tail_txt)
+            gen = self.engine.generate(
+                cur_prompt_ids,
+                rem_max,
+                eff_sampling,
+                cancel_ev,
+                prompt_tail_text=drafter_txt,
+                has_tools=has_tools,
+                thinking_on=thinking_on,
+            )
             try:
                 for tid in gen:
                     if tid in eos_ids:
@@ -809,7 +1006,7 @@ class _WizzaServerRuntime:
                                 yield ("reasoning", emit)
 
                             # Guard 1: Single-token runaway inside <think>
-                            if run_len >= REPEAT_TOKEN_STOP and not pending and not dec.has_pending():
+                            if run_len >= REPEAT_TOKEN_STOP_THINK and not pending and not dec.has_pending():
                                 if self.loop_recovery == "recover" and not recovery_count and not answered:
                                     pass_loop_recover = True
                                     loop_cov = 1.0
@@ -852,9 +1049,13 @@ class _WizzaServerRuntime:
 
                     if in_tool_capture:
                         tool_buf += piece
-                        if run_len >= REPEAT_TOKEN_STOP:
+                        if run_len >= REPEAT_TOKEN_STOP_CONTENT:
                             pass_stopped_reason = "repeat"
                             finish_reason = "length"
+                            print(
+                                f"[wizza] {time.strftime('%H:%M:%S')}  WARN: repeated token {run_len}x inside tool_call — stopping",
+                                flush=True,
+                            )
                             break
                         continue
 
@@ -865,7 +1066,8 @@ class _WizzaServerRuntime:
                             before = pending[:sidx]
                             pending = ""
                             if before:
-                                answered = True
+                                if before.strip():
+                                    answered = True
                                 yield ("content", before)
                             pass_stopped_reason = "stop"
                             finish_reason = "stop"
@@ -875,7 +1077,8 @@ class _WizzaServerRuntime:
                         tidx = pending.find("<tool_call>")
                         before = pending[:tidx]
                         if before:
-                            answered = True
+                            if before.strip():
+                                answered = True
                             yield ("content", before)
                         tool_buf = pending[tidx:]
                         pending = ""
@@ -887,10 +1090,11 @@ class _WizzaServerRuntime:
                     emit = pending[: len(pending) - hold] if hold else pending
                     pending = pending[len(pending) - hold :] if hold else ""
                     if emit:
-                        answered = True
+                        if emit.strip():
+                            answered = True
                         yield ("content", emit)
 
-                    if run_len >= REPEAT_TOKEN_STOP:
+                    if run_len >= REPEAT_TOKEN_STOP_CONTENT:
                         pass_stopped_reason = "repeat"
                         finish_reason = "length"
                         print(
@@ -908,42 +1112,60 @@ class _WizzaServerRuntime:
             if cancel_ev is not None and cancel_ev.is_set():
                 break
 
-            # Seamless Qwen4 recovery: close </think> cleanly and continue answer/tool_call on the warm KV cache
+            # Seamless Qwen4 / Qwen3.8 recovery: close </think> cleanly and continue answer/tool_call on the warm KV cache
             should_close_continue = False
+            close_suffix_ids: list[int] = []
             recover_msg = ""
             if pass_loop_recover and not recovery_count:
                 should_close_continue = True
+                close_suffix_ids = self.tok.encode("\n</think>\n\n", allow_special=True)
                 recover_msg = (
                     f"reasoning loop at {reasoning_tokens} tok (cov={loop_cov:.2f}, {loop_why}) "
                     "— closing </think> & continuing"
                 )
             elif (
                 pass_stopped_reason == "stop"
-                and in_think
                 and not answered
                 and not recovery_count
                 and self.loop_recovery == "recover"
+                and (in_think or (thinking_on and reasoning_tokens > 0))
             ):
                 should_close_continue = True
-                recover_msg = f"thinking ended without answer at {reasoning_tokens} tok — closing </think> & continuing"
+                if in_think:
+                    close_suffix_ids = self.tok.encode("\n</think>\n\n", allow_special=True)
+                    recover_msg = f"thinking ended without answer at {reasoning_tokens} tok — closing </think> & continuing"
+                else:
+                    # Model closed </think> then emitted immediate <|im_end|> with blank content
+                    if generated_ids and generated_ids[-1] == think_end_id:
+                        close_suffix_ids = self.tok.encode("\n\n", allow_special=False)
+                    else:
+                        close_suffix_ids = []
+                    recover_msg = f"empty content after </think> at {reasoning_tokens} tok — continuing answer"
 
             if should_close_continue:
                 flushed = dec.flush()
                 if flushed:
                     pending += flushed
                 if pending:
-                    reasoning_chunks.append(pending)
-                    yield ("reasoning", pending)
+                    if in_think:
+                        reasoning_chunks.append(pending)
+                        yield ("reasoning", pending)
+                    elif pending.strip():
+                        answered = True
+                        yield ("content", pending)
                     pending = ""
-                close_ids = self.tok.encode("\n</think>\n\n", allow_special=True)
-                if max_tokens - gen_tokens - len(close_ids) >= 8:
+                if answered:
+                    finish_reason = "stop"
+                    break
+                if max_tokens - gen_tokens - len(close_suffix_ids) >= 8:
                     recovery_count += 1
                     print(f"[wizza] {time.strftime('%H:%M:%S')}  RECOVER {recover_msg}", flush=True)
                     self.engine.note_reasoning_recovery()
                     in_think = False
                     triggers = list(stop_list) + (["<tool_call>"] if has_tools else [])
-                    generated_ids.extend(close_ids)
-                    gen_tokens += len(close_ids)
+                    if close_suffix_ids:
+                        generated_ids.extend(close_suffix_ids)
+                        gen_tokens += len(close_suffix_ids)
                     cur_prompt_ids = list(prompt_ids) + generated_ids
                     continue
                 finish_reason = "length"
@@ -1053,6 +1275,24 @@ class WizzaHTTPHandler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def _read_json(self) -> dict[str, Any]:
+        te = (self.headers.get("Transfer-Encoding") or "").lower()
+        if "chunked" in te:
+            chunks: list[bytes] = []
+            while True:
+                line = self.rfile.readline()
+                if not line:
+                    break
+                sz_str = line.split(b";", 1)[0].strip()
+                if not sz_str:
+                    continue
+                sz = int(sz_str, 16)
+                if sz == 0:
+                    self.rfile.readline()
+                    break
+                chunks.append(self.rfile.read(sz))
+                self.rfile.readline()
+            raw = b"".join(chunks)
+            return json.loads(raw.decode("utf-8")) if raw else {}
         length = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(length) if length > 0 else b"{}"
         return json.loads(raw.decode("utf-8")) if raw else {}
@@ -1083,6 +1323,7 @@ class WizzaHTTPHandler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def _start_sse(self) -> None:
+        self.close_connection = True
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
@@ -1124,7 +1365,7 @@ class WizzaHTTPHandler(BaseHTTPRequestHandler):
                 "status": "ok",
                 "max_context": rt.engine.max_context,
                 "model": rt.model,
-                "family": "qwen4",
+                "family": rt.family,
                 "images": False,
                 "api_key": bool(rt.api_key),
                 "image_generation": False,
@@ -1150,6 +1391,8 @@ class WizzaHTTPHandler(BaseHTTPRequestHandler):
 
         if p == "/metrics":
             eng = rt.log_parser.poll(compact=True)
+            if hasattr(rt.engine, "telemetry_overlay"):
+                eng = {**eng, **rt.engine.telemetry_overlay()}
             lines = [
                 f"wizza_model_loaded {1 if rt.engine.loaded else 0}",
                 f"wizza_requests_total {eng.get('requests_total', 0)}",
@@ -1166,6 +1409,8 @@ class WizzaHTTPHandler(BaseHTTPRequestHandler):
             gpu_now = rt.nvml.read() if rt.nvml.ok() else {}
             sys_now = rt.win_sys.read()
             eng_now = rt.log_parser.poll(compact=compact)
+            if hasattr(rt.engine, "telemetry_overlay"):
+                eng_now = {**eng_now, **rt.engine.telemetry_overlay()}
             model_state = rt.engine.model_state_snapshot()
             with rt.series_lock:
                 history = {k: list(v) for k, v in rt.gpu_series.items()}
@@ -1178,7 +1423,7 @@ class WizzaHTTPHandler(BaseHTTPRequestHandler):
             disp_host = "127.0.0.1" if rt.host in ("0.0.0.0", "::", "") else rt.host
             self._send_json(200, {
                 "status": "online" if rt.engine.loaded else "loading",
-                "engine": "WIZZA ENGINE v2.0 — HYPERCORE",
+                "engine": str(rt.cfg.get("engine_brand") or "WIZZA ENGINE v2.0 — HYPERCORE"),
                 "model": rt.model,
                 "aliases": list(rt.aliases),
                 "max_context": rt.engine.max_context,
@@ -1372,9 +1617,18 @@ class WizzaHTTPHandler(BaseHTTPRequestHandler):
                 })
                 return
 
-            self._start_sse()
+            sse_started = False
+            done_sent = False
             role_sent = False
+
+            def _ensure_sse() -> None:
+                nonlocal sse_started
+                if not sse_started:
+                    self._start_sse()
+                    sse_started = True
+
             for kind, val in gen:
+                _ensure_sse()
                 if kind in ("content", "reasoning"):
                     delta: dict[str, Any] = {}
                     if not role_sent:
@@ -1391,8 +1645,10 @@ class WizzaHTTPHandler(BaseHTTPRequestHandler):
                     self._sse_send(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n")
                 elif kind == "done":
                     if val.get("tool_calls"):
-                        for tc in val["tool_calls"]:
-                            delta = {"tool_calls": [tc]}
+                        for tc_i, tc in enumerate(val["tool_calls"]):
+                            tc_out = dict(tc)
+                            tc_out.setdefault("index", tc_i)
+                            delta = {"tool_calls": [tc_out]}
                             if not role_sent:
                                 delta["role"] = "assistant"
                                 role_sent = True
@@ -1431,14 +1687,45 @@ class WizzaHTTPHandler(BaseHTTPRequestHandler):
                         }
                         self._sse_send(f"data: {json.dumps(uchunk, ensure_ascii=False)}\n\n")
                     self._sse_send("data: [DONE]\n\n")
+                    done_sent = True
+            if sse_started and not done_sent:
+                fin_chunk = {
+                    "id": cid,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": model_id,
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                }
+                self._sse_send(f"data: {json.dumps(fin_chunk, ensure_ascii=False)}\n\n")
+                self._sse_send("data: [DONE]\n\n")
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             cancel_ev.set()
         except EngineError as exc:
-            if not stream:
-                self._send_json(503, {"error": {"message": str(exc), "type": "server_error"}})
+            err_obj: dict[str, Any] = {"message": str(exc), "type": exc.error_type}
+            if exc.error_code:
+                err_obj["code"] = exc.error_code
+            print(
+                f"[wizza] {time.strftime('%H:%M:%S')}  WARN: HTTP {exc.status_code} {exc.error_code or exc.error_type}: {str(exc)[:160]}",
+                flush=True,
+            )
+            if not stream or not sse_started:
+                self._send_json(exc.status_code, {"error": err_obj})
+            else:
+                try:
+                    self._sse_send(f"data: {json.dumps({'error': err_obj}, ensure_ascii=False)}\n\n")
+                    self._sse_send("data: [DONE]\n\n")
+                except Exception:
+                    pass
         except Exception as exc:
-            if not stream:
+            print(f"[wizza] {time.strftime('%H:%M:%S')}  ERROR: /v1/chat/completions: {str(exc)[:160]}", flush=True)
+            if not stream or not sse_started:
                 self._send_json(500, {"error": {"message": str(exc), "type": "server_error"}})
+            else:
+                try:
+                    self._sse_send(f"data: {json.dumps({'error': {'message': str(exc), 'type': 'server_error'}}, ensure_ascii=False)}\n\n")
+                    self._sse_send("data: [DONE]\n\n")
+                except Exception:
+                    pass
 
     def _handle_openai_completions(self, rt: _WizzaServerRuntime, body: dict[str, Any]) -> None:
         prompt = body.get("prompt", "")
@@ -1484,8 +1771,11 @@ class WizzaHTTPHandler(BaseHTTPRequestHandler):
                 })
                 return
 
-            self._start_sse()
+            sse_started = False
             for kind, val in gen:
+                if not sse_started:
+                    self._start_sse()
+                    sse_started = True
                 if kind == "content":
                     chunk = {
                         "id": cid,
@@ -1510,8 +1800,14 @@ class WizzaHTTPHandler(BaseHTTPRequestHandler):
                     self._sse_send("data: [DONE]\n\n")
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             cancel_ev.set()
+        except EngineError as exc:
+            err_obj: dict[str, Any] = {"message": str(exc), "type": exc.error_type}
+            if exc.error_code:
+                err_obj["code"] = exc.error_code
+            if not stream or not sse_started:
+                self._send_json(exc.status_code, {"error": err_obj})
         except Exception as exc:
-            if not stream:
+            if not stream or not sse_started:
                 self._send_json(500, {"error": {"message": str(exc)}})
 
     def _handle_openai_responses(self, rt: _WizzaServerRuntime, body: dict[str, Any]) -> None:
@@ -1684,11 +1980,15 @@ class WizzaHTTPHandler(BaseHTTPRequestHandler):
                 })
                 return
 
-            self._start_sse()
+            sse_started = False
             blk_idx = 0
             open_type: str | None = None
 
             def emit_ev(ev: str, data: dict[str, Any]) -> None:
+                nonlocal sse_started
+                if not sse_started:
+                    self._start_sse()
+                    sse_started = True
                 self._sse_send(f"event: {ev}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n")
 
             def close_block() -> None:
@@ -1748,9 +2048,27 @@ class WizzaHTTPHandler(BaseHTTPRequestHandler):
                     emit_ev("message_stop", {"type": "message_stop"})
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             cancel_ev.set()
+        except EngineError as exc:
+            err_type = "invalid_request_error" if exc.status_code == 400 else "api_error"
+            print(
+                f"[wizza] {time.strftime('%H:%M:%S')}  WARN: HTTP {exc.status_code} {exc.error_code or err_type}: {str(exc)[:160]}",
+                flush=True,
+            )
+            if not stream or not sse_started:
+                self._send_json(exc.status_code, {"type": "error", "error": {"type": err_type, "message": str(exc)}})
+            else:
+                try:
+                    emit_ev("error", {"type": "error", "error": {"type": err_type, "message": str(exc)}})
+                except Exception:
+                    pass
         except Exception as exc:
-            if not stream:
+            if not stream or not sse_started:
                 self._send_json(500, {"type": "error", "error": {"type": "api_error", "message": str(exc)}})
+            else:
+                try:
+                    emit_ev("error", {"type": "error", "error": {"type": "api_error", "message": str(exc)}})
+                except Exception:
+                    pass
 
 
 # ---------------------------------------------------------------------------
@@ -1769,6 +2087,8 @@ def main(argv: list[str] | None = None) -> int:
     use_color = _install_wizza_console()
     ap = argparse.ArgumentParser(description="Wizza Engine v2.0 — Standalone HyperCore Gateway")
     ap.add_argument("--config", default=str(WIZZA_ROOT / "config" / "wizza-qwen4-hyper.json"))
+    ap.add_argument("--model", default=None, help="Auto-route any model name, folder in models/, or .gguf path")
+    ap.add_argument("--mode", default="hyper", choices=["hyper", "turbo", "lossless"], help="HyperCore tuning mode when auto-routing qwen4exp")
     ap.add_argument("--host", default=None)
     ap.add_argument("--port", type=int, default=None)
     ap.add_argument("--engine", default="wizza")
@@ -1776,13 +2096,17 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--shutdown-timeout", type=float, default=15.0)
     args, _unknown = ap.parse_known_args(argv)
 
-    cfg_path = Path(args.config)
-    raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+    route_msg: str | None = None
+    if args.model:
+        raw_cfg, cfg_path, route_msg = build_auto_config(args.model, WIZZA_ROOT, mode=args.mode)
+    else:
+        cfg_path = Path(args.config)
+        raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
     cfg, tune_report = auto_tune_config(raw_cfg, WIZZA_ROOT, cfg_path=cfg_path)
     host = args.host or str(cfg.get("host") or "127.0.0.1")
     port = int(args.port or cfg.get("port") or 8090)
 
-    # Fail fast if port is already bound before loading 18 GB model
+    # Fail fast if port is already bound before loading model
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
         if sys.platform == "win32":
             probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
@@ -1793,6 +2117,8 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
     _print_wizza_banner(cfg_path, cfg, host, port, use_color)
+    if route_msg:
+        print(f"[wizza] ROUTER    {route_msg}", flush=True)
     for line in format_autotune_lines(tune_report):
         print(line, flush=True)
 
@@ -1818,6 +2144,8 @@ def main(argv: list[str] | None = None) -> int:
 
     disp_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
     eng_now = rt.log_parser.poll(compact=True)
+    if hasattr(rt.engine, "telemetry_overlay"):
+        eng_now = {**eng_now, **rt.engine.telemetry_overlay()}
     rt.log_parser.live_mirror = True
     gpu_now = rt.nvml.read() if rt.nvml.ok() else {}
     sys_now = rt.win_sys.read()
@@ -1847,15 +2175,22 @@ def main(argv: list[str] | None = None) -> int:
         f"[wizza] ONLINE  {rt.gpu_name} [{rt.gpu_arch}]  |  VRAM {v_used_g:.1f}/{v_tot_g:.1f} GiB ({v_free_m} MiB free){therm_str}",
         flush=True,
     )
-    print(
-        f"[wizza] MEMORY  RAM {ram_used:.1f}/{ram_tot:.1f} GiB  |  2MB Large Pages {lp_pct:.1f}%  |  "
-        f"MoE Cache {slots_act}/{slots_tot} slots ({cache_gib:.2f} GiB)",
-        flush=True,
-    )
+    if rt.engine_kind == "llamacpp":
+        print(
+            f"[wizza] MEMORY  RAM {ram_used:.1f}/{ram_tot:.1f} GiB  |  "
+            f"GPU MoE Cache {cache_gib:.2f} GiB ({slots_act}/{slots_tot} MoE layers covered)",
+            flush=True,
+        )
+    else:
+        print(
+            f"[wizza] MEMORY  RAM {ram_used:.1f}/{ram_tot:.1f} GiB  |  2MB Large Pages {lp_pct:.1f}%  |  "
+            f"MoE Cache {slots_act}/{slots_tot} slots ({cache_gib:.2f} GiB)",
+            flush=True,
+        )
     kv_label = (tune_report.kv_mode if tune_report else "int8").upper()
     print(
-        f"[wizza] ENGINE  Context {rt.engine.max_context:,} tok ({kv_label} Elastic KV: {kv_act:,} active)  |  "
-        f"Drafter {'Hybrid Auto (MTP + DFlash2 Q4)' if rt.engine.auto_lang_drafter else 'DFlash2 Q4'}",
+        f"[wizza] ENGINE  Context {rt.engine.max_context:,} tok ({kv_label} KV)  |  "
+        f"Mode {str(cfg.get('drafter_label') or ('Hybrid Auto (MTP + DFlash2 Q4)' if rt.engine.auto_lang_drafter else 'DFlash2 Q4'))}",
         flush=True,
     )
     print(

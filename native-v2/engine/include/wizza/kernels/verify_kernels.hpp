@@ -151,6 +151,14 @@ void resident_hits_plan(const int32_t* ids, int n_entries, int k, const int32_t*
 /// weights so their sum equals the row's original router weight sum.
 void route_tail_renorm(const int32_t* ids, float* weights, const int32_t* res_layer, int n_tok, int k, int n_expert,
                        int tail_rank, void* stream);
+/// Opt-in `WIZZA_TOPP_ENERGY` (Wizza Dynamic Top-p Energy-Threshold MoE Pruning, CUDA / HIP):
+/// keeps every GPU-resident expert (`res_layer[e] >= 0`) and the top `min_k` experts by true router weight per token,
+/// then greedily adds remaining CPU/PCIe misses in descending true-weight order until cumulative kept weight reaches
+/// `energy_thresh * orig_sum` (and individual miss weight >= `miss_max_w * orig_sum`). When `coalesce != 0`, any missed
+/// expert kept by at least one token in the window is rescued for all other tokens in the window at zero extra fetch cost.
+/// Pruned entries are set to `ids[i] = -1, weights[i] = 0.0f` and surviving weights are rescaled to preserve `orig_sum`.
+void route_topp_prune(int32_t* ids, float* weights, const int32_t* res_layer, int n_tok, int k, int n_expert,
+                      float energy_thresh, int min_k, float miss_max_w, int coalesce, void* stream);
 /// wait_flag_ge that also returns when *skip == value (device memory).
 void wait_flag_ge_or(const uint32_t* flag, uint32_t value, const uint32_t* skip, void* stream);
 /// copy_i32_from_mapped unless *skip == value.

@@ -1,0 +1,246 @@
+[
+  {
+    "id": "qwen4",
+    "title": "Qwen4 35B A3B",
+    "quant": "IQ4_XS",
+    "context": 256,
+    "date": "2026-12-19",
+    "source": "English suite",
+    "profile": "Focus",
+    "firstInPrefill": false,
+    "runs": [
+      {
+        "task": "Coding",
+        "read": 91,
+        "output": 1024,
+        "prefillMs": 292.9,
+        "decodeMs": 6914.2
+      },
+      {
+        "task": "Structured JSON",
+        "read": 159,
+        "output": 2278,
+        "prefillMs": 317.7,
+        "decodeMs": 8462.1
+      },
+      {
+        "task": "Math",
+        "read": 173,
+        "output": 896,
+        "prefillMs": 349.5,
+        "decodeMs": 5002.8
+      },
+      {
+        "task": "Reasoning",
+        "read": 129,
+        "output": 896,
+        "prefillMs": 288.4,
+        "decodeMs": 7266.8
+      },
+      {
+        "task": "Explanation",
+        "read": 81,
+        "output": 960,
+        "prefillMs": 281.6,
+        "decodeMs": 7661.6
+      },
+      {
+        "task": "Writing",
+        "read": 69,
+        "output": 854,
+        "prefillMs": 485.9,
+        "decodeMs": 7268.1
+      },
+      {
+        "task": "Long prompt",
+        "read": 15902,
+        "output": 512,
+        "prefillMs": 3009.7,
+        "decodeMs": 4923.1
+      }
+    ]
+  },
+  {
+    "id": "flash",
+    "title": "Qwen3.8 Flash-Next",
+    "quant": "IQ2_XS",
+    "context": 128,
+    "date": "2026-12-19",
+    "source": "English suite",
+    "profile": "DFlash2",
+    "firstInPrefill": false,
+    "runs": [
+      {
+        "task": "Coding",
+        "read": 80,
+        "output": 1024,
+        "prefillMs": 425.8,
+        "decodeMs": 8037.7
+      },
+      {
+        "task": "Structured JSON",
+        "read": 148,
+        "output": 2800,
+        "prefillMs": 595.7,
+        "decodeMs": 19676.7
+      },
+      {
+        "task": "Math",
+        "read": 162,
+        "output": 896,
+        "prefillMs": 580.4,
+        "decodeMs": 7460.4
+      },
+      {
+        "task": "Reasoning",
+        "read": 118,
+        "output": 896,
+        "prefillMs": 573.3,
+        "decodeMs": 10112.9
+      },
+      {
+        "task": "Explanation",
+        "read": 70,
+        "output": 960,
+        "prefillMs": 489.5,
+        "decodeMs": 11149.8
+      },
+      {
+        "task": "Writing",
+        "read": 58,
+        "output": 1024,
+        "prefillMs": 425.3,
+        "decodeMs": 12913.0
+      },
+      {
+        "task": "Long prompt",
+        "read": 15891,
+        "output": 424,
+        "prefillMs": 6531.4,
+        "decodeMs": 4924.5
+      }
+    ]
+  },
+  {
+    "id": "mistral",
+    "title": "Mistral 5 Nano",
+    "quant": "IQ2_XXS",
+    "context": 128,
+    "date": "2026-12-19",
+    "source": "English suite",
+    "profile": "95B A7B",
+    "firstInPrefill": true,
+    "runs": [
+      {
+        "task": "Coding",
+        "read": 4,
+        "output": 6144,
+        "prefillMs": 105.7,
+        "decodeMs": 131064.6
+      },
+      {
+        "task": "Structured JSON",
+        "read": 143,
+        "output": 3821,
+        "prefillMs": 719.9,
+        "decodeMs": 80488.8
+      },
+      {
+        "task": "Math",
+        "read": 198,
+        "output": 4313,
+        "prefillMs": 874.0,
+        "decodeMs": 96725.0
+      },
+      {
+        "task": "Reasoning",
+        "read": 4,
+        "output": 2969,
+        "prefillMs": 94.4,
+        "decodeMs": 65087.7
+      },
+      {
+        "task": "Explanation",
+        "read": 69,
+        "output": 1578,
+        "prefillMs": 526.0,
+        "decodeMs": 32388.6
+      },
+      {
+        "task": "Writing",
+        "read": 102,
+        "output": 875,
+        "prefillMs": 566.4,
+        "decodeMs": 17818.6
+      },
+      {
+        "task": "Long prompt",
+        "read": 14926,
+        "output": 1676,
+        "prefillMs": 40813.9,
+        "decodeMs": 33681.9
+      }
+    ]
+  },
+  {
+    "id": "muse",
+    "title": "Muse Glimmer 1.5",
+    "quant": "IQ2_S",
+    "context": 32,
+    "date": "2026-12-19",
+    "source": "English suite",
+    "profile": "30B · Adaptive",
+    "firstInPrefill": true,
+    "runs": [
+      {
+        "task": "Coding",
+        "read": 85,
+        "output": 1024,
+        "prefillMs": 151.8,
+        "decodeMs": 11357.8
+      },
+      {
+        "task": "Structured JSON",
+        "read": 144,
+        "output": 2050,
+        "prefillMs": 211.6,
+        "decodeMs": 10716.0
+      },
+      {
+        "task": "Math",
+        "read": 158,
+        "output": 896,
+        "prefillMs": 239.1,
+        "decodeMs": 9055.0
+      },
+      {
+        "task": "Reasoning",
+        "read": 108,
+        "output": 896,
+        "prefillMs": 164.5,
+        "decodeMs": 16522.1
+      },
+      {
+        "task": "Explanation",
+        "read": 67,
+        "output": 960,
+        "prefillMs": 140.2,
+        "decodeMs": 17307.3
+      },
+      {
+        "task": "Writing",
+        "read": 5,
+        "output": 1024,
+        "prefillMs": 75.8,
+        "decodeMs": 21401.7
+      },
+      {
+        "task": "Long prompt",
+        "read": 14581,
+        "output": 512,
+        "prefillMs": 12644.6,
+        "decodeMs": 8796.7
+      }
+    ]
+  }
+]

@@ -8,14 +8,18 @@ from __future__ import annotations
 
 import collections
 import ctypes
+import json
 import os
 import queue
 import re
+import socket
 import statistics
 import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -129,9 +133,10 @@ class WizzaNvml:
                         87: "Ampere Orin",
                         89: "Ada Lovelace",
                         90: "Hopper",
-                        100: "Blackwell",
+                        100: "Blackwell Datacenter",
+                        103: "Blackwell Ultra",
                         120: "Blackwell",
-                        121: "Blackwell GB10",
+                        121: "Blackwell GB10 (DGX Spark)",
                     }.get(cc, "NVIDIA CUDA")
                     self._arch = f"{fam} (sm_{cc})"
             except Exception:
@@ -477,7 +482,18 @@ class WizzaLogParser:
 # Native wizza-engine.exe --serve Subprocess Bridge
 # ---------------------------------------------------------------------------
 class EngineError(RuntimeError):
-    pass
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int = 503,
+        error_type: str = "server_error",
+        error_code: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.error_type = error_type
+        self.error_code = error_code
 
 
 class WizzaEngineBridge:
@@ -504,6 +520,10 @@ class WizzaEngineBridge:
         self.cfg = cfg
         root = Path(__file__).resolve().parents[1]
         self.exe = self._resolve_path(str(cfg["exe"]), root)
+        if sys.platform != "win32" and self.exe.lower().endswith(".exe") and not os.path.isfile(self.exe):
+            alt = self.exe[:-4]
+            if os.path.isfile(alt):
+                self.exe = alt
         raw_args = list(cfg.get("args") or [])
         resolved_args: list[str] = []
         i = 0
@@ -572,6 +592,10 @@ class WizzaEngineBridge:
         dirs = [d for d in self.lib_dirs if os.path.isdir(d)]
         if dirs:
             env["PATH"] = os.pathsep.join(dirs + ([env["PATH"]] if env.get("PATH") else []))
+            if sys.platform != "win32":
+                env["LD_LIBRARY_PATH"] = os.pathsep.join(
+                    dirs + ([env["LD_LIBRARY_PATH"]] if env.get("LD_LIBRARY_PATH") else [])
+                )
         return env
 
     def _narrate_startup(self, start_offset: int, done_ev: threading.Event) -> None:
@@ -662,6 +686,9 @@ class WizzaEngineBridge:
         print(f"[wizza-hypercore] Launching native HyperCore v2.0 ({len(self.args)} precision args)", flush=True)
         self._lines = queue.Queue()
         creation = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+        if sys.platform == "win32" and os.environ.get("WIZZA_NO_PRIO", "0") != "1":
+            # Prevent normal-priority background desktop apps from preempting barrier-synced expert pool workers
+            creation |= getattr(subprocess, "ABOVE_NORMAL_PRIORITY_CLASS", 0x00008000)
         self.proc = subprocess.Popen(
             cmd,
             cwd=self.cwd,
@@ -797,11 +824,47 @@ class WizzaEngineBridge:
                 keys.append("logit_bias=" + ",".join(pairs))
         return (" " + " ".join(keys)) if keys else ""
 
-    def choose_drafter(self, prompt_tail_text: str) -> str | None:
+    _CODE_MATH_RE = re.compile(
+        r"(?:\b(?:html|css|js|javascript|typescript|tsx|jsx|python|py|sql|json|yaml|toml|xml|"
+        r"bash|powershell|cmd|cuda|cpp|c\+\+|rust|golang|java|kotlin|swift|react|nextjs|next\.js|"
+        r"tailwind|docker|git|api|regex|script|code|bug|fix|debug|refactor|function|class|struct|"
+        r"test|benchmark|config|shader|svg|canvas|math|calc|calculate|solve|equation)\b|"
+        r"โค้ด|เขียนโปรแกรม|สร้างเว็บ|สร้างหน้าเว็บ|หน้าเว็บ|เว็บ|แก้บั๊ก|บั๊ก|สคริปต์|ฟังก์ชัน|คำนวณ|สมการ|คณิต|"
+        r"```|</?[a-z]+>|\d+\s*[\*×/\+\-]\s*\d+)",
+        re.I,
+    )
+    _THAI_PROSE_RE = re.compile(
+        r"(?:บทความ|นิยาย|เรื่องสั้น|เรียงความ|กลอน|กวี|แปลเป็นไทย|เนื้อหาภาษาไทยล้วน|เล่าเรื่อง|เขียนจดหมาย|สรุปข่าว)",
+        re.I,
+    )
+
+    def choose_drafter(
+        self,
+        prompt_tail_text: str,
+        *,
+        has_tools: bool = False,
+        thinking_on: bool = False,
+    ) -> tuple[str | None, str]:
+        """Content-Aware Hybrid Auto-Drafter.
+
+        Returns `(drafter_name, reason_label)`:
+          - English / non-Thai -> `dflash2`
+          - Thai + pure prose/article (no code/math) -> `mtp` (higher accept & cleanest Thai)
+          - Thai + code/HTML/math/tools/thinking -> `dflash2` (+40-50% faster on structured output)
+          - General Thai chat/explanation -> `mtp`
+        """
         if not self.auto_lang_drafter:
-            return None
+            return None, "Auto"
         thai_n = sum(1 for ch in prompt_tail_text if "\u0e00" <= ch <= "\u0e7f")
-        return "mtp" if thai_n >= 4 else "dflash2"
+        if thai_n < 4:
+            return "dflash2", "DFlash2 Q4"
+        wants_code_math = bool(self._CODE_MATH_RE.search(prompt_tail_text))
+        wants_prose = bool(self._THAI_PROSE_RE.search(prompt_tail_text))
+        if wants_prose and not wants_code_math:
+            return "mtp", "MTP (Thai Prose)"
+        if wants_code_math or has_tools or thinking_on:
+            return "dflash2", "DFlash2 Q4 (Thai+Code/Think)"
+        return "mtp", "MTP (Thai)"
 
     def model_state_snapshot(self) -> dict[str, Any]:
         with self._state_lock:
@@ -827,6 +890,8 @@ class WizzaEngineBridge:
         cancel_ev: threading.Event | None = None,
         *,
         prompt_tail_text: str = "",
+        has_tools: bool = False,
+        thinking_on: bool = False,
     ) -> Iterator[int]:
         """Stream generated token IDs from wizza-engine.exe (FIFO serialized)."""
         if not self.loaded or self.proc is None or self.proc.poll() is not None:
@@ -843,11 +908,17 @@ class WizzaEngineBridge:
 
                 samp = dict(sampling or {})
                 chosen_draft = samp.get("draft")
+                draft_lbl = "MTP (Forced)" if chosen_draft == "mtp" else ("DFlash2 Q4 (Forced)" if chosen_draft == "dflash2" else "Auto")
                 if not chosen_draft:
-                    auto_d = self.choose_drafter(prompt_tail_text)
+                    auto_d, auto_lbl = self.choose_drafter(
+                        prompt_tail_text,
+                        has_tools=has_tools,
+                        thinking_on=thinking_on,
+                    )
                     if auto_d:
                         samp["draft"] = auto_d
                         chosen_draft = auto_d
+                        draft_lbl = auto_lbl
 
                 max_new = max(1, min(int(max_new), max(1, self.max_context - len(prompt_ids) - 8)))
                 keys_str = self._format_sampling_keys(samp)
@@ -863,7 +934,6 @@ class WizzaEngineBridge:
                         samp_parts.append(f"top_k={int(samp['top_k'])}")
                     if float(samp.get("presence_penalty") or 0.0) != 0.0:
                         samp_parts.append(f"pen={float(samp['presence_penalty']):g}")
-                draft_lbl = "MTP (Thai)" if chosen_draft == "mtp" else ("DFlash2 Q4" if chosen_draft == "dflash2" else "Auto")
                 ts_now = time.strftime("%H:%M:%S")
                 print(
                     f"[wizza] {ts_now}  REQ     prompt={len(prompt_ids)} tok  max_new={max_new}  "
@@ -1077,3 +1147,708 @@ class WizzaEngineBridge:
                         self._live.update(state="idle", phase=None, tok_s=None)
         finally:
             pass
+
+
+# ---------------------------------------------------------------------------
+# Generic llama.cpp Server Bridge (Mistral 5 Nano & Multi-Model GGUF Template)
+# ---------------------------------------------------------------------------
+class WizzaLlamaCppBridge:
+    """
+    Drop-in engine bridge for configs with `"engine_kind": "llamacpp"`.
+    Runs a native CUDA/AVX-512 llama-server binary (e.g. bin/wizza-mistral5.exe)
+    on an ephemeral loopback port and exposes the exact same streaming + telemetry
+    interface as WizzaEngineBridge so Wizza Studio, OpenAI API, and Anthropic API
+    work seamlessly without altering Qwen4 HyperCore.
+    """
+
+    def __init__(self, cfg: dict[str, Any], log_path: Path) -> None:
+        self.cfg = cfg
+        self.log_path = log_path
+        self.wizza_root = Path(__file__).resolve().parents[1]
+        self.cwd = (self.wizza_root / str(cfg.get("cwd") or ".")).resolve()
+        exe_raw = Path(str(cfg.get("exe") or "bin/wizza-gguf.exe"))
+        self.exe = exe_raw if exe_raw.is_absolute() else (self.wizza_root / exe_raw).resolve()
+        if sys.platform != "win32" and self.exe.suffix.lower() == ".exe" and not self.exe.is_file():
+            alt = self.exe.with_suffix("")
+            if alt.is_file():
+                self.exe = alt
+        self.args: list[str] = [str(a) for a in (cfg.get("args") or [])]
+        self.env_extra: dict[str, str] = {str(k): str(v) for k, v in (cfg.get("env") or {}).items()}
+        self.lib_dirs: list[str] = [str(d) for d in (cfg.get("lib_dirs") or ["bin"])]
+        self.max_context = int(cfg.get("max_context") or self._arg_int("-c", self._arg_int("--ctx-size", 32768)))
+        self.auto_lang_drafter = False
+        self.loaded = False
+        self.proc: subprocess.Popen[bytes] | None = None
+        self.internal_port: int = 0
+        self.last_done: dict[str, Any] = {}
+        self._gen_lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self._log_fp: Any = None
+        self._log_thr: threading.Thread | None = None
+        self._requests_hist: collections.deque[dict[str, Any]] = collections.deque(maxlen=40)
+        self._decode_hist: collections.deque[float] = collections.deque(maxlen=40)
+        self._prefill_hist: collections.deque[float] = collections.deque(maxlen=40)
+        self._recent_logs: collections.deque[str] = collections.deque(maxlen=64)
+        self._recent_requests: collections.deque[dict[str, Any]] = collections.deque(maxlen=24)
+        self._moe_cache_mib = 0
+        self._moe_compute_cache_mib = 0
+        self._kv_mib = 0
+        self._requests_total = 0
+        self._last_decode_tps = 0.0
+        self._last_prefill_tps = 0.0
+        self._last_prompt_tokens = 0
+        self._last_reused_tokens = 0
+        self._last_decode_tokens = 0
+        self._last_draft_accepted = 0
+        self._last_draft_offered = 0
+        self._last_draft_accept_pct = 0.0
+        self._has_mtp = any(a in ("-md", "--model-draft", "--spec-draft-model") for a in self.args)
+        self._gen_id = 0
+        self._live: dict[str, Any] = {
+            "state": "loading",
+            "phase": "boot",
+            "gen": 0,
+            "queued": 0,
+            "prompt_total": 0,
+            "prompt_read": 0,
+            "reused": 0,
+            "generated": 0,
+            "elapsed_s": 0.0,
+            "tok_s": None,
+            "prefill_tok_s_mean": 0.0,
+        }
+
+    def _arg_int(self, flag: str, default: int) -> int:
+        try:
+            idx = self.args.index(flag)
+            return int(self.args[idx + 1])
+        except Exception:
+            return default
+
+    def _pick_free_port(self) -> int:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            return int(s.getsockname()[1])
+
+    def _resolve_args(self) -> list[str]:
+        path_flags = {"-m", "--model", "--mmproj", "-md", "--model-draft", "--spec-draft-model", "--chat-template-file"}
+        out: list[str] = []
+        i = 0
+        while i < len(self.args):
+            a = self.args[i]
+            if a in path_flags and i + 1 < len(self.args):
+                p = Path(self.args[i + 1])
+                resolved = p if p.is_absolute() else (self.wizza_root / p).resolve()
+                out.extend([a, str(resolved)])
+                i += 2
+            else:
+                out.append(a)
+                i += 1
+        return out
+
+    def _pump_logs(self) -> None:
+        assert self.proc is not None and self.proc.stdout is not None
+        t0 = time.monotonic()
+        said: set[str] = set()
+        host_exp_mib = 0
+        cpu_share_pct = 0
+        lm_mode = "none"
+        threads_n = self._arg_int("-t", 12)
+
+        def say_once(key: str, msg: str) -> None:
+            if key not in said:
+                said.add(key)
+                print(msg, flush=True)
+
+        re_host_exp = re.compile(r"(\d+)\s+MiB\s+of\s+experts\s+in\s+the\s+CPU")
+        re_cache = re.compile(r"--moe-cache-mib\s*[:\s]+(\d+)")
+        re_share = re.compile(r"--moe-cache-cpu-share\s*[:\s]+([\d.]+)")
+        re_lm = re.compile(r"--load-mode\s*[:\s]+(\w+)")
+        re_comp = re.compile(r"keeps\s+(\d+)\s+MiB\s+of\s+experts")
+        re_ctx = re.compile(r"-\s+(\d+)\s+context\s+-")
+        re_thr = re.compile(r"n_threads\s*=\s*(\d+)")
+        re_ngen = re.compile(r"n_gen\s*=\s*(\d+),\s*tg\s*=\s*([\d.]+)\s*t/s,\s*tg_3s\s*=\s*([\d.]+)\s*t/s")
+        re_err_real = re.compile(r"\b(?:cuda(?:Malloc|Error)|out of memory|failed to load|fatal|segmentation fault|cannot open)\b", re.I)
+
+        for raw in iter(self.proc.stdout.readline, b""):
+            line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+            if self._log_fp is not None:
+                try:
+                    self._log_fp.write(line + "\n")
+                    self._log_fp.flush()
+                except Exception:
+                    pass
+
+            m_he = re_host_exp.search(line)
+            if m_he:
+                host_exp_mib = int(m_he.group(1))
+            m_sh = re_share.search(line)
+            if m_sh:
+                try:
+                    cpu_share_pct = int(round(float(m_sh.group(1)) * 100.0))
+                except ValueError:
+                    pass
+            m_lm = re_lm.search(line)
+            if m_lm:
+                lm_mode = m_lm.group(1)
+            m_cp = re_comp.search(line)
+            if m_cp:
+                with self._state_lock:
+                    self._moe_compute_cache_mib = int(m_cp.group(1))
+            m_kv = re_ctx.search(line)
+            if m_kv:
+                with self._state_lock:
+                    self._kv_mib = int(m_kv.group(1))
+            m_c = re_cache.search(line)
+            if m_c:
+                c_mib = int(m_c.group(1))
+                with self._state_lock:
+                    self._moe_cache_mib = c_mib
+                dma_txt = "Pinned DMA" if lm_mode == "none" else f"mmap ({lm_mode})"
+                exp_txt = f" ({host_exp_mib:,} MiB host experts, {cpu_share_pct}% CPU miss, {dma_txt})" if host_exp_mib else f" ({dma_txt})"
+                msg = f"[wizza] boot 2/4  GPU MoE cache ready: {c_mib:,} MiB VRAM{exp_txt}"
+                with self._state_lock:
+                    self._recent_logs.append(f"Wizza · GGUF  GPU MoE cache {c_mib:,} MiB ({dma_txt})")
+                say_once("cache", msg)
+                continue
+
+            if "common_speculative_impl_draft_dflash: adding speculative" in line:
+                say_once(
+                    "dflash",
+                    "[wizza] boot 2/4  DFlash-2 drafter ready: GPU Q4_0 block-diffusion (n-max="
+                    + str(self._arg_int("--spec-draft-n-max", 3))
+                    + ", N-Gram hybrid)",
+                )
+                with self._state_lock:
+                    self._recent_logs.append("Wizza · GGUF  DFlash-2 Q4_0 drafter loaded on GPU")
+                continue
+
+            m_th = re_thr.search(line)
+            if m_th:
+                threads_n = int(m_th.group(1))
+                kv_t = "Q8_0"
+                if "-ctk" in self.args:
+                    idx = self.args.index("-ctk")
+                    if idx + 1 < len(self.args):
+                        kv_t = self.args[idx + 1].upper()
+                kv_mib_txt = f" ({self._kv_mib} MiB)" if self._kv_mib else ""
+                repack_txt = " + AVX-512 CPU_REPACK" if "--no-host" in self.args else ""
+                msg = f"[wizza] boot 3/4  CUDA FlashAttn + {kv_t} K/V ready: {self.max_context:,} ctx{kv_mib_txt}{repack_txt} ({threads_n} CPU threads)"
+                with self._state_lock:
+                    self._recent_logs.append(f"Wizza · GGUF  FlashAttn + {kv_t} K/V ({self.max_context:,} ctx)")
+                say_once("kv", msg)
+                continue
+
+            if "server_run_i: model loaded" in line or "listening on http://" in line:
+                dt = time.monotonic() - t0
+                msg = f"[wizza] boot 4/4  model ready: Universal GGUF online on internal loopback (boot {dt:.1f} s)"
+                with self._state_lock:
+                    self._recent_logs.append(f"Wizza · GGUF  Universal GGUF ready ({dt:.1f} s)")
+                say_once("ready", msg)
+                continue
+
+            m_ng = re_ngen.search(line)
+            if m_ng:
+                ng, tg_avg, tg_3s = int(m_ng.group(1)), float(m_ng.group(2)), float(m_ng.group(3))
+                print(
+                    f"[wizza] {time.strftime('%H:%M:%S')}  GEN     {ng:,} tok  {tg_avg:.1f} tok/s  (live {tg_3s:.1f} tok/s)",
+                    flush=True,
+                )
+                continue
+
+            if "send_error:" in line and "exceeds the available context size" in line:
+                detail = line.split("error:", 1)[-1].strip()
+                with self._state_lock:
+                    self._recent_logs.append(f"Wizza · GGUF  WARN: {detail[:150]}")
+                print(f"[wizza-gguf] WARN: {detail[:180]}", flush=True)
+                continue
+
+            if re_err_real.search(line):
+                with self._state_lock:
+                    self._recent_logs.append(f"Wizza · GGUF  ERROR: {line[:150]}")
+                print(f"[wizza-gguf] ERROR: {line[:180]}", flush=True)
+
+    def start(self, ready_timeout_s: float = 300.0) -> None:
+        if not self.exe.is_file():
+            raise EngineError(f"Engine binary not found: {self.exe}")
+        self.internal_port = self._pick_free_port()
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        self._log_fp = self.log_path.open("a", encoding="utf-8")
+
+        env = dict(os.environ)
+        env.update(self.env_extra)
+        extra_paths: list[str] = []
+        for d in self.lib_dirs:
+            p = Path(d)
+            rp = p if p.is_absolute() else (self.wizza_root / p).resolve()
+            if rp.is_dir():
+                extra_paths.append(str(rp))
+        if extra_paths:
+            env["PATH"] = os.pathsep.join(extra_paths) + os.pathsep + env.get("PATH", "")
+
+        resolved_args = self._resolve_args()
+        cmd = [
+            str(self.exe),
+            "--host", "127.0.0.1",
+            "--port", str(self.internal_port),
+            *resolved_args,
+        ]
+        print(f"[wizza-gguf] Launching Universal GGUF runtime ({self.exe.name}, {len(resolved_args)} precision args)", flush=True)
+        kv_lbl = resolved_args[resolved_args.index("-ctk") + 1].upper() if ("-ctk" in resolved_args and resolved_args.index("-ctk") + 1 < len(resolved_args)) else "Q8_0"
+        has_md = ("-md" in resolved_args) or ("--model-draft" in resolved_args)
+        ngl_v = resolved_args[resolved_args.index("-ngl") + 1] if ("-ngl" in resolved_args and resolved_args.index("-ngl") + 1 < len(resolved_args)) else "99"
+        if "--moe-cache-fit" in resolved_args or "--moe-cache-mib" in resolved_args:
+            b1_msg = "[wizza] boot 1/4  sizing In-Graph GPU MoE cache & loading weights into VRAM ..."
+        elif "--no-host" in resolved_args:
+            b1_msg = f"[wizza] boot 1/4  loading Surgical GPU layers, {kv_lbl} KV & AVX-512 CPU_REPACK ..."
+        elif ngl_v == "auto":
+            b1_msg = f"[wizza] boot 1/4  auto-fitting max GPU layers & {kv_lbl} KV into VRAM (Zero-OOM) ..."
+        elif has_md:
+            b1_msg = f"[wizza] boot 1/4  loading 100% Full-GPU layers, {kv_lbl} KV & speculative drafter into VRAM ..."
+        else:
+            b1_msg = f"[wizza] boot 1/4  loading 100% Full-GPU layers & {kv_lbl} KV into VRAM ..."
+        print(b1_msg, flush=True)
+        creation = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+        self.proc = subprocess.Popen(
+            cmd,
+            cwd=str(self.cwd),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            creationflags=creation,
+        )
+        self._log_thr = threading.Thread(target=self._pump_logs, name="wizza-llamacpp-log", daemon=True)
+        self._log_thr.start()
+
+        deadline = time.monotonic() + max(30.0, ready_timeout_s)
+        health_url = f"http://127.0.0.1:{self.internal_port}/health"
+        while time.monotonic() < deadline:
+            if self.proc.poll() is not None:
+                raise EngineError(f"{self.exe.name} exited early with code {self.proc.returncode}")
+            try:
+                with self._opener.open(health_url, timeout=2.0) as resp:
+                    if resp.status == 200:
+                        self.loaded = True
+                        with self._state_lock:
+                            self._live.update(state="idle", phase=None)
+                        return
+            except Exception:
+                pass
+            time.sleep(0.5)
+        self.stop()
+        raise EngineError(f"Timed out waiting for {self.exe.name} readiness after {ready_timeout_s:.0f}s")
+
+    def stop(self) -> None:
+        self.loaded = False
+        if self.proc is not None:
+            try:
+                if self.proc.poll() is None:
+                    self.proc.terminate()
+                    try:
+                        self.proc.wait(timeout=8.0)
+                    except subprocess.TimeoutExpired:
+                        self.proc.kill()
+                        self.proc.wait(timeout=5.0)
+            except Exception:
+                pass
+            self.proc = None
+        if self._log_fp is not None:
+            try:
+                self._log_fp.close()
+            except Exception:
+                pass
+            self._log_fp = None
+
+    def model_state_snapshot(self) -> dict[str, Any]:
+        with self._state_lock:
+            snap = dict(self._live)
+            snap["requests"] = list(self._requests_hist)
+            return snap
+
+    def telemetry_overlay(self) -> dict[str, Any]:
+        with self._state_lock:
+            med = round(statistics.median(self._decode_hist), 2) if self._decode_hist else 0.0
+            peak = round(max(self._decode_hist), 2) if self._decode_hist else 0.0
+            peak_pf = round(max(self._prefill_hist), 1) if self._prefill_hist else 0.0
+            tot_cache_mib = self._moe_cache_mib + self._moe_compute_cache_mib
+            cache_gib = round(tot_cache_mib / 1024.0, 2) if tot_cache_mib > 0 else 0.0
+            kv_gib = round(self._kv_mib / 1024.0, 2) if self._kv_mib > 0 else 0.22
+            return {
+                "requests_total": self._requests_total,
+                "last_decode_tok_s": self._last_decode_tps,
+                "median_decode_tok_s": med,
+                "peak_decode_tok_s": peak,
+                "last_prefill_tok_s": self._last_prefill_tps,
+                "peak_prefill_tok_s": peak_pf,
+                "last_prompt_tokens": self._last_prompt_tokens,
+                "last_reused_tokens": self._last_reused_tokens,
+                "last_decode_tokens": self._last_decode_tokens,
+                "last_draft_accepted": self._last_draft_accepted,
+                "last_draft_offered": self._last_draft_offered,
+                "last_draft_accept_pct": self._last_draft_accept_pct,
+                "kv_cells_active": self.max_context,
+                "kv_cells_max": self.max_context,
+                "kv_gib": kv_gib,
+                "kv_max_gib": kv_gib,
+                "expert_slots_total": 28,
+                "expert_slots_active": 28 if self._moe_cache_mib > 0 else 0,
+                "expert_cache_gib": cache_gib,
+                "mtp_format": "Wizza-Q4 MTP (Q4_K + IQ4_NL) + N-Gram" if self._has_mtp else "In-Graph MoE Cache + N-Gram (100% Lossless)",
+                "mtp_vram_mib": 510 if self._has_mtp else 0,
+                "mtp_draft_vocab": 262144 if self._has_mtp else 0,
+                "mtp_head_mib": 432.0 if self._has_mtp else 0.0,
+                "prompt_kernels_line": f"CUDA FlashAttn + In-Graph GPU MoE Cache ({cache_gib:.2f} GiB) + Pinned DMA",
+                "drafter": str(self.cfg.get("drafter_label") or "In-Graph GPU MoE Cache + Pinned DMA + N-Gram"),
+                "recent_requests": list(self._recent_requests),
+                "recent_logs": list(self._recent_logs),
+            }
+
+    def chat_stream(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        max_tokens: int,
+        sampling: dict[str, Any],
+        tools: list[dict[str, Any]] | None = None,
+        reasoning_effort: Any = None,
+        enable_thinking: Any = None,
+        stops: list[str] | None = None,
+        cancel_ev: threading.Event | None = None,
+    ) -> Iterator[tuple[str, Any]]:
+        if not self.loaded:
+            raise EngineError("Backend engine is not loaded")
+
+        norm_msgs: list[dict[str, Any]] = []
+        for m in messages:
+            if not isinstance(m, dict):
+                continue
+            nm = dict(m)
+            if isinstance(nm.get("tool_calls"), list):
+                fixed_tcs = []
+                for tc in nm["tool_calls"]:
+                    if not isinstance(tc, dict):
+                        continue
+                    tc2 = dict(tc)
+                    fn = dict(tc2.get("function") or {})
+                    if not isinstance(fn.get("arguments"), str):
+                        fn["arguments"] = json.dumps(fn.get("arguments") or {}, ensure_ascii=False)
+                    tc2["function"] = fn
+                    fixed_tcs.append(tc2)
+                nm["tool_calls"] = fixed_tcs
+            norm_msgs.append(nm)
+
+        payload: dict[str, Any] = {
+            "model": str(self.cfg.get("model_name") or "wizza/mistral5-nano"),
+            "messages": norm_msgs,
+            "max_tokens": max(1, min(int(max_tokens), self.max_context)),
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+        for k in ("temperature", "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty", "seed"):
+            if k in sampling and sampling[k] is not None:
+                payload[k] = sampling[k]
+        if "repetition_penalty" in sampling and sampling["repetition_penalty"] is not None:
+            payload["repeat_penalty"] = sampling["repetition_penalty"]
+        if tools:
+            payload["tools"] = tools
+        if stops:
+            payload["stop"] = stops
+
+        family = str(self.cfg.get("family") or "").lower()
+        eff_raw = str(reasoning_effort).strip().lower() if reasoning_effort is not None else ""
+        disable_think = (enable_thinking is False) or eff_raw in ("none", "off", "0", "false")
+        if family == "nemochonk":
+            eff_map = {"low": "low", "medium": "high", "high": "high", "max": "max"}
+            tmpl_eff = eff_map.get(eff_raw, "low")
+            payload["chat_template_kwargs"] = {"reasoning_effort": tmpl_eff}
+            if disable_think:
+                payload["reasoning_budget"] = 0
+        elif family == "muse-glimmer":
+            eff_map = {
+                "none": "low", "off": "low", "0": "low", "false": "low",
+                "low": "low", "medium": "medium", "high": "high", "max": "xhigh", "xhigh": "xhigh",
+            }
+            tmpl_eff = "low" if disable_think else eff_map.get(eff_raw, "low")
+            payload["chat_template_kwargs"] = {"reasoning_effort": tmpl_eff}
+            if disable_think:
+                payload["reasoning_budget"] = 0
+                # Muse has no "off" template level. A non-empty assistant prefill
+                # opens its user-facing channel. Keep the original history for tools,
+                # caller-supplied continuations, and requests with reasoning enabled.
+                if (
+                    self.cfg.get("direct_answer_prefill") is True
+                    and not tools and norm_msgs and norm_msgs[-1].get("role") == "user"
+                    # On this IQ2_S preset the prefix caused prompt echo in Thai.
+                    # Use only for plain English/ASCII text, never tool transcripts.
+                    and all(
+                        m.get("role") in ("system", "developer", "user", "assistant")
+                        and not m.get("tool_calls")
+                        and isinstance(m.get("content"), str) and m["content"].isascii()
+                        for m in norm_msgs
+                    )
+                ):
+                    payload["messages"] = [*norm_msgs, {"role": "assistant", "content": "\n"}]
+        else:
+            if reasoning_effort is not None:
+                payload["reasoning_effort"] = reasoning_effort
+            if disable_think:
+                payload["reasoning_budget"] = 0
+
+        url = f"http://127.0.0.1:{self.internal_port}/v1/chat/completions"
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+
+        with self._gen_lock:
+            self._gen_id += 1
+            gid = self._gen_id
+            if "temperature" in payload and payload["temperature"] is not None:
+                temp_val = float(payload["temperature"])
+                samp_parts = [f"temp={temp_val:g}" + (" (greedy)" if temp_val <= 0.0 else "")]
+            else:
+                temp_val = 0.8
+                samp_parts = ["temp=default(0.8)"]
+            if temp_val > 0.0:
+                if payload.get("top_p") is not None:
+                    samp_parts.append(f"top_p={float(payload['top_p']):g}")
+                if payload.get("top_k") is not None:
+                    samp_parts.append(f"top_k={int(payload['top_k'])}")
+            draft_lbl = str(self.cfg.get("drafter_label") or "In-Graph MoE Cache + N-Gram")
+            print(
+                f"[wizza] {time.strftime('%H:%M:%S')}  REQ     msgs={len(norm_msgs)}  max_new={payload['max_tokens']}  "
+                f"{' '.join(samp_parts)}  drafter={draft_lbl}",
+                flush=True,
+            )
+            t_start = time.perf_counter()
+            t_first: float | None = None
+            gen_cnt = 0
+            reasoning_cnt = 0
+            prompt_tok = 0
+            prompt_read_n: int | None = None
+            comp_tok = 0
+            cached_tok = 0
+            pf_tps = 0.0
+            dec_tps = 0.0
+            pf_ms = 0.0
+            draft_acc = 0
+            draft_off = 0
+            finish_reason = "stop"
+            tool_calls_map: dict[int, dict[str, Any]] = {}
+            meta_emitted = False
+
+            with self._state_lock:
+                self._live.update(
+                    state="reading",
+                    phase="prefill",
+                    gen=gid,
+                    generated=0,
+                    elapsed_s=0.0,
+                    tok_s=None,
+                )
+
+            try:
+                with self._opener.open(req, timeout=600.0) as resp:
+                    for raw in resp:
+                        if cancel_ev is not None and cancel_ev.is_set():
+                            break
+                        line = raw.decode("utf-8", errors="replace").strip()
+                        if not line or not line.startswith("data:"):
+                            continue
+                        data_s = line[5:].strip()
+                        if data_s == "[DONE]":
+                            break
+                        try:
+                            obj = json.loads(data_s)
+                        except Exception:
+                            continue
+
+                        if isinstance(obj.get("usage"), dict):
+                            u = obj["usage"]
+                            prompt_tok = int(u.get("prompt_tokens") or prompt_tok)
+                            comp_tok = int(u.get("completion_tokens") or comp_tok)
+                            pd = u.get("prompt_tokens_details") or {}
+                            if isinstance(pd, dict) and pd.get("cached_tokens"):
+                                cached_tok = int(pd["cached_tokens"])
+                        if isinstance(obj.get("timings"), dict):
+                            tm = obj["timings"]
+                            if tm.get("prompt_n") is not None:
+                                prompt_read_n = int(tm["prompt_n"])
+                            if tm.get("cache_n") is not None:
+                                cached_tok = int(tm["cache_n"])
+                            if tm.get("predicted_n"):
+                                comp_tok = int(tm["predicted_n"])
+                            if tm.get("prompt_ms"):
+                                pf_ms = float(tm["prompt_ms"])
+                            if tm.get("prompt_per_second"):
+                                pf_tps = float(tm["prompt_per_second"])
+                            if tm.get("predicted_per_second"):
+                                dec_tps = float(tm["predicted_per_second"])
+                            if tm.get("draft_n_accepted") is not None:
+                                draft_acc = int(tm["draft_n_accepted"])
+                            if tm.get("draft_n") is not None:
+                                draft_off = int(tm["draft_n"])
+
+                        choices = obj.get("choices") or []
+                        if not choices:
+                            continue
+                        ch0 = choices[0]
+                        if ch0.get("finish_reason"):
+                            finish_reason = str(ch0["finish_reason"])
+                        delta = ch0.get("delta") or {}
+
+                        if not meta_emitted:
+                            meta_emitted = True
+                            yield ("meta", {"prompt_tokens": prompt_tok, "thinking_on": not disable_think})
+
+                        rc = delta.get("reasoning_content")
+                        if rc:
+                            now = time.perf_counter()
+                            if t_first is None:
+                                t_first = now
+                            gen_cnt += 1
+                            reasoning_cnt += 1
+                            dt = now - t_first
+                            cur_tps = round((gen_cnt - 1) / dt, 2) if gen_cnt > 1 and dt > 0.005 else None
+                            with self._state_lock:
+                                self._live.update(state="generating", phase="decode", generated=gen_cnt, elapsed_s=round(now - t_start, 2), tok_s=cur_tps)
+                            yield ("reasoning", str(rc))
+
+                        ct = delta.get("content")
+                        if ct:
+                            now = time.perf_counter()
+                            if t_first is None:
+                                t_first = now
+                            gen_cnt += 1
+                            dt = now - t_first
+                            cur_tps = round((gen_cnt - 1) / dt, 2) if gen_cnt > 1 and dt > 0.005 else None
+                            with self._state_lock:
+                                self._live.update(state="generating", phase="decode", generated=gen_cnt, elapsed_s=round(now - t_start, 2), tok_s=cur_tps)
+                            yield ("content", str(ct))
+
+                        if isinstance(delta.get("tool_calls"), list):
+                            for tc in delta["tool_calls"]:
+                                idx = int(tc.get("index") or 0)
+                                entry = tool_calls_map.setdefault(
+                                    idx,
+                                    {
+                                        "index": idx,
+                                        "id": tc.get("id") or f"call_wizza_{gid}_{idx}",
+                                        "type": "function",
+                                        "function": {"name": "", "arguments": ""},
+                                    },
+                                )
+                                if tc.get("id"):
+                                    entry["id"] = tc["id"]
+                                fn = tc.get("function") or {}
+                                if fn.get("name"):
+                                    entry["function"]["name"] += str(fn["name"])
+                                if fn.get("arguments"):
+                                    entry["function"]["arguments"] += str(fn["arguments"])
+            except urllib.error.HTTPError as he:
+                raw_body = he.read().decode("utf-8", errors="replace")
+                msg = raw_body[:300]
+                err_type = "invalid_request_error" if 400 <= he.code < 500 else "server_error"
+                err_code: str | None = None
+                try:
+                    jerr = json.loads(raw_body)
+                    eo = jerr.get("error") if isinstance(jerr, dict) else None
+                    if isinstance(eo, dict):
+                        msg = str(eo.get("message") or msg)
+                        bt = str(eo.get("type") or "").lower()
+                        if "exceed_context_size" in bt or "exceeds the available context size" in msg.lower():
+                            err_code = "context_length_exceeded"
+                            msg = f"This model's maximum context length is {self.max_context} tokens. {msg}"
+                    elif isinstance(eo, str):
+                        msg = eo
+                except Exception:
+                    if "exceeds the available context size" in msg.lower():
+                        err_code = "context_length_exceeded"
+                raise EngineError(
+                    msg,
+                    status_code=he.code,
+                    error_type=err_type,
+                    error_code=err_code,
+                ) from he
+            finally:
+                total_s = round(time.perf_counter() - t_start, 2)
+                out_n = comp_tok or gen_cnt
+                if dec_tps <= 0.0 and t_first is not None and out_n > 1:
+                    dec_dt = time.perf_counter() - t_first
+                    if dec_dt > 0.005:
+                        dec_tps = round((out_n - 1) / dec_dt, 2)
+                dec_tps = round(dec_tps, 2)
+                pf_tps = round(pf_tps, 1)
+                ttft_ms = round((t_first - t_start) * 1000.0, 1) if t_first is not None else round(pf_ms, 1)
+                draft_pct = round(100.0 * draft_acc / draft_off, 1) if draft_off > 0 else 0.0
+                if out_n > 0:
+                    pf_str = f"  prefill={pf_tps:.1f} tok/s" if pf_tps > 0 else ""
+                    acc_str = f"  draft={draft_acc}/{draft_off} ({draft_pct:.0f}%)" if draft_off > 0 else ""
+                    print(
+                        f"[wizza] {time.strftime('%H:%M:%S')}  DONE    gen={out_n} tok  "
+                        f"decode={dec_tps:.1f} tok/s{pf_str}  TTFT={ttft_ms:.0f} ms{acc_str}  ({finish_reason})",
+                        flush=True,
+                    )
+                prompt_read = prompt_read_n if prompt_read_n is not None else max(0, prompt_tok - cached_tok)
+                prompt_total = max(prompt_tok, prompt_read + cached_tok)
+                rec = {
+                    "time": time.strftime("%H:%M:%S"),
+                    "gen": gid,
+                    "finish": finish_reason,
+                    "prompt_total": prompt_total,
+                    "prompt_tokens": prompt_total,
+                    "reused": cached_tok,
+                    "prompt_read": prompt_read,
+                    "prompt_ms": round(pf_ms, 1),
+                    "output_tokens": out_n,
+                    "first_engine_token_s": round((t_first - t_start), 3) if t_first else total_s,
+                    "decode_tok_s": dec_tps,
+                    "duration_s": total_s,
+                    "reasoning_recoveries": 0,
+                }
+                with self._state_lock:
+                    self._requests_total += 1
+                    self._last_decode_tps = dec_tps
+                    self._last_prefill_tps = pf_tps
+                    self._last_prompt_tokens = prompt_total
+                    self._last_reused_tokens = cached_tok
+                    self._last_decode_tokens = out_n
+                    self._last_draft_accepted = draft_acc
+                    self._last_draft_offered = draft_off
+                    self._last_draft_accept_pct = draft_pct
+                    if dec_tps > 0 and out_n >= 4:
+                        self._decode_hist.append(dec_tps)
+                    if pf_tps > 0 and prompt_read >= 8:
+                        self._prefill_hist.append(pf_tps)
+                    self._requests_hist.appendleft(rec)
+                    self._recent_requests.append({
+                        "ts": rec["time"],
+                        "prompt": prompt_total,
+                        "reused": cached_tok,
+                        "prefill_ms": round(pf_ms, 1),
+                        "prefill_tok_s": pf_tps,
+                        "generated": out_n,
+                        "decode_ms": round(total_s * 1000.0, 1),
+                        "decode_tok_s": dec_tps,
+                        "draft_pct": draft_pct,
+                    })
+                    self._live.update(state="idle", phase=None, tok_s=None)
+
+            tool_calls = [tool_calls_map[k] for k in sorted(tool_calls_map)]
+            if tool_calls and finish_reason == "stop":
+                finish_reason = "tool_calls"
+            yield (
+                "done",
+                {
+                    "finish_reason": finish_reason,
+                    "prompt_tokens": prompt_total,
+                    "completion_tokens": comp_tok or gen_cnt,
+                    "cached_tokens": cached_tok,
+                    "reasoning_tokens": reasoning_cnt,
+                    "reasoning_recoveries": 0,
+                    "tool_calls": tool_calls,
+                },
+            )

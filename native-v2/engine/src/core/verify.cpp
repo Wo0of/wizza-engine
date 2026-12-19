@@ -1569,8 +1569,32 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                              peer_ == nullptr && m_bal_ == nullptr && std::getenv("WIZZA_FORESIGHT") == nullptr;
 #if defined(WIZZA_GPU_METAL)
     constexpr bool tail_renorm_env = false;
+    constexpr float topp_energy_env = 0.0f;
+    constexpr int topp_min_k_env = 0;
+    constexpr float topp_miss_max_w_env = 0.0f;
+    constexpr int topp_coalesce_env = 1;
 #else
     static const bool tail_renorm_env = route_tail_renorm_env_on(std::getenv("WIZZA_ROUTE_TAIL_RENORM"));
+    static const float topp_energy_env = [] {
+        const char* v = std::getenv("WIZZA_TOPP_ENERGY");
+        if (v == nullptr || v[0] == '\0') return 0.0f;
+        const float f = std::strtof(v, nullptr);
+        return (f > 0.0f && f < 1.0f) ? f : 0.0f;
+    }();
+    static const int topp_min_k_env = [] {
+        const char* v = std::getenv("WIZZA_TOPP_MIN_K");
+        return (v != nullptr && v[0] != '\0') ? std::max(1, std::atoi(v)) : 0;
+    }();
+    static const float topp_miss_max_w_env = [] {
+        const char* v = std::getenv("WIZZA_TOPP_MISS_MAX_W");
+        if (v == nullptr || v[0] == '\0') return 0.0f;
+        const float f = std::strtof(v, nullptr);
+        return (f > 0.0f && f < 1.0f) ? f : 0.0f;
+    }();
+    static const int topp_coalesce_env = [] {
+        const char* v = std::getenv("WIZZA_TOPP_COALESCE");
+        return (v == nullptr || v[0] == '\0') ? 1 : (std::atoi(v) != 0 ? 1 : 0);
+    }();
 #endif
     struct PdlScope {
         bool prev;
@@ -2736,6 +2760,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         }
         if (rs_on_ && G == 1 && n <= 16 && T <= 16)
             wizza::kernels::route_marginal_stats(ids_ + tb * K, n, (int) K, rs_dev_ + ((size_t) T * (size_t) g.n_layers + (size_t) l) * 16, cs);
+#if !defined(WIZZA_GPU_METAL)
+        if (topp_energy_env > 0.0f && topp_energy_env < 1.0f && !ar_on() && !batch_rec_ &&
+            remote_opt_ == nullptr && peer_ == nullptr && hits_.d_res != nullptr) {
+            const int default_min_k = (int) K >= 10 ? 4 : 3;
+            const int eff_min_k = topp_min_k_env > 0 ? topp_min_k_env : default_min_k;
+            route_topp_prune(ids_ + tb * K, w_ + tb * K, hits_.d_res + l * g.n_expert, n, (int) K, (int) g.n_expert,
+                             topp_energy_env, eff_min_k, topp_miss_max_w_env, topp_coalesce_env, cs);
+        }
+#endif
         if (tail_renorm_env && !ar_on() && !batch_rec_ && remote_opt_ == nullptr && hits_.d_res != nullptr &&
             wizza::core::tail_skip_rank() > 0) {
             route_tail_renorm(ids_ + tb * K, w_ + tb * K, hits_.d_res + l * g.n_expert, n, (int) K, (int) g.n_expert,

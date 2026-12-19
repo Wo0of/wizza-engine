@@ -4,13 +4,48 @@ cd /d "%~dp0"
 call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul
 if errorlevel 1 exit /b 1
 
-rem Default: Fat NVIDIA CUDA multi-series binary for Qwen4-35B-A3B (RTX 20 / A100 / RTX 30 / RTX 40 / H100 / RTX 50 + PTX)
-set "CUDA_ARCHS=75;80;86;89;90;120-real;120-virtual"
-if not "%~1"=="" set "CUDA_ARCHS=%~1"
+rem Full NVIDIA CUDA Multi-Series Fat Binary (native cubins for all 8 arches + PTX forward-compat):
+rem   sm_75  = Turing (RTX 20 / T4)
+rem   sm_80  = Ampere Datacenter (A100 / A30)
+rem   sm_86  = Ampere GeForce/Pro (RTX 30 / A4000-A6000)
+rem   sm_89  = Ada Lovelace (RTX 40 / L4 / L40S / RTX 6000 Ada)
+rem   sm_90  = Hopper (H100 / H200)
+rem   sm_100 = Blackwell Datacenter (B100 / B200 / GB200)
+rem   sm_120 = Blackwell GeForce/Pro (RTX 50 / RTX PRO 5000-6000)
+rem   sm_121 = Blackwell GB10 (NVIDIA DGX Spark) + compute_121 PTX
+if "%CUDA_ARCHS%"=="" set "CUDA_ARCHS=75-real;80-real;86-real;89-real;90-real;100-real;120-real;121-real;121-virtual"
 
-if not exist build\build.ninja (
-  cmake -S engine -B build -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_CUDA_ARCHITECTURES=%CUDA_ARCHS%" "-DCMAKE_CUDA_FLAGS=--threads 6"
-  if errorlevel 1 exit /b 1
-)
-cmake --build build --target wizza -j 6
+set "GEO=q4_lite"
+if /I "%~1"=="flash_next" set "GEO=flash_next"
+if /I "%~1"=="q4_lite" set "GEO=q4_lite"
+if /I "%~1"=="all" goto :build_all
+goto :build_one
+
+:build_all
+call "%~f0" q4_lite
+if errorlevel 1 exit /b 1
+call "%~f0" flash_next
 exit /b %errorlevel%
+
+:build_one
+set "BDIR=build"
+set "OUT_EXE=..\bin\wizza-engine.exe"
+if /I "%GEO%"=="flash_next" (
+  set "BDIR=build-flashnext"
+  set "OUT_EXE=..\bin\wizza-flashnext.exe"
+)
+
+echo [WIZZA BUILD] Geometry=%GEO%  CUDA_ARCHS=%CUDA_ARCHS%  BuildDir=%BDIR%
+cmake -S engine -B "%BDIR%" -G Ninja -DCMAKE_BUILD_TYPE=Release ^
+  "-DWIZZA_GEOMETRY=%GEO%" ^
+  "-DCMAKE_CUDA_ARCHITECTURES=%CUDA_ARCHS%" ^
+  "-DCMAKE_CUDA_FLAGS=--threads 6"
+if errorlevel 1 exit /b 1
+
+cmake --build "%BDIR%" --target wizza -j 6
+if errorlevel 1 exit /b 1
+
+copy /Y "%BDIR%\wizza-engine.exe" "%OUT_EXE%" >nul
+if errorlevel 1 exit /b 1
+echo [WIZZA BUILD] Installed %OUT_EXE%
+exit /b 0

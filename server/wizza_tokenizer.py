@@ -61,11 +61,13 @@ class WizzaTokenizer:
         self.bos_id: int = int(special_ids.get("tokenizer.ggml.bos_token_id", 248044))
         self.pad_id: int = int(special_ids.get("tokenizer.ggml.padding_token_id", 248044))
 
-        # Control / special tokens (type == 3 in GGUF token_type)
+        # Control (type == 3) and User-Defined special tokens (type == 4 in GGUF token_type).
+        # Qwen4 marks <think>/</think>/<tool_call>/<tool_response> as type 3,
+        # while Qwen3.5 / Qwen3.8 Flash-Next marks those exact 6 tokens as type 4.
         self.special_tokens: dict[str, int] = {}
         self.special_id_set: set[int] = set()
         for idx, tt in enumerate(self.token_types):
-            if tt == 3 and idx < self.vocab_size and self.id_to_token[idx]:
+            if tt in (3, 4) and idx < self.vocab_size and self.id_to_token[idx]:
                 tok_str = self.id_to_token[idx]
                 self.special_tokens[tok_str] = idx
                 self.special_id_set.add(idx)
@@ -121,7 +123,10 @@ class WizzaTokenizer:
         self._jinja_env.globals["raise_exception"] = self._raise_template_err
         self._jinja_env.filters["tojson"] = lambda v: json.dumps(v, ensure_ascii=False)
         tmpl_path = self.dir / "chat_template.jinja"
-        self._chat_tmpl = self._jinja_env.from_string(tmpl_path.read_text(encoding="utf-8")) if tmpl_path.is_file() else None
+        tmpl_text = tmpl_path.read_text(encoding="utf-8") if tmpl_path.is_file() else ""
+        self._tmpl_supports_medium = ("'medium'" in tmpl_text) or ('"medium"' in tmpl_text)
+        self._tmpl_forbids_mid_system = "System message must be at the beginning" in tmpl_text
+        self._chat_tmpl = self._jinja_env.from_string(tmpl_text) if tmpl_text else None
 
     @staticmethod
     def _raise_template_err(msg: str) -> None:
@@ -215,8 +220,14 @@ class WizzaTokenizer:
         return buf.decode("utf-8", errors="replace")
 
     @staticmethod
-    def _normalize_effort(reasoning_effort: Any, enable_thinking: Any, default_effort: str = "off") -> tuple[str, bool]:
-        """Map OpenAI/Anthropic/Wizza thinking parameters to Qwen4 effort ('off'|'low'|'high'|'xhigh')."""
+    def _normalize_effort(
+        reasoning_effort: Any,
+        enable_thinking: Any,
+        default_effort: str = "off",
+        *,
+        supports_medium: bool = False,
+    ) -> tuple[str, bool]:
+        """Map OpenAI/Anthropic/Wizza thinking parameters to template effort ('off'|'low'|'medium'|'high'|'xhigh')."""
         if enable_thinking is False:
             return "off", False
         if isinstance(reasoning_effort, str):
@@ -225,24 +236,44 @@ class WizzaTokenizer:
                 return "off", False
             if val in ("low", "minimal"):
                 return "low", True
-            if val in ("medium", "high"):
+            if val == "medium":
+                return ("medium" if supports_medium else "high"), True
+            if val == "high":
                 return "high", True
             if val in ("xhigh", "max"):
                 return "xhigh", True
         if enable_thinking is True:
-            return "high", True
+            return ("medium" if supports_medium else "high"), True
         if default_effort in ("none", "off", ""):
             return "off", False
+        if default_effort == "medium" and not supports_medium:
+            return "high", True
         return default_effort, True
 
     @staticmethod
-    def _normalize_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Ensure tool_calls arguments are dicts as expected by Qwen4's chat_template.jinja."""
+    def _normalize_messages(
+        messages: list[dict[str, Any]],
+        *,
+        forbid_mid_system: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Normalize messages for both Qwen4 and Qwen3.8 Flash-Next chat templates."""
         out: list[dict[str, Any]] = []
+        seen_non_system = False
         for m in messages:
             if not isinstance(m, dict):
                 continue
             mc = dict(m)
+            role = mc.get("role")
+            if role in ("system", "developer"):
+                if forbid_mid_system and seen_non_system:
+                    # Keep prefix KV intact while avoiding Jinja exception on templates requiring leading system msgs
+                    mc["role"] = "user"
+            else:
+                seen_non_system = True
+
+            if role == "assistant" and "reasoning_content" not in mc and isinstance(mc.get("reasoning"), str):
+                mc["reasoning_content"] = mc["reasoning"]
+
             tcs = mc.get("tool_calls")
             if isinstance(tcs, list):
                 fixed_tcs = []
@@ -263,6 +294,13 @@ class WizzaTokenizer:
                         elif args is None:
                             fn_copy["arguments"] = {}
                         tc_copy["function"] = fn_copy
+                    elif isinstance(tc_copy.get("arguments"), str):
+                        raw_args = tc_copy["arguments"]
+                        try:
+                            parsed = json.loads(raw_args) if raw_args.strip() else {}
+                            tc_copy["arguments"] = parsed if isinstance(parsed, dict) else {"value": parsed}
+                        except Exception:
+                            tc_copy["arguments"] = {"raw": raw_args}
                     fixed_tcs.append(tc_copy)
                 mc["tool_calls"] = fixed_tcs
             out.append(mc)
@@ -279,15 +317,20 @@ class WizzaTokenizer:
         preserve_thinking: bool = True,
         add_generation_prompt: bool = True,
     ) -> tuple[str, list[int], bool]:
-        """Render Qwen4 chat prompt and return (prompt_text, token_ids, thinking_enabled)."""
-        effort, thinking_on = self._normalize_effort(reasoning_effort, enable_thinking, default_effort)
-        norm_msgs = self._normalize_messages(messages)
+        """Render Qwen4 / Qwen3.8 chat prompt and return (prompt_text, token_ids, thinking_enabled)."""
+        effort, thinking_on = self._normalize_effort(
+            reasoning_effort,
+            enable_thinking,
+            default_effort,
+            supports_medium=self._tmpl_supports_medium,
+        )
+        norm_msgs = self._normalize_messages(messages, forbid_mid_system=self._tmpl_forbids_mid_system)
         if self._chat_tmpl is not None:
             prompt_text = self._chat_tmpl.render(
                 messages=norm_msgs,
                 tools=tools or None,
                 reasoning_effort=effort,
-                enable_thinking=None,
+                enable_thinking=thinking_on,
                 preserve_thinking=preserve_thinking,
                 add_generation_prompt=add_generation_prompt,
             )

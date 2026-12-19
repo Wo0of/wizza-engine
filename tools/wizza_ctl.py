@@ -177,10 +177,11 @@ def cmd_stop(cfg: dict) -> int:
     except Exception:
         pass
 
-    # Also ensure no orphan wizza-engine.exe remains
-    out = subprocess.run(["taskkill", "/IM", "wizza-engine.exe", "/T", "/F"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    if out.returncode == 0:
-        stopped_any = True
+    # Also ensure no orphan engine binary remains
+    for img in ("wizza-engine.exe", "wizza-flashnext.exe", "wizza-gguf.exe", "wizza-mistral5.exe"):
+        out = subprocess.run(["taskkill", "/IM", img, "/T", "/F"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if out.returncode == 0:
+            stopped_any = True
 
     if stopped_any:
         print(f"{_C}[wizza]{_R} {_G}Wizza Engine stopped and GPU VRAM released.{_R}")

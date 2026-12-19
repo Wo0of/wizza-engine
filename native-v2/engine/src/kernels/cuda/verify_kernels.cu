@@ -1771,6 +1771,142 @@ __global__ void __launch_bounds__(NT) route_tail_renorm_kernel(const int32_t* __
         }
     }
 }
+
+template <int NT>
+__global__ void __launch_bounds__(NT) route_topp_prune_kernel(int32_t* __restrict__ ids, float* __restrict__ w,
+                                                              const int32_t* __restrict__ res, int n_tok, int k,
+                                                              int n_expert, float energy_thresh, int min_k,
+                                                              float miss_max_w, int coalesce) {
+    __shared__ int32_t s_ids[NT];
+    __shared__ float s_w[NT];
+    __shared__ uint8_t s_keep[NT];
+    __shared__ uint8_t s_rescued[NT];
+    const int tid = threadIdx.x;
+    const int n = n_tok * k;
+
+    if (tid < n) {
+        s_ids[tid] = ids[tid];
+        s_w[tid] = w[tid];
+        s_keep[tid] = 0;
+        s_rescued[tid] = 0;
+    } else {
+        s_ids[tid] = -1;
+        s_w[tid] = 0.0f;
+        s_keep[tid] = 0;
+        s_rescued[tid] = 0;
+    }
+    __syncthreads();
+
+    // Phase 1: per-token true-weight Top-p selection (K <= 16, all in registers)
+    if (tid < n_tok) {
+        const int base = tid * k;
+        float orig_sum = 0.0f;
+        int32_t eid[16];
+        float wt[16];
+        uint8_t kp[16];
+        uint8_t ranked[16];
+        for (int r = 0; r < k; ++r) {
+            eid[r] = s_ids[base + r];
+            wt[r] = s_w[base + r];
+            kp[r] = 0;
+            ranked[r] = 0;
+            orig_sum += wt[r];
+            // GPU-resident experts cost zero CPU/PCIe bandwidth: always keep
+            if (eid[r] >= 0 && eid[r] < n_expert && res[eid[r]] >= 0) {
+                kp[r] = 1;
+            }
+        }
+        // Always protect top `min_k` (>= 1) experts by TRUE router weight (robust under WIZZA_ROUTE_PRIOR)
+        const int prot_min = min_k < 1 ? 1 : min_k;
+        const int prot = prot_min < k ? prot_min : k;
+        for (int p = 0; p < prot; ++p) {
+            int bi = -1;
+            float bw = -1.0f;
+            for (int r = 0; r < k; ++r) {
+                if (!ranked[r] && eid[r] >= 0 && wt[r] > bw) {
+                    bw = wt[r];
+                    bi = r;
+                }
+            }
+            if (bi >= 0) {
+                ranked[bi] = 1;
+                kp[bi] = 1;
+            }
+        }
+        float kept_sum = 0.0f;
+        for (int r = 0; r < k; ++r) {
+            if (kp[r]) kept_sum += wt[r];
+        }
+        // Greedily add remaining CPU/PCIe misses in strictly descending true weight until energy_thresh is met
+        const float target = orig_sum * energy_thresh;
+        const float min_w = orig_sum * miss_max_w;
+        while (kept_sum < target) {
+            int bi = -1;
+            float bw = -1.0f;
+            for (int r = 0; r < k; ++r) {
+                if (!kp[r] && eid[r] >= 0 && wt[r] > bw) {
+                    bw = wt[r];
+                    bi = r;
+                }
+            }
+            if (bi < 0 || bw < min_w) break;
+            kp[bi] = 1;
+            kept_sum += bw;
+        }
+        for (int r = 0; r < k; ++r) {
+            s_keep[base + r] = kp[r];
+        }
+    }
+    __syncthreads();
+
+    // Phase 2: Window-Coalesced Free-Ride Rescue
+    // If ANY token in the verify window kept missed expert `e`, it is already fetched from RAM/PCIe for this layer;
+    // every other token in the same window that routed `e` keeps it at zero extra fetch bandwidth cost.
+    if (tid < n) {
+        uint8_t k_final = s_keep[tid];
+        if (!k_final && coalesce != 0) {
+            const int32_t e = s_ids[tid];
+            if (e >= 0) {
+                for (int j = 0; j < n; ++j) {
+                    if (s_keep[j] && s_ids[j] == e) {
+                        k_final = 1;
+                        break;
+                    }
+                }
+            }
+        }
+        s_rescued[tid] = k_final;
+    }
+    __syncthreads();
+
+    // Phase 3: Write pruning sentinel (-1) and renormalize surviving weights to strictly conserve orig_sum
+    if (tid < n_tok) {
+        const int base = tid * k;
+        float orig_sum = 0.0f;
+        float final_sum = 0.0f;
+        bool any_pruned = false;
+        for (int r = 0; r < k; ++r) {
+            const float wr = s_w[base + r];
+            orig_sum += wr;
+            if (s_rescued[base + r]) {
+                final_sum += wr;
+            } else if (s_ids[base + r] >= 0) {
+                any_pruned = true;
+            }
+        }
+        if (any_pruned && final_sum > 1e-8f) {
+            const float scale = orig_sum / final_sum;
+            for (int r = 0; r < k; ++r) {
+                if (s_rescued[base + r]) {
+                    w[base + r] = s_w[base + r] * scale;
+                } else {
+                    ids[base + r] = -1;
+                    w[base + r] = 0.0f;
+                }
+            }
+        }
+    }
+}
 // The same plan in one block of 128 threads (n <= 128): thread i owns entry i. Groups are the distinct experts in
 // order of first occurrence; group g's entries are its occurrences in increasing i - exactly the loop above
 // (S26: the one-thread loop took ~44 us per call on gfx1151, 48 per window).
@@ -1921,6 +2057,24 @@ void route_tail_renorm(const int32_t* ids, float* weights, const int32_t* res_la
             ids, weights, res_layer, n_tok, k, n_expert, tail_rank);
     }
     check("route_tail_renorm");
+}
+void route_topp_prune(int32_t* ids, float* weights, const int32_t* res_layer, int n_tok, int k, int n_expert,
+                      float energy_thresh, int min_k, float miss_max_w, int coalesce, void* stream) {
+    const int n_entries = n_tok * k;
+    if (energy_thresh <= 0.0f || energy_thresh >= 1.0f || n_tok <= 0 || k <= 0 || k > 16 || n_entries <= 0) return;
+    if (n_entries > kResidentPlanNarrow) {
+        if (kResidentPlanMax > kResidentPlanNarrow && n_entries <= kResidentPlanMax)
+            route_topp_prune_kernel<kResidentPlanMax><<<1, kResidentPlanMax, 0, (cudaStream_t) stream>>>(
+                ids, weights, res_layer, n_tok, k, n_expert, energy_thresh, min_k, miss_max_w, coalesce);
+        else {
+            std::fprintf(stderr, "route_topp_prune: %d entries, at most %d\n", n_entries, kResidentPlanMax);
+            std::exit(1);
+        }
+    } else {
+        route_topp_prune_kernel<kResidentPlanNarrow><<<1, kResidentPlanNarrow, 0, (cudaStream_t) stream>>>(
+            ids, weights, res_layer, n_tok, k, n_expert, energy_thresh, min_k, miss_max_w, coalesce);
+    }
+    check("route_topp_prune");
 }
 void wait_flag_ge_or(const uint32_t* flag, uint32_t value, const uint32_t* skip, void* stream) {
     wait_flag_ge_or_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(flag, value, skip);
