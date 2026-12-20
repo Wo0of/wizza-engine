@@ -106,7 +106,7 @@ class Console:
             mark = ["██     ██", "██ ▄█▄ ██", " ▀██▀██▀ "]
             lines = [
                 paint(mark[0], LIME),
-                paint(mark[1], LIME) + "  " + brand + paint("  v2.3", MUTED)
+                paint(mark[1], LIME) + "  " + brand + paint("  v2.4", MUTED)
                 + " " * (width - 29 - len(badge)) + paint(badge, INK, accent, True),
                 paint(mark[2], LIME),
             ]

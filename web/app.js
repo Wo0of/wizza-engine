@@ -1739,7 +1739,7 @@
     }
     const lines = [
       `# ${sess.title}`,
-      `> Exported from **Wizza Engine v2.3 (HyperCore)** • Model: \`${state.settings.model}\` • Endpoint: \`${normalizeBaseUrl(state.settings.baseUrl)}\``,
+      `> Exported from **Wizza Engine v2.4 (HyperCore)** • Model: \`${state.settings.model}\` • Endpoint: \`${normalizeBaseUrl(state.settings.baseUrl)}\``,
       "",
     ];
     sess.messages.forEach((m) => {

@@ -2533,7 +2533,7 @@ def _cli_main(argv: list[str] | None = None) -> int:
     import json
 
     root = Path(__file__).resolve().parents[1]
-    ap = argparse.ArgumentParser(description="Wizza Engine v2.3 — Smart Auto-Hardware Tuner Diagnostic")
+    ap = argparse.ArgumentParser(description="Wizza Engine v2.4 — Smart Auto-Hardware Tuner Diagnostic")
     ap.add_argument("--config", default=str(root / "config" / "wizza-qwen4-turbo.json"))
     ap.add_argument("--json", action="store_true", help="Print structured JSON report")
     ap.add_argument("--summary", action="store_true", help="Print compact 2-line hardware summary for CMD menu")

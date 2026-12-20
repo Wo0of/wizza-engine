@@ -121,6 +121,16 @@ class Workers(unittest.TestCase):
                 active=dense.native_worker(cfg,root,report,spec)
                 self.assertTrue(active["native_dense_v2"])
                 self.assertEqual(active["args"],cfg["args"])
+                if sys.platform == "win32":
+                    meta["cpu_isa"] = "avx512"
+                    (folder/"manifest.json").write_text(json.dumps(meta))
+                    with patch.object(dense, "_windows_cpu_supports", return_value=False) as check:
+                        self.assertIsNone(dense.native_worker(cfg,root,report,spec))
+                        check.assert_called_once_with("avx512")
+                    with patch.object(dense, "_windows_cpu_supports", return_value=True):
+                        self.assertTrue(dense.native_worker(cfg,root,report,spec)["native_dense_v2"])
+                    del meta["cpu_isa"]
+                    (folder/"manifest.json").write_text(json.dumps(meta))
                 previous = dict(cfg, exe=f"bin/muse-dense-sm{cc}/{exe}")
                 with patch.dict(os.environ, WIZZA_DENSE_V2="auto"):
                     self.assertIsNone(dense.native_worker(previous,root,report,spec))

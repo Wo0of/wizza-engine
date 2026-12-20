@@ -4,6 +4,10 @@ Dense Pack is restricted to the `muse-glimmer` architecture in the GGUF header. 
 
 ## Windows launcher
 
+The v2.4.0 Windows x64 runtime includes two Muse paths. Wizza selects the prebuilt Dense v2 worker on SM89 with AVX-512. For other RTX 20–50 configurations without a matching qualified local build it selects the bundled multi-architecture CUDA worker. This path can use a lossless disk cache and does not run the custom Dense v2 kernels. Keep both subfolders under `bin` when upgrading.
+
+The portable worker includes SM86 and SM89 device code and PTX for SM75, SM80 and SM90 among other targets. [NVIDIA's driver can compile compatible PTX on first use](https://docs.nvidia.com/cuda/blackwell-compatibility-guide/index.html). Allow extra time on first launch. Release inference checks used an RTX 4070 SUPER. Linux ARM64 systems such as DGX Spark require a separate build.
+
 Run `WIZZA.cmd muse`. The older `muse dense` shortcut does the same thing. For a particular quant, select its main GGUF in the menu or run `WIZZA.cmd run "path-to-file.gguf"`. Keep split files together and select the first part.
 
 The default window is 65,536 tokens shared by the prompt, chat template, history, reasoning and reply. Use `WIZZA.cmd muse 32k` for shorter chats on smaller GPUs or `WIZZA.cmd muse 256k` to select the full window. Add `check` to preview a plan with currently free memory. Set `muse_context` in `config/wizza-muse-glimmer-30b.json` to 32768, 65536 or 262144 to change the default for the menu and shortcut.

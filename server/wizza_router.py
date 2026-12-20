@@ -1,5 +1,5 @@
 """
-WIZZA ENGINE v2.3 — UNIFIED MODEL AUTO-ROUTER & ZERO-CONFIG AUTO-PACKER
+WIZZA ENGINE v2.4 — UNIFIED MODEL AUTO-ROUTER & ZERO-CONFIG AUTO-PACKER
 =======================================================================
 Drop ANY `.gguf` model into `models/` (or pass any external path via
 `WIZZA.cmd run <path>` / `WIZZA.cmd <path>` / `wizza_server.py --model <path>`).
@@ -672,7 +672,7 @@ def build_auto_config(
         ])
         tok_dir = chosen.pack_dir / "tokenizer"
         cfg = {
-            "engine_brand": f"WIZZA ENGINE v2.3 — HYPERCORE ({chosen.title})",
+            "engine_brand": f"WIZZA ENGINE v2.4 — HYPERCORE ({chosen.title})",
             "exe": exe_rel,
             "auto_tune": True,
             "lib_dirs": ["bin"],
@@ -792,7 +792,7 @@ def build_auto_config(
     u_args.append("--no-ui")
 
     cfg = {
-        "engine_brand": f"WIZZA ENGINE v2.3 — UNIVERSAL ({chosen.title})",
+        "engine_brand": f"WIZZA ENGINE v2.4 — UNIVERSAL ({chosen.title})",
         "engine_kind": "llamacpp",
         "family": chosen.arch,
         "drafter_label": drafter_lbl,

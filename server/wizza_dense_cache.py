@@ -239,6 +239,13 @@ def native_worker(cfg, root, report, spec, *, allow_build=False, notify=print):
     return None
 
 
+def _windows_cpu_supports(isa):
+    # PF_*_INSTRUCTIONS_AVAILABLE, including OS support for saving the registers.
+    import ctypes
+    feature = {"avx": 39, "avx2": 40, "avx512": 41}.get(isa)
+    return bool(feature and ctypes.windll.kernel32.IsProcessorFeaturePresent(feature))
+
+
 def _qualified_worker(cfg, report, gpu, name, folder, m, mode):
     if not folder.is_dir():
         return None
@@ -248,6 +255,8 @@ def _qualified_worker(cfg, report, gpu, name, folder, m, mode):
                 or m["commit"] != "414ec44fc9d2cb3577891a0d00d0991860e3f0bf"
                 or m["qualification"]["graph_cases"] != 220 or len(m["qualification"]["types"]) != 22):
             raise ValueError("incompatible build or missing GPU qualification")
+        if sys.platform == "win32" and m.get("cpu_isa") and not _windows_cpu_supports(m["cpu_isa"]):
+            raise ValueError("CPU does not support " + str(m["cpu_isa"]))
         hashes = m["sha256"]
         if name not in hashes or not any("ggml-cuda" in f for f in hashes):
             raise ValueError("missing CUDA worker")
@@ -289,7 +298,8 @@ def select_worker(cfg, root, report):
         return cfg
     devices = report.hardware.gpus
     force = os.getenv("WIZZA_DENSE_RUNTIME") == "portable"
-    if cfg.get("family") != "muse-glimmer" and not force and devices and all(d.cc == 89 for d in devices):
+    if cfg.get("family") != "muse-glimmer" and not force and devices and all(
+            d.cc == 89 for d in devices) and _windows_cpu_supports("avx512"):
         return cfg
     worker = root / "bin/universal-cuda12"
     try:
@@ -321,9 +331,7 @@ def prepare_dense(cfg, root, report, notify=print):
     if not path.is_file() or path.suffix.lower() != ".gguf":
         return cfg
     spec = inspect_gguf_spec(path)
-    if spec.is_moe or spec.is_ple_only or spec.is_dflash_draft or spec.arch in ("", "unknown"):
-        return cfg
-    if spec.arch != "muse-glimmer":
+    if spec.arch != "muse-glimmer" or spec.is_moe or spec.is_ple_only or spec.is_dflash_draft:
         return select_worker(cfg, root, report)
     if getattr(report, "enabled", False):
         native = native_worker(cfg, root, report, spec, allow_build=True, notify=notify)

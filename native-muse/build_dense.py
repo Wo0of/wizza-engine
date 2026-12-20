@@ -42,6 +42,12 @@ def record(folder: Path, cc: int, *, tested=False, universal=False, qualificatio
                 machine=platform.machine().lower(), tested=tested,
                 sha256={p.name: sha(p) for p in sorted(libraries)},
                 patches={p: sha(HERE / p) for p in PATCHES})
+    if os.name == "nt" and (folder.parent / "build.ninja").is_file():
+        flags = (folder.parent / "build.ninja").read_text(encoding="utf-8", errors="replace").lower()
+        for isa in ("avx512", "avx2", "avx"):
+            if f"/arch:{isa}" in flags:
+                meta["cpu_isa"] = isa
+                break
     if universal:
         meta.update(layout="dense-stripes-v2", tested=bool(qualification), qualification=qualification)
         meta["auto_layout"] = True
