@@ -1,0 +1,197 @@
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -14,6 +14,43 @@
+ #include <algorithm>
+ #include <cstdint>
+ #include <type_traits>
++
++
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
++// One 32-value IQ2_XS stripe. Reuse the signed grid across all verify columns.
++// Every byte magnitude is nonzero (8, 25 or 43), so the conditional two's
++// complement cannot carry into the next byte. The reduction order is preserved.
++template<int cols, int rows>
++static __device__ __forceinline__ void wizza_iq2xs(
++        const void * __restrict__ x, const block_q8_1 * __restrict__ y,
++        int bx, int iqs, int row, int stride_col, float (&acc)[cols][rows]) {
++    const block_iq2_xs & w = static_cast<const block_iq2_xs *>(x)[bx];
++    const int slot = iqs / 2;
++    const int scales = w.scales[slot];
++    int sums[cols][2] = {};
++#pragma unroll
++    for (int k = 0; k < 4; ++k) {
++        const unsigned code = w.qs[4*slot + k];
++        const uint2 bits = reinterpret_cast<const uint2 *>(iq2xs_grid)[code & 511];
++        const uint2 mask = reinterpret_cast<const uint2 *>(ksigns64)[code >> 9];
++        const int lo = int((bits.x ^ mask.x) + (mask.x & 0x01010101u));
++        const int hi = int((bits.y ^ mask.y) + (mask.y & 0x01010101u));
++#pragma unroll
++        for (int j = 0; j < cols; ++j) {
++            const auto & a = y[j*stride_col + slot];
++            const int z = ggml_cuda_dp4a(lo, get_int_b4(a.qs, 2*k), sums[j][k/2]);
++            sums[j][k/2] = ggml_cuda_dp4a(hi, get_int_b4(a.qs, 2*k+1), z);
++        }
++    }
++#pragma unroll
++    for (int j = 0; j < cols; ++j) {
++        const int a = sums[j][0], b = sums[j][1];
++        const int sum = (a*(scales & 15) + b*(scales >> 4) + (a+b)/2)/4;
++        const float d = __half2float(w.d) * __low2float(y[j*stride_col + slot].ds);
++        acc[j][row] += d * sum;
++    }
++}
++#endif
+ 
+ // only enabled on DGX Spark, where it is a gain on every type below. On the higher-bandwidth parts the kernel
+ // has little exposed latency left to hide and the extra requests cost more than they save.
+@@ -939,16 +976,32 @@
+         }
+ #endif
+ 
+-#pragma unroll
+-        for (int j = 0; j < ncols_dst; ++j) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
++        if constexpr (type == GGML_TYPE_IQ2_XS && ncols_dst <= 4 && !small_k) {
+ #pragma unroll
+             for (int i = 0; i < rows_per_cuda_block; ++i) {
+-                tmp[j][i] += vec_dot_q_cuda(
+-                    vx, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
+-                if constexpr (has_fusion && !small_k) {
++                const int bx = kbx_offset + i*stride_row_x + kbx;
++                wizza_iq2xs(vx, &y[kby], bx, kqs, i, stride_col_y, tmp);
++                if constexpr (has_fusion) {
+                     if (use_gate) {
+-                        tmp_gate[j][i] += vec_dot_q_cuda(
+-                            vgate, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
++                        wizza_iq2xs(vgate, &y[kby], bx, kqs, i, stride_col_y, tmp_gate);
++                    }
++                }
++            }
++        } else
++#endif
++        {
++#pragma unroll
++            for (int j = 0; j < ncols_dst; ++j) {
++#pragma unroll
++                for (int i = 0; i < rows_per_cuda_block; ++i) {
++                    tmp[j][i] += vec_dot_q_cuda(
++                        vx, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
++                    if constexpr (has_fusion && !small_k) {
++                        if (use_gate) {
++                            tmp_gate[j][i] += vec_dot_q_cuda(
++                                vgate, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
++                        }
+                     }
+                 }
+             }
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1692,12 +1692,73 @@
+     std::vector<std::mt19937> dflash2_rng;
+     std::vector<int64_t>      dflash2_seed;
+ 
++    // Wizza: short windows fit the four-column quantized matrix-vector kernel.
++    // Try a larger block only after the target accepts consecutive complete drafts.
++    struct window_state {
++        int width = 3;
++        int full = 0;
++        int cooldown = 0;
++        int slow = 0;
++        int offered = 0;
++        int64_t started = 0;
++        double short_us = 0;
++        double long_us = 0;
++        int short_rounds = 0;
++        int long_rounds = 0;
++    };
++    std::vector<window_state> windows;
++    bool adaptive = false;
++    bool trace = false;
++
++    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
++        if (!adaptive || seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
++            return;
++        }
++        auto & w = windows[seq_id];
++        if (is_other || w.offered == 0) {
++            w.offered = 0;
++            return;
++        }
++        const int64_t elapsed = ggml_time_us() - w.started;
++        const double cost = double(elapsed) / (1 + n_accepted);
++        const int previous = w.width;
++        if (w.width == 3) {
++            ++w.short_rounds;
++            w.short_us = w.short_us == 0 ? cost : 0.8*w.short_us + 0.2*cost;
++            if (w.cooldown > 0) {
++                --w.cooldown;
++                w.full = 0;
++            } else {
++                w.full = n_accepted >= 3 ? w.full + 1 : 0;
++                if (w.full >= 2) {
++                    w.width = params.n_max;
++                    w.long_us = 0;
++                    w.slow = 0;
++                    w.full = 0;
++                }
++            }
++        } else {
++            ++w.long_rounds;
++            w.long_us = w.long_us == 0 ? cost : 0.55*w.long_us + 0.45*cost;
++            w.slow = n_accepted < 3 || w.long_us > 1.10*w.short_us ? w.slow + 1 : 0;
++            if (w.slow >= 2 || n_accepted == 0) {
++                w.width = 3;
++                w.cooldown = 5;
++            }
++        }
++        if (trace && previous != w.width) {
++            LOG_INF("wizza window %d -> %d (short %d, long %d)\n", previous, w.width, w.short_rounds, w.long_rounds);
++        }
++        w.offered = 0;
++    }
++
+     common_speculative_impl_draft_dflash2(const common_params_speculative & params, uint32_t n_seq)
+         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)
+     {
+         selector_top_k = llama_model_dflash_selector_top_k(llama_get_model(this->params.ctx_dft));
+         dflash2_rng.resize(n_seq);
+         dflash2_seed.assign(n_seq, -1);
++        windows.resize(n_seq);
+ 
+         // DFlash2 reads its selector lattice from h_nextn and never consumes raw logits
+         init({
+@@ -1706,12 +1767,20 @@
+             /* .dev_features     = */ true,
+             /* .nextn_masked     = */ false,
+         });
++        const char * enabled = getenv("WIZZA_MUSE_ADAPT");
++        adaptive = enabled && !strcmp(enabled, "1") && n_seq == 1 &&
++                   this->params.n_max > 3 && this->params.n_min <= 3;
++        trace = getenv("WIZZA_MUSE_TRACE") != nullptr;
++        if (adaptive) {
++            LOG_INF("wizza: adaptive DFlash2 3..%d, target verification unchanged\n", this->params.n_max);
++        }
+     }
+ 
+     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
+         if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
+             // reseed per request rather than per round, or two identical requests differ
+             dflash2_seed[seq_id] = -1;
++            windows[seq_id] = window_state{};
+         }
+ 
+         common_speculative_impl_draft_dflash::begin(seq_id, prompt);
+@@ -1737,7 +1806,12 @@
+ 
+             const int32_t n = (int32_t) dp.pos0;
+ 
+-            const int32_t n_draft = params.n_max;
++            auto & w = windows[seq_id];
++            const int32_t n_draft = adaptive ? w.width : params.n_max;
++            if (adaptive) {
++                w.started = ggml_time_us();
++                w.offered = n_draft;
++            }
+             const int32_t n_block_tokens = n_draft + 1;
+             i_block_beg[seq_id] = batch.size();
+             n_block    [seq_id] = n_block_tokens;

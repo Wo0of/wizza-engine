@@ -1,0 +1,46 @@
+{
+  "date": "2026-12-18",
+  "profiles": {
+    "hyper": {
+      "routingBias": 1.8,
+      "protectedRanks": 2,
+      "earlyLaunch": true,
+      "automaticDrafting": true,
+      "devicePlan": true
+    },
+    "turbo": {
+      "routingBias": 2.2,
+      "protectedRanks": 2,
+      "earlyLaunch": true,
+      "automaticDrafting": true,
+      "devicePlan": true
+    },
+    "lossless": {
+      "routingBias": 0.0,
+      "protectedRanks": 0,
+      "earlyLaunch": true,
+      "automaticDrafting": false,
+      "devicePlan": false
+    }
+  },
+  "hyper": {
+    "drafterCounts": {
+      "mtp": 19,
+      "dflash2": 15
+    },
+    "requests": 34,
+    "headMiB": {
+      "before": 149.5,
+      "after": 79.2
+    },
+    "kvCells": {
+      "initial": 16384,
+      "limit": 262144
+    },
+    "expertArena": {
+      "largeMiB": 14208,
+      "totalMiB": 17764,
+      "pageBytes": 2097152
+    }
+  }
+}
