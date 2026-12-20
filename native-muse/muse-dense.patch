@@ -1,0 +1,506 @@
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -10,11 +10,48 @@
+ #include "fusion.cuh"
+ #include "unary.cuh"
+ #include "vecdotq.cuh"
++#include "wizza-dense.cuh"
+ 
+ #include <algorithm>
+ #include <cstdint>
+ #include <type_traits>
+ 
++
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
++template<int cols, int rows>
++static __device__ __forceinline__ void wizza_planes(
++        const void * __restrict__ x, const block_q8_1 * __restrict__ y,
++        int num, int bx, int iqs, int row, int stride_col, float (&acc)[cols][rows]) {
++    const auto * bytes = static_cast<const unsigned char *>(x);
++    const int slot = iqs / 2;
++    const int scales = bytes[64*num + 8*bx + slot];
++    const auto q = reinterpret_cast<const uint2 *>(bytes)[8*bx + slot];
++    const auto d0 = reinterpret_cast<const half *>(bytes + 72*num)[bx];
++    int sums[cols][2] = {};
++#pragma unroll
++    for (int k = 0; k < 4; ++k) {
++        const uint32_t pair = k < 2 ? q.x : q.y;
++        const unsigned code = (pair >> (16*(k%2))) & 0xffffu;
++        const uint2 bits = reinterpret_cast<const uint2 *>(iq2xs_grid)[code & 511];
++        const uint2 mask = reinterpret_cast<const uint2 *>(ksigns64)[code >> 9];
++        const int lo = int((bits.x ^ mask.x) + (mask.x & 0x01010101u));
++        const int hi = int((bits.y ^ mask.y) + (mask.y & 0x01010101u));
++#pragma unroll
++        for (int j = 0; j < cols; ++j) {
++            const auto & a = y[j*stride_col + slot];
++            const int z = ggml_cuda_dp4a(lo, get_int_b4(a.qs, 2*k), sums[j][k/2]);
++            sums[j][k/2] = ggml_cuda_dp4a(hi, get_int_b4(a.qs, 2*k+1), z);
++        }
++    }
++#pragma unroll
++    for (int j = 0; j < cols; ++j) {
++        const int a = sums[j][0], b = sums[j][1];
++        const int sum = (a*(scales & 15) + b*(scales >> 4) + (a+b)/2)/4;
++        const float d = __half2float(d0) * __low2float(y[j*stride_col + slot].ds);
++        acc[j][row] += d * sum;
++    }
++}
++#endif
+ 
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+ // One 32-value IQ2_XS stripe. Reuse the signed grid across all verify columns.
+@@ -797,7 +834,7 @@
+ }
+ 
+ // The type of dst is a runtime value: as a template parameter it would double the number of compiled kernels.
+-template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, bool halve_iters = false>
++template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, bool halve_iters = false, bool packed = false>
+ __launch_bounds__(calc_nwarps(type, ncols_dst, get_device_table_id(), small_k, halve_iters)*ggml_cuda_get_physical_warp_size(), 1)
+ static __global__ void mul_mat_vec_q(
+         const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion, void * dst_ptr,
+@@ -978,6 +1015,25 @@
+         }
+ #endif
+ 
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
++        // A tagged IQ2_XS argument is a packed two-dimensional projection.
++        // The physical block count is the original channel stride.
++        if constexpr (type == GGML_TYPE_IQ2_XS) {
++            if constexpr (packed) {
++#pragma unroll
++                for (int i = 0; i < rows_per_cuda_block; ++i) {
++                    const int bx = kbx_offset + i*stride_row_x + kbx;
++                    wizza_planes(vx, &y[kby], stride_channel_x, bx, kqs, i, stride_col_y, tmp);
++                    if constexpr (has_fusion && !small_k) {
++                        if (use_gate) {
++                            wizza_planes(vgate, &y[kby], stride_channel_x, bx, kqs, i, stride_col_y, tmp_gate);
++                        }
++                    }
++                }
++                continue;
++            }
++        }
++#endif
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+         if constexpr (type == GGML_TYPE_IQ2_XS && ncols_dst <= 8 && !small_k) {
+ #pragma unroll
+@@ -1016,6 +1072,18 @@
+             for (int kbx = tid / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+                 const int kby = kbx * (qk/QK8_1);
+                 const int kqs = vdr * (tid % (qi/vdr));
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
++                if constexpr (type == GGML_TYPE_IQ2_XS) {
++                    if constexpr (packed) {
++#pragma unroll
++                        for (int i = 0; i < rows_per_cuda_block; ++i) {
++                            wizza_planes(vgate, &y[kby], stride_channel_x, kbx_offset + i*stride_row_x + kbx,
++                                         kqs, i, stride_col_y, tmp_gate);
++                        }
++                        continue;
++                    }
++                }
++#endif
+ #pragma unroll
+                 for (int j = 0; j < ncols_dst; ++j) {
+ #pragma unroll
+@@ -1328,6 +1396,15 @@
+     if constexpr (c_ncols_dst == 1) {
+         if (has_fusion) {
+             const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
++            if constexpr (type == GGML_TYPE_IQ2_XS) {
++                if (uintptr_t(vx) & 1u) {
++                    ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, true, small_k, halve_iters, true>, launch_params,
++                         (const char *) vx - 1, vy, ids, fusion, dst, type_dst, ncols_x, nrows_dst, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
++                         channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
++                         sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
++                    return;
++                }
++            }
+             ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, true, small_k, halve_iters>, launch_params,
+                  vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_dst, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
+                  channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
+@@ -1339,6 +1416,15 @@
+     GGML_ASSERT(!has_fusion && "fusion only supported for ncols_dst=1");
+ 
+     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
++    if constexpr (type == GGML_TYPE_IQ2_XS) {
++        if (uintptr_t(vx) & 1u) {
++            ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, false, small_k, halve_iters, true>, launch_params,
++                (const char *) vx - 1, vy, ids, fusion, dst, type_dst, ncols_x, nrows_dst, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
++                channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
++                sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
++            return;
++        }
++    }
+     ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, false, small_k, halve_iters>, launch_params,
+         vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_dst, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
+         channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
+@@ -1760,6 +1846,8 @@
+     const int32_t *  ids_d = ids ? (const int32_t *)  ids->data : nullptr;
+     void          *  dst_d =                           dst->data;
+ 
++    ggml_cuda_pool_alloc<char> wizza_plain(ctx.pool());
++    const char * wizza_x = wizza_dispatch_ptr(src0, "MMVQ");
+     ggml_cuda_mm_fusion_args_device fusion_local{};
+ 
+     if (fusion) {
+@@ -1799,6 +1887,15 @@
+         if (fusion->gate) {
+             GGML_ASSERT(fusion->gate->type == src0->type && ggml_are_same_stride(fusion->gate, src0));
+             fusion_local.gate = fusion->gate->data;
++            // When allocation pressure left only one of a fused pair packed,
++            // stage the other layout for this operation.
++            if (wizza_packed(fusion->gate) != wizza_packed(src0)) {
++                const ggml_tensor * p = wizza_packed(src0) ? src0 : fusion->gate;
++                wizza_plain.alloc(ggml_nbytes(p));
++                wizza_unpack_device(p->data, wizza_plain.get(), ggml_nbytes(p), ctx.stream());
++                if (p == src0) wizza_x = wizza_plain.get();
++                else fusion_local.gate = wizza_plain.get();
++            }
+         }
+         if (fusion->gate_bias) {
+             GGML_ASSERT(fusion->gate_bias->type == GGML_TYPE_F32);
+@@ -1869,7 +1966,7 @@
+     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
+ 
+     mul_mat_vec_q_switch_type(
+-        src0->data, src0->type, src1_q8_1_d, ids_d, fusion_local, dst_d, dst->type, ne00,
++        wizza_x, src0->type, src1_q8_1_d, ids_d, fusion_local, dst_d, dst->type, ne00,
+         ne01,              ncols_dst,     ne0, s01, stride_col_y,     stride_col_dst,
+         ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
+         ne03,              ne3,           s03, s13,              s3,               ids_stride, stream);
+diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
+--- a/ggml/src/ggml-cuda/mmq.cu
++++ b/ggml/src/ggml-cuda/mmq.cu
+@@ -1,4 +1,5 @@
+ #include "common-arch.cuh"
++#include "wizza-dense.cuh"
+ #include "common-context.cuh"
+ #include "mmq-config.cuh"
+ #include "quantize.cuh"
+@@ -217,7 +218,7 @@
+     GGML_ASSERT(        nb0        == ts_dst);
+     GGML_ASSERT(!ids || ids->nb[0] == ggml_type_size(ids->type));
+ 
+-    const char  * src0_d = (const char  *) src0->data;
++    const char  * src0_d = wizza_dispatch_ptr(src0, "MMQ");
+     void        *  dst_d =                  dst->data;
+ 
+     // If src0 (or the fused gate weight) is a temporary compute buffer, clear any potential padding.
+diff --git a/ggml/src/ggml-cuda/mmq.cuh b/ggml/src/ggml-cuda/mmq.cuh
+--- a/ggml/src/ggml-cuda/mmq.cuh
++++ b/ggml/src/ggml-cuda/mmq.cuh
+@@ -1038,6 +1038,16 @@
+ 
+     CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q<type, J, fallback, prec_src1, has_fusion>), nbytes_shared);
+ 
++    const char * wizza_x = args.x;
++    const char * wizza_gate = (const char *) args.fusion.gate;
++    if constexpr (type == GGML_TYPE_IQ2_XS) {
++        // IQ2_XS does not fuse the gate in MMQ. Pass its scales separately.
++        GGML_ASSERT(!has_fusion && !wizza_gate);
++        if (uintptr_t(wizza_x) & 1u) {
++            --wizza_x;
++            wizza_gate = wizza_x + (int64_t(args.ncols_x)/256)*args.nrows_x*64;
++        }
++    }
+     const int I_dst = has_fusion ? config.I/2 : config.I; // Rows of dst per tile, see mul_mat_q.
+     const int nti   = (args.nrows_x + I_dst - 1) / I_dst;
+     const int ntzw  = args.nchannels_y * args.nsamples_y;
+@@ -1066,7 +1076,7 @@
+     if (has_fusion || !config.stream_k) {
+         GGML_ASSERT((rows_innermost ? args.ntj : nti) <= 65535); // gridDim.y limit
+         mul_mat_q<type, J, fallback, prec_src1, has_fusion><<<block_nums_xy_tiling, block_dims, nbytes_shared, stream>>>
+-            (args.x, (const char *) args.fusion.gate, args.y, args.ids_dst, args.tile_spec, args.dst, nullptr,
++            (wizza_x, wizza_gate, args.y, args.ids_dst, args.tile_spec, args.dst, nullptr,
+              args.y_scale, args.fusion.glu_op, args.fusion.glu_limit, (const float *) args.fusion.x_scale, (const float *) args.fusion.gate_scale,
+              blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
+              channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
+@@ -1098,7 +1108,7 @@
+     if (force_tiling && block_nums_xy_tiling.y <= 65535) {
+         CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q<type, J, fallback, prec_src1, has_fusion, true>), nbytes_shared);
+         mul_mat_q<type, J, fallback, prec_src1, has_fusion, true><<<block_nums_xy_tiling, block_dims, nbytes_shared, stream>>>
+-            (args.x, (const char *) args.fusion.gate, args.y, args.ids_dst, args.tile_spec, args.dst, nullptr,
++            (wizza_x, wizza_gate, args.y, args.ids_dst, args.tile_spec, args.dst, nullptr,
+              args.y_scale, args.fusion.glu_op, args.fusion.glu_limit, (const float *) args.fusion.x_scale, (const float *) args.fusion.gate_scale,
+              blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
+              channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
+@@ -1155,7 +1165,7 @@
+     }
+ #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+     kernel<<<block_nums_stream_k, block_dims, nbytes_shared, stream>>>
+-        (args.x, (const char *) args.fusion.gate, args.y, args.ids_dst, args.tile_spec, args.dst, tmp_fixup.ptr,
++        (wizza_x, wizza_gate, args.y, args.ids_dst, args.tile_spec, args.dst, tmp_fixup.ptr,
+          args.y_scale, args.fusion.glu_op, args.fusion.glu_limit, (const float *) args.fusion.x_scale, (const float *) args.fusion.gate_scale,
+          blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
+          channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
+diff --git a/ggml/src/ggml-cuda/mmq-load-tiles.cuh b/ggml/src/ggml-cuda/mmq-load-tiles.cuh
+--- a/ggml/src/ggml-cuda/mmq-load-tiles.cuh
++++ b/ggml/src/ggml-cuda/mmq-load-tiles.cuh
+@@ -1201,7 +1201,8 @@
+ 
+ template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_iq2_xs(
+         const char * __restrict__ x, const char * __restrict__ x_gate, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+-    GGML_UNUSED(x_gate);
++    const auto * scales = reinterpret_cast<const unsigned char *>(x_gate);
++    const auto * deltas = x_gate ? reinterpret_cast<const half *>(x_gate + ((x_gate - x)/8)) : nullptr;
+ 
+     constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
+     constexpr int nwarps      = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8) / warp_size;
+@@ -1231,7 +1232,8 @@
+ 
+         const block_iq2_xs * bxi = (const block_iq2_xs *) x + kbx0 + i*stride;
+ 
+-        const int2 q2_packed = make_int2(get_int_b2(bxi->qs, 2*kqsx+0), get_int_b2(bxi->qs, 2*kqsx+1));
++        const int bx = kbx0 + i*stride;
++        const int2 q2_packed = scales ? reinterpret_cast<const int2 *>(x)[8*bx + kqsx] : make_int2(get_int_b2(bxi->qs, 2*kqsx+0), get_int_b2(bxi->qs, 2*kqsx+1));
+         const uint16_t * q2 = (const uint16_t *) &q2_packed;
+ 
+     #pragma unroll
+@@ -1254,8 +1256,8 @@
+ #endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+         }
+ 
+-        const int ls = bxi->scales[kqsx];
+-        const float d = bxi->d;
++        const int ls = scales ? scales[8*bx + kqsx] : bxi->scales[kqsx];
++        const float d = deltas ? __half2float(deltas[bx]) : __half2float(bxi->d);
+ #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+         x_df[i*sram_stride                             + 2*kqsx+0] = ((ls &  0x0F)*d + d/2)/4;
+         x_df[i*sram_stride                             + 2*kqsx+1] = ((ls >>    4)*d + d/2)/4;
+diff --git a/ggml/src/ggml-cuda/mm.cu b/ggml/src/ggml-cuda/mm.cu
+--- a/ggml/src/ggml-cuda/mm.cu
++++ b/ggml/src/ggml-cuda/mm.cu
+@@ -1,4 +1,5 @@
+ #include "common-arch.cuh"
++#include "wizza-dense.cuh"
+ #include "common-context.cuh"
+ #include "mm.cuh"
+ #include "convert.cuh"
+@@ -337,6 +338,14 @@
+ 
+ // returns true if the GEMM applied the weight scale of dst
+ static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
++    if (wizza_packed(src0)) {
++        ggml_cuda_pool_alloc<char> plain(ctx.pool(), ggml_nbytes(src0));
++        wizza_unpack_device(src0->data, plain.get(), ggml_nbytes(src0), ctx.stream());
++        ggml_tensor copy = *src0;
++        copy.data = plain.get();
++        copy.extra = nullptr;
++        return ggml_cuda_mul_mat_cublas(ctx, &copy, src1, dst);
++    }
+     const int cc = ggml_cuda_info().devices[ctx.device].cc;
+     const ggml_prec prec = ggml_prec_get_acc(dst);
+     ggml_type compute_type = src0->type;
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -1,4 +1,5 @@
+ #include "ggml-cuda.h"
++#include "wizza-dense.cuh"
+ #include "ggml-impl.h"
+ #include "ggml-backend-impl.h"
+ 
+@@ -1178,10 +1179,87 @@
+     return GGML_STATUS_SUCCESS;
+ }
+ 
++
++// IQ2_XS is 74 bytes per 256 values. The packed layout occupies the same
++// storage as GGUF. Restrict to known, immutable, dense Muse projections.
++template<bool inverse>
++static __global__ void wizza_layout(const uint8_t * src, uint8_t * dst, int count) {
++    const int b = blockIdx.x * blockDim.x + threadIdx.x;
++    if (b >= count) return;
++    for (int k = 0; k < 37; ++k) {
++        const int i = 37*b + k;
++        const int j = k == 0 ? 36*count+b : (k <= 32 ? 32*b+k-1 : 32*count+4*b+k-33);
++        reinterpret_cast<uint16_t *>(dst)[inverse ? i : j] =
++            reinterpret_cast<const uint16_t *>(src)[inverse ? j : i];
++    }
++}
++
++void wizza_unpack_device(const void * src, void * dst, size_t bytes, cudaStream_t stream) {
++    const int n = int(bytes/74);
++    wizza_layout<true><<<(n+255)/256,256,0,stream>>>((const uint8_t *)src, (uint8_t *)dst, n);
++    CUDA_CHECK(cudaGetLastError());
++}
++
++static void wizza_after_upload(ggml_tensor * t, size_t end, cudaStream_t stream) {
++    if (t->type != GGML_TYPE_IQ2_XS || t->view_src || t->extra || end != ggml_nbytes(t) ||
++        !ggml_is_contiguous(t) || t->ne[2] != 1 || t->ne[3] != 1 ||
++        (uintptr_t(t->data) & 127u) || (end % (74*64)) || strncmp(t->name,"blk.",4)) return;
++    const char * opt = std::getenv("WIZZA_DENSE_PACK");
++    if (!opt || strcmp(opt,"1")) return;
++    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
++    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < 750) return;
++    const char * kind = strchr(t->name+4,'.');
++    if (!kind) return;
++    const bool ffn = (t->ne[0]==6656 && t->ne[1]==19968 &&
++        (!strcmp(kind,".ffn_up.weight") || !strcmp(kind,".ffn_gate.weight"))) ||
++        (t->ne[0]==19968 && t->ne[1]==6656 && !strcmp(kind,".ffn_down.weight"));
++    const bool attn = t->ne[0]==6656 &&
++        ((t->ne[1]==4096 && (!strcmp(kind,".attn_q.weight") || !strcmp(kind,".attn_gate.weight"))) ||
++         (t->ne[1]==256 && !strcmp(kind,".attn_k.weight")));
++    if (!ffn && !attn) return;
++    uint8_t * tmp = nullptr;
++    const auto alloc = cudaMalloc(&tmp,end);
++    if (alloc == cudaErrorMemoryAllocation) {
++        (void)cudaGetLastError();
++        fprintf(stderr,"wizza-dense: no scratch, keeping %s in GGUF layout\n",t->name);
++        return;
++    }
++    CUDA_CHECK(alloc);
++    const int n = int(end/74);
++    wizza_layout<false><<<(n+255)/256,256,0,stream>>>((const uint8_t *) t->data,tmp,n);
++    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(cudaMemcpyAsync(t->data,tmp,end,cudaMemcpyDeviceToDevice,stream));
++    CUDA_CHECK(cudaStreamSynchronize(stream));
++    CUDA_CHECK(cudaFree(tmp));
++    t->extra = &wizza_dense_marker;
++    if (std::getenv("WIZZA_DENSE_TRACE")) fprintf(stderr,"wizza-dense: packed %s %d\n",t->name,n);
++}
++
++// Materialize ordinary blocks for a host read, or before a later weight edit.
++static void wizza_standard(const ggml_tensor * t, cudaStream_t stream, void * out = nullptr,
++        size_t off = 0, size_t len = 0, size_t copies = 1, size_t st = 0, size_t sd = 0) {
++    if (!wizza_packed(t)) return;
++    const size_t size = ggml_nbytes(t);
++    void * tmp = nullptr;
++    CUDA_CHECK(cudaMalloc(&tmp,size));
++    wizza_unpack_device(t->data,tmp,size,stream);
++    if (!out) {
++        CUDA_CHECK(cudaMemcpyAsync(t->data,tmp,size,cudaMemcpyDeviceToDevice,stream));
++        const_cast<ggml_tensor *>(t)->extra = nullptr;
++    } else {
++        for (size_t i=0; i<copies; ++i) {
++            CUDA_CHECK(cudaMemcpyAsync((char *)out + i*sd,(char *)tmp + off + i*st,len,cudaMemcpyDeviceToHost,stream));
++        }
++    }
++    CUDA_CHECK(cudaStreamSynchronize(stream));
++    CUDA_CHECK(cudaFree(tmp));
++}
++
+ static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
+     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+ 
+     ggml_cuda_set_device(ctx->device);
++    wizza_standard(tensor, cudaStreamPerThread);
+     CUDA_CHECK(cudaMemsetAsync((char *) tensor->data + offset, value, size, cudaStreamPerThread));
+     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+ }
+@@ -1190,6 +1268,7 @@
+     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+ 
+     ggml_cuda_set_device(ctx->device);
++    wizza_standard(tensor, cudaStreamPerThread);
+ #ifdef GGML_USE_HIP
+     if (size >= ggml_backend_cuda_buffer_context::staged_memcpy_min_bytes &&
+             ctx->memcpy_host_to_device_staged(
+@@ -1200,12 +1279,14 @@
+ #endif // GGML_USE_HIP
+     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cudaStreamPerThread));
+     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
++    wizza_after_upload(tensor, offset + size, cudaStreamPerThread);
+ }
+ 
+ static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+ 
+     ggml_cuda_set_device(ctx->device);
++    if (wizza_packed(tensor)) return wizza_standard(tensor, cudaStreamPerThread, data, offset, size);
+     CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cudaStreamPerThread));
+     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+ }
+@@ -1215,6 +1296,7 @@
+     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+ 
+     ggml_cuda_set_device(ctx->device);
++    wizza_standard(tensor, cudaStreamPerThread);
+ #ifdef GGML_USE_HIP
+     if (size*n_copies >= ggml_backend_cuda_buffer_context::staged_memcpy_min_bytes &&
+             ctx->memcpy_host_to_device_staged(
+@@ -1233,6 +1315,7 @@
+     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+ 
+     ggml_cuda_set_device(ctx->device);
++    if (wizza_packed(tensor)) return wizza_standard(tensor, cudaStreamPerThread, data, offset, size, n_copies, stride_tensor, stride_data);
+     CUDA_CHECK(cudaMemcpy2DAsync(
+         data, stride_data, (const char *) tensor->data + offset, stride_tensor, size, n_copies, cudaMemcpyDeviceToHost, cudaStreamPerThread));
+     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+@@ -1289,6 +1372,7 @@
+ }
+ 
+ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * src, ggml_tensor * dst) {
++    if (wizza_packed(src) || wizza_packed(dst)) return false;
+     if (ggml_backend_buffer_is_cuda(src->buffer)) {
+         ggml_backend_cuda_buffer_context * src_ctx = (ggml_backend_cuda_buffer_context *)src->buffer->context;
+         ggml_backend_cuda_buffer_context * dst_ctx = (ggml_backend_cuda_buffer_context *)dst->buffer->context;
+@@ -2348,7 +2432,9 @@
+ 
+     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
+ 
++    wizza_standard(tensor, cuda_ctx->stream());
+     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
++    wizza_after_upload(tensor, offset + size, cuda_ctx->stream());
+ }
+ 
+ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+@@ -2357,6 +2443,7 @@
+ 
+     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
+ 
++    if (wizza_packed(tensor)) return wizza_standard(tensor, cuda_ctx->stream(), data, offset, size);
+     CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
+ }
+ 
+@@ -2367,6 +2454,7 @@
+ 
+     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
+ 
++    wizza_standard(tensor, cuda_ctx->stream());
+     CUDA_CHECK(cudaMemcpy2DAsync(
+         (char *) tensor->data + offset, stride_tensor, data, stride_data, size, n_copies, cudaMemcpyHostToDevice, cuda_ctx->stream()));
+ }
+@@ -2378,11 +2466,13 @@
+ 
+     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
+ 
++    if (wizza_packed(tensor)) return wizza_standard(tensor, cuda_ctx->stream(), data, offset, size, n_copies, stride_tensor, stride_data);
+     CUDA_CHECK(cudaMemcpy2DAsync(
+         data, stride_data, (const char *) tensor->data + offset, stride_tensor, size, n_copies, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
+ }
+ 
+ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_backend_t backend_dst, const ggml_tensor * src, ggml_tensor * dst) {
++    if (wizza_packed(src) || wizza_packed(dst)) return false;
+     ggml_backend_buffer_t buf_src = src->view_src ? src->view_src->buffer : src->buffer;
+     ggml_backend_buffer_t buf_dst = dst->view_src ? dst->view_src->buffer : dst->buffer;
+ 
+diff --git a/ggml/src/ggml-cuda/wizza-dense.cuh b/ggml/src/ggml-cuda/wizza-dense.cuh
+new file mode 100644
+--- /dev/null
++++ b/ggml/src/ggml-cuda/wizza-dense.cuh
+@@ -0,0 +1,22 @@
++#pragma once
++#include "ggml.h"
++#include <cuda_runtime.h>
++#include <cstdint>
++#include <cstdlib>
++#include <cstdio>
++
++// One shared identity inside ggml-cuda. Never tag ggml_tensor::data itself.
++inline char wizza_dense_marker;
++inline bool wizza_packed(const ggml_tensor * t) {
++    return t && t->type == GGML_TYPE_IQ2_XS && t->extra == &wizza_dense_marker;
++}
++inline const char * wizza_dispatch_ptr(const ggml_tensor * t, const char * path) {
++    const char * ptr = static_cast<const char *>(t->data);
++    if (!wizza_packed(t)) return ptr;
++    GGML_ASSERT((uintptr_t(ptr) & 127u) == 0 && t->ne[2] == 1 && t->ne[3] == 1);
++    if (std::getenv("WIZZA_DENSE_TRACE")) {
++        fprintf(stderr, "wizza-packed %s %s\n", path, t->name);
++    }
++    return ptr + 1;
++}
++void wizza_unpack_device(const void * src, void * dst, size_t bytes, cudaStream_t stream);

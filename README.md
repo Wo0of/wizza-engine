@@ -52,6 +52,22 @@ hf download siriwiz/Qwen4-35B-A3B-Uncensored-Wizza-Pack --local-dir models/qwen4
 Keep the window open. When the engine is ready, open [localhost:8090](http://127.0.0.1:8090/) to start chatting.
 
 <details>
+<summary>Muse Glimmer on Windows</summary>
+
+Get the [latest source](https://github.com/siriwiz/wizza-engine/archive/refs/heads/main.zip) and the Windows runtime from step 1. Place the Muse GGUF in `models/muse-glimmer-1.5-30b/`. For the native CUDA worker, follow the [Dense v2 setup](docs/universal-dense.md).
+
+| Window | PowerShell |
+| --- | --- |
+| 64K · Default | `.\WIZZA.cmd muse` |
+| 32K | `.\WIZZA.cmd muse 32k` |
+| 256K | `.\WIZZA.cmd muse 256k` |
+| 256K · Fast | `.\WIZZA.cmd muse 256k fast` |
+
+Fast can use Q8 KV to save GPU memory. Answers may differ.
+
+</details>
+
+<details>
 <summary>Linux installation</summary>
 
 With Git, Python 3.10+, CMake, Ninja and the NVIDIA CUDA Toolkit installed, run:

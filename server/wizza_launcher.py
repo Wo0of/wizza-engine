@@ -1,15 +1,12 @@
-"""
-WIZZA ENGINE v2.3 — INTERACTIVE GREEN-LIME USER LAUNCHER
-========================================================
-100% Pure Python stdlib launcher called by WIZZA.cmd.
-Avoids Windows cmd.exe UTF-8 / goto byte-offset bugs on every locale while rendering
-smooth 24-bit TrueColor Green -> Neon Lime UI with live GPU & Smart Auto-Tuner status.
-"""
+"""Keyboard launcher and command-line entry point for WIZZA.cmd."""
 from __future__ import annotations
 
 import ctypes
+from contextlib import contextmanager
+from ctypes import wintypes
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -24,8 +21,10 @@ if str(SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(SERVER_DIR))
 
 from wizza_autotune import auto_tune_config, format_autotune_lines, probe_hardware
-from wizza_engine import WizzaNvml
-from wizza_router import build_auto_config, discover_models
+from wizza_engine import WizzaWinSys
+from wizza_menu import Console, host_specs, performance, telemetry
+from wizza_router import (DiscoveredModel, build_auto_config, check_model_files,
+                          describe_model, discover_models, inspect_gguf)
 
 # ---------------------------------------------------------------------------
 # TrueColor Green -> Neon Lime Console Helpers
@@ -33,18 +32,52 @@ from wizza_router import build_auto_config, discover_models
 RST = "\x1b[0m"
 
 
+class _ScreenInfo(ctypes.Structure):
+    _fields_ = [("size", wintypes._COORD), ("cursor", wintypes._COORD),
+                ("attributes", wintypes.WORD), ("window", wintypes._SMALL_RECT),
+                ("maximum", wintypes._COORD)]
+
+
+@contextmanager
+def _console_scroll():
+    """Give the wheel to the console host and keep the normal scrollback buffer."""
+    if sys.platform != "win32" or not sys.stdout.isatty():
+        yield
+        return
+    import msvcrt
+    kernel = ctypes.windll.kernel32
+    previous = wintypes.DWORD()
+    changed = False
+    mouse_input, extended = 0x0010, 0x0080
+    if sys.stdin.isatty():
+        source = wintypes.HANDLE(msvcrt.get_osfhandle(sys.stdin.fileno()))
+        if kernel.GetConsoleMode(source, ctypes.byref(previous)) and previous.value & mouse_input:
+            changed = kernel.SetConsoleMode(source, (previous.value & ~mouse_input) | extended)
+    try:
+        # An actual conhost window owns its buffer. ConPTY hosts (e.g. Windows
+        # Terminal) manage their own history independently of this buffer.
+        if not os.environ.get("WT_SESSION"):
+            kernel.GetConsoleWindow.restype = wintypes.HWND
+            if ctypes.windll.user32.IsWindowVisible(wintypes.HWND(kernel.GetConsoleWindow())):
+                _ensure_history(kernel, wintypes.HANDLE(msvcrt.get_osfhandle(sys.stdout.fileno())))
+        yield
+    finally:
+        if changed:
+            kernel.SetConsoleMode(source, previous.value)
+
+
+def _ensure_history(kernel, output):
+    info = _ScreenInfo()
+    if kernel.GetConsoleScreenBufferInfo(output, ctypes.byref(info)) and info.size.Y < 3000:
+        kernel.SetConsoleScreenBufferSize(output, wintypes._COORD(info.size.X, 3000))
+
+
 def _enable_ansi() -> bool:
     if sys.platform != "win32":
         return True
     try:
         k32 = ctypes.windll.kernel32
-        # Disable Windows Console QuickEdit Mode (0x0040) with ENABLE_EXTENDED_FLAGS (0x0080)
-        # so clicking inside the CMD window never freezes output or blocks child server requests.
-        h_in = k32.GetStdHandle(-10)
-        if h_in and h_in != ctypes.c_void_p(-1).value:
-            in_mode = ctypes.c_uint32()
-            if k32.GetConsoleMode(h_in, ctypes.byref(in_mode)):
-                k32.SetConsoleMode(h_in, (in_mode.value & ~0x0040) | 0x0080)
+        # Only configure output. Leave the user's QuickEdit preference intact.
         ok = False
         for std_id in (-11, -12):
             h = k32.GetStdHandle(std_id)
@@ -116,11 +149,6 @@ def _set_title(title: str) -> None:
             pass
 
 
-def _clear_screen() -> None:
-    if sys.stdout.isatty():
-        os.system("cls" if sys.platform == "win32" else "clear")
-
-
 def _stop_engine(color: bool) -> int:
     ctl = WIZZA_ROOT / "tools" / "wizza_ctl.py"
     if not ctl.is_file():
@@ -152,13 +180,47 @@ def _launch_mode(mode: str, color: bool, extra_args: list[str] | None = None, ex
         "lossless": ("LOSSLESS", WIZZA_ROOT / "config" / "wizza-qwen4-lossless.json"),
         "flashnext": ("QWEN 3.8 FLASH-NEXT", WIZZA_ROOT / "config" / "wizza-qwen38-flashnext.json"),
         "mistral5": ("MISTRAL 5 NANO", WIZZA_ROOT / "config" / "wizza-mistral5-nano.json"),
-        "muse": ("MUSE GLIMMER 1.5 30B", WIZZA_ROOT / "config" / "wizza-muse-glimmer-30b.json"),
+        "muse": ("MUSE GLIMMER", WIZZA_ROOT / "config" / "wizza-muse-glimmer-30b.json"),
     }
     label, cfg_path = cfg_map[mode]
     if not cfg_path.is_file():
         return _launch_auto(mode, color)
 
     _stop_if_running(label, color)
+    return _run_config(cfg_path, label, color, extra_args, extra_env)
+
+
+def _serve(cmd: list[str], env: dict) -> int:
+    """A second launcher can ask the owning console to close just its server."""
+    if sys.platform != "win32" or "--owner-fd" in cmd:
+        return subprocess.call(cmd, cwd=WIZZA_ROOT, env=env)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateEventW
+    create.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+    create.restype = wintypes.HANDLE
+    wait = kernel.WaitForSingleObject
+    wait.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    wait.restype = wintypes.DWORD
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    with subprocess.Popen([*cmd, "--owner-fd", "0"], cwd=WIZZA_ROOT, env=env, stdin=subprocess.PIPE) as proc:
+        handle = create(None, True, False, f"Local\\Wizza.Stop.{proc.pid}")
+        try:
+            while handle and proc.poll() is None:
+                if wait(handle, 250) != 258:  # WAIT_TIMEOUT
+                    # The server watches its owner pipe and drains on EOF.
+                    proc.stdin.close()
+                    break
+            return proc.wait()
+        except KeyboardInterrupt:
+            proc.stdin.close()
+            return proc.wait()
+        finally:
+            if handle:
+                kernel.CloseHandle(handle)
+
+
+def _run_config(cfg_path: Path, label: str, color: bool,
+                extra_args: list[str] | None = None, extra_env: dict[str, str] | None = None) -> int:
     _set_title(f"WIZZA ENGINE v2.3 - {label} LIVE CONSOLE (http://127.0.0.1:8090/)")
     env = dict(os.environ)
     env["WIZZA_COLOR"] = "1" if color else "0"
@@ -171,20 +233,21 @@ def _launch_mode(mode: str, color: bool, extra_args: list[str] | None = None, ex
     if extra_args:
         cmd.extend(extra_args)
     try:
-        rc = subprocess.call(cmd, cwd=str(WIZZA_ROOT), env=env)
+        rc = _serve(cmd, env)
     except KeyboardInterrupt:
         rc = 0
     return rc
 
 
-def _launch_auto(target: str, color: bool, mode: str = "hyper") -> int:
+def _launch_auto(target: str, color: bool, mode: str = "focus") -> int:
     try:
         cfg, _cp, route_msg = build_auto_config(target, WIZZA_ROOT, mode=mode)
     except Exception as exc:
         print(_c(f"[wizza] ERROR: {exc}", (255, 85, 85), True, color))
         return 1
     label = str(cfg.get("model_name") or target).upper()
-    print(f"\n{_grad('[wizza]', bold=True, color=color)} {_c(route_msg, (165, 255, 115), True, color)}", flush=True)
+    if cfg.get("family") != "muse-glimmer":
+        print(f"\n{_grad('[wizza]', bold=True, color=color)} {_c(route_msg, (165, 255, 115), True, color)}", flush=True)
     _stop_if_running(label, color)
     _set_title(f"WIZZA ENGINE v2.3 - {label} (AUTO-ROUTER)")
     env = dict(os.environ)
@@ -193,7 +256,7 @@ def _launch_auto(target: str, color: bool, mode: str = "hyper") -> int:
     env["PYTHONIOENCODING"] = "utf-8"
     cmd = [sys.executable, str(WIZZA_ROOT / "server" / "wizza_server.py"), "--model", str(target), "--mode", mode]
     try:
-        return subprocess.call(cmd, cwd=str(WIZZA_ROOT), env=env)
+        return _serve(cmd, env)
     except KeyboardInterrupt:
         return 0
 
@@ -221,22 +284,14 @@ def _print_discovered_models(color: bool) -> list[Any]:
     return models
 
 
-def _interactive_auto_load(color: bool) -> int:
-    models = _print_discovered_models(color)
-    prompt = "  " + _c("Pick model number [1-N] or paste any .gguf path (Enter = back): ", (185, 255, 75), True, color)
-    try:
-        raw = input(prompt).lstrip("\ufeff").strip()
-    except (EOFError, KeyboardInterrupt):
-        return 0
-    if not raw:
-        return 0
-    if raw.isdigit():
-        idx = int(raw) - 1
-        if 0 <= idx < len(models):
-            return _launch_auto(str(models[idx].root_dir if models[idx].root_dir != (WIZZA_ROOT / "models") else models[idx].primary_gguf), color)
-        print(_c("[wizza] Invalid selection.", (255, 85, 85), True, color))
-        return 1
-    return _launch_auto(raw, color)
+def _preview_muse(plan, report):
+    """Check the installed worker without stopping a session, compiling or packing files."""
+    from wizza_console import option
+    from wizza_dense_cache import native_worker
+    from wizza_autotune import inspect_gguf_spec
+
+    spec = inspect_gguf_spec(WIZZA_ROOT / option(plan["args"], "-m", "--model"))
+    return native_worker(plan, WIZZA_ROOT, report, spec) or plan
 
 
 def _print_all_presets_check(color: bool) -> None:
@@ -258,7 +313,18 @@ def _print_all_presets_check(color: bool) -> None:
         if not cp.is_file():
             continue
         raw = json.loads(cp.read_text(encoding="utf-8-sig"))
-        _t, rep = auto_tune_config(raw, WIZZA_ROOT, cfg_path=cp, hw=hw)
+        try:
+            _t, rep = auto_tune_config(raw, WIZZA_ROOT, cfg_path=cp, hw=hw)
+        except FileNotFoundError as exc:
+            print(f"  {name}: {exc}")
+            continue
+        if name == "muse":
+            from wizza_console import console_plan, dense_label
+            preview = _preview_muse(_t, rep)
+            print(_grad(f"  [MUSE     ] {dense_label(preview)}", bold=True, color=color))
+            for line in console_plan(preview, rep):
+                print("  " + line)
+            continue
         if i == 0:
             for ln in format_autotune_lines(rep)[:2]:
                 print("  " + _c(ln, (115, 245, 130), False, color))
@@ -277,153 +343,362 @@ def _print_all_presets_check(color: bool) -> None:
 
 
 def _print_status(color: bool) -> None:
-    online = _port_open("127.0.0.1", 8090)
-    tag = _grad("[wizza]", bold=True, color=color)
-    if online:
-        print(f"{tag} " + _c("ONLINE", (205, 255, 35), True, color) + "  " + _c("http://127.0.0.1:8090/", (115, 255, 165), True, color))
+    data = telemetry()
+    status, fields = performance(data, probe_hardware(WIZZA_ROOT))
+    print(_c("  WIZZA ENGINE  " + status.upper(), (192, 255, 55), True, color))
+    if status == "offline":
+        model, mode, hint = _restore(_library())
+        if model:
+            fields.append(("Selected", _label(model)))
+            if _qwen(model):
+                fields.append(("Mode", mode.title()))
+        elif hint:
+            fields.append(("Library", hint))
+    elif status == "online":
+        fields.append(("Studio", STUDIO))
+    for label, value in fields:
+        print(f"  {label:14}{value}")
+
+
+MODES = ("focus", "lossless", "turbo", "hyper")
+STUDIO = "http://127.0.0.1:8090/"
+
+
+def _qwen(model: DiscoveredModel) -> bool:
+    return model.arch == "qwen4exp" and model.block_count == 40
+
+
+def _label(model: DiscoveredModel) -> str:
+    names = {"wizza-qwen4-focus": "Qwen4 35B A3B", "wizza-qwen38-flashnext": "Qwen3.8 Flash-Next",
+             "wizza-mistral5-nano": "Mistral 5 Nano 95B"}
+    name = names.get(model.config_file.stem if model.config_file else "", model.title)
+    if not model.config_file and _qwen(model):
+        name = name.removesuffix("-Uncensored")
+    quant = re.search(r"(?i)(?:^|[._-])(I?Q\d(?:_[A-Z0-9]+){1,2})(?=[.-]|$)", model.primary_gguf.name)
+    if quant and quant[1].lower() not in name.lower():
+        name += "  ·  " + quant[1].upper()
+    if model.arch == "muse-glimmer" and not model.expert_count:
+        name += "  ·  Dense v2 Auto"
+    return name
+
+
+def _library() -> list[DiscoveredModel]:
+    return sorted(discover_models(WIZZA_ROOT),
+                  key=lambda m: (not _qwen(m), not bool(m.config_file), m.backend != "hypercore", m.key))
+
+
+def _file_model(path: Path) -> DiscoveredModel:
+    check_model_files(path)
+    info = inspect_gguf(path)
+    if info.is_ple_only or info.arch in ("", "unknown"):
+        raise ValueError("Could not read a model architecture from this GGUF.")
+    return describe_model(WIZZA_ROOT, path, path.parent, info)
+
+
+def _write_json(path: Path, obj: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(f".{os.getpid()}.tmp")
+    try:
+        tmp.write_text(json.dumps(obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _save_choice(model: DiscoveredModel, mode: str) -> None:
+    path = model.primary_gguf
+    if path.is_relative_to(WIZZA_ROOT):
+        path = path.relative_to(WIZZA_ROOT)
+    _write_json(WIZZA_ROOT / "cache/launcher/selection.json", {"model": str(path), "mode": mode})
+
+
+def _restore(models: list[DiscoveredModel]) -> tuple[DiscoveredModel | None, str, str]:
+    state = WIZZA_ROOT / "cache/launcher/selection.json"
+    if not state.exists():
+        return next(iter(models), None), "focus", ""
+    try:
+        data = json.loads(state.read_text(encoding="utf-8"))
+        path = (WIZZA_ROOT / data["model"]).resolve()
+        model = next((m for m in models if m.primary_gguf == path), None) or _file_model(path)
+        mode = data.get("mode", "focus")
+        return model, mode if mode in MODES and _qwen(model) else "focus", ""
+    except (ValueError, KeyError, TypeError, OSError, RuntimeError):
+        return None, "focus", "Saved model unavailable. Select a model to continue."
+
+
+def _choose_model(ui: Console, current: DiscoveredModel | None, status: str):
+    page = 0
+    hint = ""
+    models = _library()
+    if current and current.primary_gguf.is_file() and current not in models:
+        models.append(current)
+    size = 7
+    while True:
+        entries = models[page:page + size]
+        rows = [(str(i), _label(m), "Selected" if m == current else f"{m.total_gib:.1f} GiB")
+                for i, m in enumerate(entries, 1)]
+        if len(models) > size:
+            rows.append(("n", "Next page", f"{page // size + 1} / {(len(models) + size - 1) // size}"))
+        rows.extend([("p", "Paste a GGUF path", ""), ("r", "Rescan models", "")])
+        pick = ui.choose("Select model", status, [("Library", f"{len(models)} models")], rows,
+                         hint=hint or ("" if models else "Add a GGUF under models/ or paste its path."))
+        if pick == "0":
+            return None
+        if pick == "n":
+            page = page + size if page + size < len(models) else 0
+            continue
+        if pick == "r":
+            page, models, hint = 0, _library(), ""
+            continue
+        try:
+            if pick == "p":
+                raw = input("  GGUF path > ").strip().strip('"')
+                if not raw:
+                    continue
+                model = _file_model((WIZZA_ROOT / Path(raw).expanduser()).resolve())
+            else:
+                model = entries[int(pick) - 1]
+                check_model_files(model.primary_gguf)
+            return model
+        except (ValueError, OSError, RuntimeError) as exc:
+            hint = str(exc)
+
+
+def _choose_mode(ui, model, current, status, advanced=False):
+    rows = [("1", "Focus", "Recommended"), ("2", "Lossless", "Precision")]
+    if advanced:
+        rows.extend([("3", "Turbo", "Experimental"), ("4", "Hyper", "Legacy")])
+    index = MODES.index(current)
+    key = ui.choose("Inference mode", status, [("Model", _label(model))], rows,
+                    selected=index if index < len(rows) else 0)
+    return MODES[int(key) - 1] if key != "0" else None
+
+
+def _preset_path(model, mode):
+    path = model.config_file
+    if path and path.name == "wizza-qwen4-focus.json":
+        return path.with_name(f"wizza-qwen4-{mode}.json")
+    return path
+
+
+def _identity(model, mode):
+    path = _preset_path(model, mode)
+    if path:
+        try:
+            return json.loads(path.read_text(encoding="utf-8-sig"))["model_name"]
+        except (KeyError, OSError, ValueError):
+            return None
+    return "wizza/" + model.key
+
+
+def _prepare(model, mode):
+    """Save a fresh, untuned recipe for a custom file. Hardware is probed at launch."""
+    check_model_files(model.primary_gguf)
+    path = _preset_path(model, mode)
+    if path:
+        cfg = json.loads(path.read_text(encoding="utf-8-sig"))
+        args = cfg["args"]
+        flag = next((f for f in ("--native", "-m", "--model") if f in args), None)
+        if not flag or (WIZZA_ROOT / args[args.index(flag)+1]).resolve() != model.primary_gguf.resolve():
+            raise ValueError("Preset points to a different GGUF. Rescan your library.")
     else:
-        print(f"{tag} " + _c("STOPPED (port 8090 free)", (110, 155, 115), False, color))
+        print("  Preparing " + _label(model) + "…", flush=True)
+        cfg, _, _ = build_auto_config(model.primary_gguf, WIZZA_ROOT, mode=mode)
+        path = WIZZA_ROOT / "cache/launcher" / f"{model.key}-{mode}.json"
+        _write_json(path, cfg)
+    if os.name == "nt" and not (WIZZA_ROOT / cfg["exe"]).is_file():
+        raise ValueError(f"Missing {cfg['exe']}. Extract the Windows runtime into bin/.")
+    return path
 
+
+def _same(data, model, mode):
+    if not model or data.get("model") != _identity(model, mode):
+        return False
+    preset = (data.get("autotune") or {}).get("preset")
+    return not _qwen(model) or not preset or preset == mode
+
+
+def _show_performance(ui):
     hw = probe_hardware(WIZZA_ROOT)
-    cp = WIZZA_ROOT / "config" / "wizza-qwen4-focus.json"
-    if not cp.is_file():
-        cp = WIZZA_ROOT / "config" / "wizza-qwen4-turbo.json"
-    raw = json.loads(cp.read_text(encoding="utf-8-sig")) if cp.is_file() else {}
-    _t, rep = auto_tune_config(raw, WIZZA_ROOT, cfg_path=cp, hw=hw)
-    for ln in format_autotune_lines(rep):
-        print(ln)
+    monitor = WizzaWinSys() if sys.platform == "win32" else None
+    sampled = False
+
+    def snapshot():
+        nonlocal sampled
+        data = telemetry()
+        if monitor and not data.get("system"):
+            data["system"] = monitor.read()
+            if not sampled:
+                data["system"].pop("cpu_pct", None)
+            sampled = True
+        return performance(data, hw)
+
+    while True:
+        status, fields = snapshot()
+        options = [("r", "Refresh", "Every 2s" if ui.keys else "")]
+        if status == "online":
+            options.append(("w", "Open Studio", "127.0.0.1:8090"))
+        choice = ui.choose("Performance", status, fields, options, refresh=snapshot)
+        if choice == "0":
+            return
+        if choice == "w":
+            webbrowser.open(STUDIO)
 
 
-def _render_menu(color: bool) -> None:
-    _set_title("WIZZA ENGINE v2.3 - SMART LAUNCHER")
-    online = _port_open("127.0.0.1", 8090)
+def _confirm(prompt):
+    return input(f"  {prompt} [y/N] ").strip().lower() in ("y", "yes")
+
+
+def _advanced(ui, model, mode, status):
+    rows = []
+    if model and _qwen(model):
+        rows.append(("m", "Inference mode", mode.title()))
+    if model and model.arch == "qwen4exp" and (model.block_count == 48 or (_qwen(model) and mode == "focus")):
+        rows.append(("c", "Calibrate model", "Optional speed test"))
+    rows.append(("d", "Run diagnostics", "Hardware and presets"))
+    if status == "online":
+        rows.append(("w", "Open Studio", "127.0.0.1:8090"))
+    if status in ("online", "loading"):
+        rows.append(("s", "Stop engine", "Release GPU memory"))
+    pick = ui.choose("Advanced", status, [("Model", _label(model) if model else "None")], rows)
+    if pick == "m":
+        return _choose_mode(ui, model, mode, status, advanced=True)
+    if pick == "d":
+        _print_all_presets_check(ui.color)
+        _pause()
+    elif pick == "c":
+        if telemetry()["status"] != "offline":
+            print("  Stop the running engine before calibration.")
+        elif _confirm("Load this model several times to measure settings?"):
+            path = _prepare(model, mode)
+            subprocess.call([sys.executable, str(SERVER_DIR / "wizza_calibration.py"), "--config", str(path)],
+                            cwd=WIZZA_ROOT)
+        _pause()
+    elif pick == "s":
+        if _confirm("Stop Wizza and clear its in-memory cache?") and telemetry()["status"] in ("online", "loading"):
+            _stop_session()
+    elif pick == "w":
+        webbrowser.open(STUDIO)
+    return None
+
+
+def _stop_session() -> None:
+    """Ask this installation's launcher to close the server it owns."""
+    if os.name != "nt":
+        raise RuntimeError("Use Ctrl+C in the server terminal to stop Wizza.")
+    script = r"""
+    $ErrorActionPreference='Stop'
+    $listener=Get-NetTCPConnection -State Listen -LocalPort 8090 -LocalAddress 127.0.0.1
+    $owner=Get-CimInstance Win32_Process -Filter ("ProcessId=" + $listener.OwningProcess)
+    if (!$owner.CommandLine -or $owner.CommandLine.IndexOf($env:WIZZA_SERVER_SCRIPT,
+        [StringComparison]::OrdinalIgnoreCase) -lt 0) { exit 2 }
+    $event = [Threading.EventWaitHandle]::OpenExisting("Local\Wizza.Stop." + $owner.ProcessId)
+    try { [void]$event.Set() } finally { $event.Dispose() }
+    if (Get-Process -Id $owner.ProcessId -ErrorAction SilentlyContinue) {
+        Wait-Process -Id $owner.ProcessId -Timeout 20 -ErrorAction SilentlyContinue
+    }
+    exit 0
+    """
+    env = dict(os.environ, WIZZA_SERVER_SCRIPT=str(SERVER_DIR / "wizza_server.py"))
+    print("  Closing the current session…", flush=True)
+    result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+    if result.returncode:
+        raise RuntimeError("Press Ctrl+C in the server window to stop this instance.")
+    until = time.monotonic() + 20
+    while time.monotonic() < until:
+        if telemetry()["status"] == "offline":
+            return
+        time.sleep(.2)
+    raise RuntimeError("Still shutting down. Check the server window.")
+
+
+def _interactive(color: bool, ansi_ok: bool = False) -> int:
+    ui = Console(color)
+    ui.vt = ui.tty and (ansi_ok or ui.color)
+    _set_title("Wizza Engine  ·  Launcher")
+    model, mode, hint = _restore(_library())
     hw = probe_hardware(WIZZA_ROOT)
-    cp = WIZZA_ROOT / "config" / "wizza-qwen4-focus.json"
-    if not cp.is_file():
-        cp = WIZZA_ROOT / "config" / "wizza-qwen4-turbo.json"
-    raw = json.loads(cp.read_text(encoding="utf-8-sig")) if cp.is_file() else {}
-    _t, rep = auto_tune_config(raw, WIZZA_ROOT, cfg_path=cp, hw=hw)
-
-    g = hw.device(rep.primary_gpu_index) or hw.primary_gpu
-    therm = ""
-    nv = WizzaNvml(rep.primary_gpu_index)
-    if nv.ok():
-        live = nv.read()
-        used_g = (live.get("mem_used") or 0) / 1073741824.0
-        tot_g = (live.get("mem_total") or 1) / 1073741824.0
-        temp = live.get("temp")
-        pwr = live.get("power")
-        if temp is not None and pwr is not None:
-            therm = f"  |  VRAM {used_g:.1f}/{tot_g:.1f} GiB  ·  {int(temp)}°C  {pwr:.0f}W"
-
-    logo = [
-        "  ██╗    ██╗██╗███████╗███████╗ █████╗     ███████╗███╗   ██╗ ██████╗ ██╗███╗   ██╗███████╗",
-        "  ██║    ██║██║╚══███╔╝╚══███╔╝██╔══██╗    ██╔════╝████╗  ██║██╔════╝ ██║████╗  ██║██╔════╝",
-        "  ██║ █╗ ██║██║  ███╔╝   ███╔╝ ███████║    █████╗  ██╔██╗ ██║██║  ███╗██║██╔██╗ ██║█████╗  ",
-        "  ██║███╗██║██║ ███╔╝   ███╔╝  ██╔══██║    ██╔══╝  ██║╚██╗██║██║   ██║██║██║╚██╗██║██╔══╝  ",
-        "  ╚███╔███╔╝██║███████╗███████╗██║  ██║    ███████╗██║ ╚████║╚██████╔╝██║██║ ╚████║███████╗",
-        "   ╚══╝╚══╝ ╚═╝╚══════╝╚══════╝╚═╝  ╚═╝    ╚══════╝╚═╝  ╚═══╝ ╚═════╝ ╚═╝╚═╝  ╚═══╝╚══════╝",
-    ]
-    bar = "  " + ("═" * 89)
-    sub = "  " + ("─" * 89)
-
-    print("")
-    print(_grad(bar, bold=True, color=color))
-    for i, ln in enumerate(logo):
-        # Smooth vertical + horizontal green-to-lime sweep
-        t = i / max(1, len(logo) - 1)
-        s0 = (int(0 + 55 * t), int(185 + 50 * t), int(95 - 45 * t))
-        s1 = (int(70 + 75 * t), int(235 + 20 * t), int(55 - 25 * t))
-        s2 = (int(175 + 45 * t), 255, int(35 - 10 * t))
-        print(_grad(ln, (s0, s1, s2), bold=True, color=color))
-    print(
-        "  "
-        + _grad("  HYPERCORE v2.3  //  PURE WIZZA  //  AUTO-PACK + SMART AUTO-TUNER  (ZERO-CONFIG PORTABLE)", bold=True, color=color)
-    )
-    print(_grad(bar, bold=True, color=color))
-
-    status_txt = (
-        _c("● ONLINE", (205, 255, 35), True, color) + "  " + _c("http://127.0.0.1:8090/", (115, 255, 165), True, color)
-        if online
-        else _c("○ STOPPED", (130, 170, 135), True, color) + "  " + _c("(port 8090 ready)", (95, 135, 100), False, color)
-    )
-    print(f"    {_c('STATUS', (85, 245, 140), True, color)}   {status_txt}")
-    if g is not None:
-        extra = f" (+{len(rep.multi_gpu_indices)} peer GPU)" if rep.multi_gpu_indices else ""
-        print(
-            f"    {_c('GPU   ', (85, 245, 140), True, color)}   "
-            f"{_c(g.name, (195, 255, 95), True, color)} "
-            f"{_c(f'[{g.arch_label}]', (105, 245, 140), False, color)}{extra}"
-            f"{_c(therm, (145, 230, 145), False, color)}"
-        )
-    print(
-        f"    {_c('SYSTEM', (85, 245, 140), True, color)}   "
-        f"{_c(f'{hw.cpu_brand} ({hw.logical_cores}T)', (210, 245, 215), False, color)}  |  "
-        f"{_c(f'RAM {hw.ram_total_gib:.1f} GiB', (145, 245, 135), True, color)}  |  "
-        f"{_c(f'CUDA {rep.cuda_source}', (185, 255, 85), False, color)}"
-    )
-    print(
-        f"    {_c('AUTO  ', (205, 255, 35), True, color)}   "
-        f"{_c(f'Tier {rep.vram_tier} / {rep.ram_tier}', (215, 255, 65), True, color)}  ·  "
-        f"{_c(f'KV {rep.kv_mode} ({rep.max_context // 1024}K)', (115, 245, 145), False, color)}  ·  "
-        f"{_c(f'Prefill {rep.prefill_chunk}', (115, 245, 145), False, color)}"
-    )
-    print(_c(sub, (65, 120, 75), False, color))
-    print("")
-    print(
-        f"    {_c('[1]', (215, 255, 30), True, color)} {_c('START FOCUS', (215, 255, 30), True, color)}      "
-        f"{_c('(Recommended · Fastest)', (165, 255, 95), False, color)}  "
-        f"{_c('Qwen4 Indexed Q8_0 DFlash2 · Zero Bias · Prefill-Warm · 167-220 tok/s', (120, 195, 130), False, color)}"
-    )
-    print(
-        f"    {_c('[2]', (120, 250, 75), True, color)} {_c('START TURBO', (120, 250, 75), True, color)}      "
-        f"{_c('(Hybrid MTP+DFlash2)   ', (125, 230, 120), False, color)}  "
-        f"{_c('Qwen4 Hybrid Auto-Lang · Cache-Biased Router + GDN-TC NP=1', (120, 195, 130), False, color)}"
-    )
-    print(
-        f"    {_c('[3]', (75, 235, 145), True, color)} {_c('START LOSSLESS', (75, 235, 145), True, color)}   "
-        f"{_c('(100% Bit-Exact GDN)   ', (100, 220, 155), False, color)}  "
-        f"{_c('Qwen4 DFlash2 Solo · Zero Approximation (Exact GDN + Exact Router)', (120, 195, 130), False, color)}"
-    )
-    print(
-        f"    {_c('[4]', (215, 255, 95), True, color)} {_c('START FLASH-NEXT', (215, 255, 95), True, color)} "
-        f"{_c('(Qwen3.8 IQ2_XS)       ', (175, 245, 120), False, color)}  "
-        f"{_c('HyperCore CUDA · PLE-SSD + DFlash2 Q4', (120, 195, 130), False, color)}"
-    )
-    print(
-        f"    {_c('[5]', (160, 245, 255), True, color)} {_c('START MISTRAL 5', (160, 245, 255), True, color)}  "
-        f"{_c('(95B-A7B Uncensored)   ', (120, 225, 245), False, color)}  "
-        f"{_c('Universal GGUF · IQ2_XXS · In-Graph MoE Cache (~50 tok/s Lossless)', (115, 185, 200), False, color)}"
-    )
-    print(
-        f"    {_c('[6]', (175, 255, 110), True, color)} {_c('START MUSE 1.5 ', (175, 255, 110), True, color)}  "
-        f"{_c('(30B Dense Adaptive)   ', (135, 240, 130), False, color)}  "
-        f"{_c('SM89 Adaptive 3/15 · Full-GPU BF16 KV + DFlash-2 (~66-87 tok/s)', (115, 195, 135), False, color)}"
-    )
-    print(
-        f"    {_c('[A]', (190, 255, 145), True, color)} {_c('AUTO-LOAD MODEL', (190, 255, 145), True, color)}  "
-        f"{_c('(Any GGUF / Auto-Route)', (145, 235, 155), False, color)}  "
-        f"{_c('Scan models/ or pass any .gguf -> Auto HyperCore / Universal', (115, 195, 140), False, color)}"
-    )
-    print("")
-    print(
-        f"    {_c('[7]', (155, 255, 95), True, color)} {_c('OPEN WEB STUDIO', (210, 255, 215), True, color)}  "
-        f"{_c('Open Chat UI & Live Telemetry in browser (http://127.0.0.1:8090/)', (105, 165, 115), False, color)}"
-    )
-    print(
-        f"    {_c('[8]', (125, 245, 125), True, color)} {_c('HARDWARE CHECK', (210, 255, 215), True, color)}   "
-        f"{_c('Inspect GPU / RAM / Auto-Tune & all discovered models', (105, 165, 115), False, color)}"
-    )
-    print(
-        f"    {_c('[9]', (255, 215, 60), True, color)} {_c('STOP ENGINE', (255, 215, 60), True, color)}      "
-        f"{_c('Stop running Wizza Engine and free GPU VRAM', (105, 165, 115), False, color)}"
-    )
-    print(
-        f"    {_c('[0]', (255, 95, 95), True, color)} {_c('EXIT', (255, 120, 120), True, color)}             "
-        f"{_c('Close launcher', (105, 165, 115), False, color)}"
-    )
-    print("")
-    print(_c(sub, (65, 120, 75), False, color))
+    monitor = WizzaWinSys() if sys.platform == "win32" else None
+    while True:
+        data = telemetry()
+        status = data["status"]
+        running = status in ("online", "loading")
+        same = running and _same(data, model, mode)
+        if same:
+            action = "Open Studio" if status == "online" else "Refresh status"
+        elif not model:
+            action = "Select model"
+        elif running:
+            action = "Switch model" if data.get("model") != _identity(model, mode) else "Apply mode"
+        else:
+            action = "Start engine" if status == "offline" else "Refresh status"
+        fields = [("Model", _label(model) if model else "No model selected")]
+        if model:
+            fields.append(("Tuning", "AutoTune" + ("  ·  " + mode.title() if _qwen(model) else "")))
+        gpu = hw.primary_gpu
+        if gpu:
+            fields.append(("GPU", f"{gpu.name.replace('NVIDIA GeForce ', '')}  ·  {gpu.vram_total_gib:.0f} GiB"))
+        system = data.get("system") or (monitor.read() if monitor else {})
+        fields.extend(host_specs(hw, system))
+        if running and not same:
+            fields.append(("Running", data.get("model", "Wizza")))
+        elif same and status == "online":
+            fields.append(("Studio", STUDIO))
+        rows = [("1", action, "")]
+        if model:
+            rows.append(("2", "Select model", ""))
+        rows.extend([("3", "Performance", ""), ("4", "Advanced", "")])
+        if model and _qwen(model):
+            rows.append(("m", "Change mode", ""))
+        if not same and status == "online":
+            rows.append(("w", "Open Studio", "Current session"))
+        choice = ui.choose("Launcher", status, fields, rows, back="Exit",
+                           aliases={"a": "2" if model else "1"},
+                           hint=hint or ("Port 8090 is busy. Check the current service." if status == "busy" else ""))
+        hint = ""
+        if choice == "0":
+            return 0
+        try:
+            if choice == "2" or (choice == "1" and not model):
+                new = _choose_model(ui, model, status)
+                if not new:
+                    continue
+                selected = _choose_mode(ui, new, mode if new == model else "focus", status) if _qwen(new) else "focus"
+                if not selected:
+                    continue
+                _save_choice(new, selected)
+                model, mode = new, selected
+            elif choice == "3":
+                _show_performance(ui)
+            elif choice in ("m", "4"):
+                selected = (_choose_mode(ui, model, mode, status) if choice == "m"
+                            else _advanced(ui, model, mode, status))
+                if selected:
+                    _save_choice(model, selected)
+                    mode = selected
+            elif choice == "w" or (same and choice == "1" and status == "online"):
+                webbrowser.open(STUDIO)
+            elif choice == "1" and not same and status != "busy":
+                if running and not _confirm("Switch engines? This will end the current session."):
+                    continue
+                cfg_path = _prepare(model, mode)
+                live = telemetry()
+                if (live["status"] != status or live.get("model") != data.get("model")):
+                    hint = "Engine state changed. Check the selection and retry."
+                    continue
+                if running:
+                    _stop_session()
+                if _port_open():
+                    hint = "Port 8090 is busy. Try again when the engine stops."
+                    continue
+                ui.clear()
+                rc = _run_config(cfg_path, _label(model), color)
+                if rc:
+                    _pause()
+                return rc
+        except (ValueError, OSError, RuntimeError, KeyError, IndexError) as exc:
+            hint = str(exc)
 
 
 def _pause() -> None:
@@ -435,6 +710,11 @@ def _pause() -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    with _console_scroll():
+        return _main(argv)
+
+
+def _main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     ansi_ok = _enable_ansi()
     no_color = bool(os.environ.get("NO_COLOR"))
@@ -453,8 +733,42 @@ def main(argv: list[str] | None = None) -> int:
         if cmd in ("mistral5", "mistral", "nemo"):
             return _launch_mode("mistral5", color, extra_args=rest)
         if cmd in ("muse", "glimmer", "muse-glimmer", "muse15"):
+            sizes = {"32k": 32768, "32768": 32768, "64k": 65536, "65536": 65536, "256k": 262144, "262144": 262144}
+            context = sizes.get(rest[0].lower()) if rest else None
+            if context:
+                rest = rest[1:]
+            fast_256k = bool(rest and rest[0].lower() == "fast")
+            if fast_256k:
+                if context != 262144:
+                    print("[wizza] Use WIZZA.cmd muse 256k fast to enable the long-context speed preset.")
+                    return 1
+                rest = rest[1:]
+            if rest and rest[0].lower() == "check":
+                from wizza_console import console_plan, dense_label
+                try:
+                    cfg, path, _ = build_auto_config("muse", WIZZA_ROOT)
+                    if context:
+                        cfg["muse_context"] = context
+                    if fast_256k:
+                        cfg["muse_fast_256k"] = True
+                    plan, report = auto_tune_config(cfg, WIZZA_ROOT, cfg_path=path)
+                    preview = _preview_muse(plan, report)
+                except (ValueError, OSError, RuntimeError) as exc:
+                    print(f"[wizza] ERROR: {exc}")
+                    return 1
+                print(_grad(f"WIZZA ENGINE  //  MUSE GLIMMER  //  {dense_label(preview).upper()}  //  PLAN PREVIEW", bold=True, color=color))
+                for line in console_plan(preview, report):
+                    print(line)
+                return 0
             muse_env: dict[str, str] = {}
-            if rest and rest[0].strip().lower() in ("adaptive", "fixed", "stock"):
+            if context:
+                muse_env["WIZZA_MUSE_CONTEXT"] = str(context)
+            if fast_256k:
+                muse_env["WIZZA_MUSE_FAST_256K"] = "1"
+            if rest and rest[0].strip().lower() == "dense":
+                muse_env.update(WIZZA_MUSE_MODE="adaptive", WIZZA_DENSE_V2="1")
+                rest = rest[1:]
+            elif rest and rest[0].strip().lower() in ("adaptive", "fixed", "stock"):
                 muse_env["WIZZA_MUSE_MODE"] = rest[0].strip().lower()
                 rest = rest[1:]
             return _launch_mode("muse", color, extra_args=rest, extra_env=muse_env)
@@ -478,6 +792,23 @@ def main(argv: list[str] | None = None) -> int:
                         and (target / "pack").is_dir()):
                     args = [*args, "--out", str(target / "pack")]
                 target = ggufs[0]
+            if target.is_file() and target.suffix.lower() == ".gguf":
+                try:
+                    from wizza_dense_cache import ensure_pack
+                    check_model_files(target)
+                    info = inspect_gguf(target)
+                    if info.arch not in ("muse-glimmer", "qwen4exp") and not info.expert_count:
+                        raise ValueError("Dense Pack is available only for Muse Glimmer.")
+                    if info.arch == "muse-glimmer" and not info.expert_count:
+                        if args[2:]:
+                            raise ValueError("Use WIZZA_DENSE_CACHE to select the Dense pack directory.")
+                        cache = Path(os.getenv("WIZZA_DENSE_CACHE") or WIZZA_ROOT / "cache/dense")
+                        path, status = ensure_pack(target, cache)
+                        print(f"  Dense AutoPack {status} · {path}")
+                        return 0
+                except (OSError, ValueError) as exc:
+                    print(f"  [wizza-pack] {exc}")
+                    return 1
             return autopack_cli(["--gguf", str(target), *args[2:]])
         if cmd in ("models", "list", "ls"):
             _print_discovered_models(color)
@@ -496,76 +827,20 @@ def main(argv: list[str] | None = None) -> int:
             webbrowser.open("http://127.0.0.1:8090/")
             return 0
         if cmd in ("-h", "--help", "help"):
-            print("Usage: WIZZA.cmd [focus|turbo|hyper|lossless|flashnext|mistral5|muse [adaptive|fixed|stock]|models|run <path-or-name>|pack <gguf>|check|calibrate [--adaptive]|status|studio|stop]")
+            print("Usage: WIZZA.cmd [focus|turbo|hyper|lossless|flashnext|mistral5|muse [32k|64k|256k [fast]] [adaptive|dense|fixed|stock|check]|models|run <path-or-name> [focus|lossless|turbo|hyper]|pack <gguf>|check|calibrate [--adaptive]|status|studio|stop]")
             return 0
         # Direct drop-in: `WIZZA.cmd path\to\model.gguf`
         if Path(args[0]).exists():
             return _launch_auto(args[0], color)
 
-    while True:
-        _clear_screen()
-        _render_menu(color)
-        prompt = "  " + _c("Select option [1-9, A, 0] (Enter = 1 FOCUS): ", (185, 255, 75), True, color)
-        try:
-            pick = input(prompt).lstrip("\ufeff").strip().lower()
-        except (EOFError, KeyboardInterrupt):
-            print("")
-            return 0
+        print("  Unknown command. Run WIZZA.cmd help for supported options.")
+        return 2
 
-        if pick in ("", "1", "focus", "qwen4"):
-            rc = _launch_mode("focus", color)
-            if rc != 0:
-                _pause()
-            return rc
-        if pick in ("2", "turbo"):
-            rc = _launch_mode("turbo", color)
-            if rc != 0:
-                _pause()
-            return rc
-        if pick == "hyper":
-            rc = _launch_mode("hyper", color)
-            if rc != 0:
-                _pause()
-            return rc
-        if pick in ("3", "lossless"):
-            rc = _launch_mode("lossless", color)
-            if rc != 0:
-                _pause()
-            return rc
-        if pick in ("4", "flashnext", "flash-next", "qwen38"):
-            rc = _launch_mode("flashnext", color)
-            if rc != 0:
-                _pause()
-            return rc
-        if pick in ("5", "mistral5", "mistral", "nemo"):
-            rc = _launch_mode("mistral5", color)
-            if rc != 0:
-                _pause()
-            return rc
-        if pick in ("6", "muse", "glimmer", "muse-glimmer", "muse15"):
-            rc = _launch_mode("muse", color)
-            if rc != 0:
-                _pause()
-            return rc
-        if pick in ("a", "auto", "load", "run", "models"):
-            rc = _interactive_auto_load(color)
-            if rc != 0:
-                _pause()
-            return rc
-        if pick in ("7", "studio", "web"):
-            webbrowser.open("http://127.0.0.1:8090/")
-            continue
-        if pick in ("8", "check"):
-            _print_all_presets_check(color)
-            _pause()
-            continue
-        if pick in ("9", "stop"):
-            print("")
-            _stop_engine(color)
-            _pause()
-            continue
-        if pick in ("0", "q", "quit", "exit"):
-            return 0
+    try:
+        return _interactive(color, ansi_ok)
+    except (KeyboardInterrupt, EOFError):
+        print()
+        return 0
 
 
 if __name__ == "__main__":

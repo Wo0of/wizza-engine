@@ -39,7 +39,8 @@ SERVER_DIR = Path(__file__).resolve().parent
 if str(SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(SERVER_DIR))
 
-from wizza_autotune import AutoTuneReport, auto_tune_config, format_autotune_lines
+from wizza_autotune import AutoTuneReport, auto_tune_config
+from wizza_console import console_plan, dense_label, draft_label, option, placement
 from wizza_engine import EngineError, WizzaEngineBridge, WizzaLlamaCppBridge, WizzaLogParser, WizzaNvml, WizzaWinSys
 from wizza_router import build_auto_config
 from wizza_phases import PhaseMeter
@@ -163,13 +164,7 @@ def _enable_win_ansi() -> bool:
         return True
     try:
         k32 = ctypes.windll.kernel32
-        # Disable Windows Console QuickEdit Mode (0x0040) with ENABLE_EXTENDED_FLAGS (0x0080)
-        # on STD_INPUT_HANDLE (-10) so clicking inside the CMD window NEVER freezes stdout/HTTP requests!
-        h_in = k32.GetStdHandle(-10)
-        if h_in and h_in != ctypes.c_void_p(-1).value:
-            in_mode = ctypes.c_uint32()
-            if k32.GetConsoleMode(h_in, ctypes.byref(in_mode)):
-                k32.SetConsoleMode(h_in, (in_mode.value & ~0x0040) | 0x0080)
+        # Only configure output. Leave the user's QuickEdit preference intact.
         ok = False
         for std_id in (-11, -12):
             h = k32.GetStdHandle(std_id)
@@ -235,10 +230,10 @@ class _WizzaConsoleStream:
     _RE_THERM = re.compile(r"(\b\d+(?:\.\d+)?(?:°C|W)(?=\s|$|\|))")
     _RE_SIZE = re.compile(r"(\b\d[\d,]*(?:\.\d+)?\s*(?:GiB|MiB|GB/s|GiB/s|MB/s|ms)\b)")
     _RE_BADGE_LIME = re.compile(r"\b(DONE|ONLINE|READY|BENCH|AUTOTUNE)\b")
-    _RE_BADGE_MINT = re.compile(r"\b(REQ|GEN|LIVE|PREFILL|POST|GET|STUDIO|API|MODEL|MEMORY|ENGINE|LOGS|KV|CACHE|GRAPH|MOE)\b")
+    _RE_BADGE_MINT = re.compile(r"\b(REQ|GEN|LIVE|PREFILL|POST|GET|STUDIO|API|MODEL|MEMORY|ENGINE|DENSE|LOGS|KV|CACHE|GRAPH|MOE)\b")
     _RE_BADGE_AMBER = re.compile(r"\b(RECOVER)\b")
     _RE_TECH = re.compile(
-        r"\b(DFlash2(?:\s+Q4)?|DFlash-2(?:\s+Q4_0)?|HyperMTP|MTP(?:\s+\(Thai\))?|DeviceHits|AVX-512|sm_\d+|"
+        r"\b(Dense v2|DFlash2(?:\s+Q4)?|DFlash-2(?:\s+Q4_0)?|HyperMTP|MTP(?:\s+\(Thai\))?|DeviceHits|AVX-512|sm_\d+|"
         r"2MB\s+Large\s+Pages|INT8|BF16|F16|Q8_0|Q6_K|Q4_K_M|Q4_K|Q4_0|IQ4_XS|IQ4_NL|IQ2_XXS|IQ2_XS|IQ2_S|IQ2_M|K8V4|GDN-TC|"
         r"In-Graph(?:\s+GPU)?\s+MoE\s+Cache|GPU\s+MoE\s+Cache|Pinned\s+DMA|CUDA_Host|CPU_REPACK|"
         r"FlashAttn|N-Gram|Universal\s+GGUF|CUDA|PCIe\s+\d\.\d\s+x\d+|R4|"
@@ -388,7 +383,7 @@ def _install_wizza_console() -> bool:
     return use_color
 
 
-def _print_wizza_banner(cfg_path: Path, cfg: dict[str, Any], host: str, port: int, use_color: bool) -> None:
+def _print_wizza_logo(use_color: bool) -> None:
     banner_lines = [
         "  ██╗    ██╗██╗███████╗███████╗ █████╗     ███████╗███╗   ██╗ ██████╗ ██╗███╗   ██╗███████╗",
         "  ██║    ██║██║╚══███╔╝╚══███╔╝██╔══██╗    ██╔════╝████╗  ██║██╔════╝ ██║████╗  ██║██╔════╝",
@@ -397,13 +392,33 @@ def _print_wizza_banner(cfg_path: Path, cfg: dict[str, Any], host: str, port: in
         "  ╚███╔███╔╝██║███████╗███████╗██║  ██║    ███████╗██║ ╚████║╚██████╔╝██║██║ ╚████║███████╗",
         "   ╚══╝╚══╝ ╚═╝╚══════╝╚══════╝╚═╝  ╚═╝    ╚══════╝╚═╝  ╚═══╝ ╚═════╝ ╚═╝╚═╝  ╚═══╝╚══════╝",
     ]
+    print()
+    if use_color:
+        rows = len(banner_lines)
+        for row_i, line in enumerate(banner_lines):
+            vy = row_i / max(1, rows - 1)
+            c_left = _lerp_rgb((0, 175, 85), (30, 230, 95), vy)
+            c_mid = _lerp_rgb((45, 230, 65), (145, 255, 35), vy)
+            c_right = _lerp_rgb((150, 255, 30), (225, 255, 55), vy)
+            print(_grad_text(line, (c_left, c_mid, c_right), bold=True))
+    else:
+        print("\n".join(banner_lines))
+    sys.stdout.flush()
+
+
+def _print_wizza_banner(cfg_path: Path, cfg: dict[str, Any], host: str, port: int, use_color: bool) -> None:
     env = cfg.get("env") or {}
     args = cfg.get("args") or []
     disp_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
     prior = env.get("WIZZA_ROUTE_PRIOR", "0")
     min_rank = env.get("WIZZA_ROUTE_PRIOR_MIN_RANK", "0")
     is_universal = str(cfg.get("engine_kind") or "").lower() == "llamacpp"
-    if is_universal:
+    is_muse = cfg.get("family") == "muse-glimmer"
+    if is_muse:
+        drafter_desc = draft_label(cfg)
+        kv = option(args, "-ctk", "--cache-type-k", default="auto").upper()
+        route_desc = f"{dense_label(cfg)} · {placement(cfg)} · {kv} KV"
+    elif is_universal:
         drafter_desc = str(cfg.get("drafter_label") or "In-Graph GPU MoE Cache + Pinned DMA + N-Gram")
         kv_t = args[args.index("-ctk") + 1].upper() if ("-ctk" in args and args.index("-ctk") + 1 < len(args)) else "Q8_0"
         ngl_v = args[args.index("-ngl") + 1] if ("-ngl" in args and args.index("-ngl") + 1 < len(args)) else "99"
@@ -442,41 +457,32 @@ def _print_wizza_banner(cfg_path: Path, cfg: dict[str, Any], host: str, port: in
             if float(prior or 0) > 0
             else "100% Lossless Exact Router"
         )
-    preset_tag = cfg_path.stem.upper()
-
+    preset_tag = "MUSE GLIMMER" if is_muse else cfg_path.stem.upper()
+    backend = dense_label(cfg).upper() if is_muse else ("GGUF" if is_universal else "HYPERCORE")
+    sub = f"  [ WIZZA ENGINE v2.3 // {backend} // NVIDIA CUDA ]"
+    model = cfg.get("model_name") or cfg.get("family") or "Local model"
+    fields = [
+        ("Preset", preset_tag),
+        ("Model", model),
+        ("Drafter", drafter_desc),
+        ("Routing", route_desc),
+        ("Studio", f"http://{disp_host}:{port}/   |   OpenAI API: http://{disp_host}:{port}/v1"),
+    ]
+    rule = "  " + ("─" * 89)
     if use_color:
-        R = "\x1b[0m"
-        B = "\x1b[1;38;2;235;255;235m"
-        EM = _rgb(0, 215, 110, bold=True)
-        LM = _rgb(190, 255, 35, bold=True)
-        MN = _rgb(90, 245, 130, bold=True)
-        SG = _rgb(145, 255, 75, bold=True)
-        D = "\x1b[38;2;75;125;85m"
-        print("")
-        rows = len(banner_lines)
-        for row_i, line in enumerate(banner_lines):
-            vy = row_i / max(1, rows - 1)
-            c_left = _lerp_rgb((0, 175, 85), (30, 230, 95), vy)
-            c_mid = _lerp_rgb((45, 230, 65), (145, 255, 35), vy)
-            c_right = _lerp_rgb((150, 255, 30), (225, 255, 55), vy)
-            print(_grad_text(line, (c_left, c_mid, c_right), bold=True))
-        sub = (
-            "  [ UNIVERSAL GGUF v2.3 // 100% PURE WIZZA // CUDA IN-GRAPH MoE CACHE + FLASHATTN ]"
-            if is_universal
-            else "  [ HYPERCORE v2.3 // 100% PURE WIZZA // NVIDIA CUDA MULTI-SERIES + AVX-512 // 2MB PAGES ]"
-        )
+        colors = [(190, 255, 35), (235, 255, 235), (145, 255, 75), (90, 245, 130), (190, 255, 35)]
+        reset = "\x1b[0m"
         print(_grad_text(sub, ((0, 200, 105), (110, 250, 50), (210, 255, 35)), bold=True))
-        rule = "  " + ("─" * 89)
         print(_grad_text(rule, ((0, 145, 75), (75, 220, 55), (190, 255, 35))))
-        print(f"  {EM}Preset  :{R} {LM}{preset_tag}{R}  {D}({cfg_path.name}){R}")
-        print(f"  {EM}Model   :{R} {B}{cfg.get('model_name', 'wizza/qwen4-35b-a3b-uncensored')}{R}")
-        print(f"  {EM}Drafter :{R} {SG}{drafter_desc}{R}")
-        print(f"  {EM}Routing :{R} {MN}{route_desc}{R}")
-        print(f"  {EM}Studio  :{R} {LM}http://{disp_host}:{port}/{R}   {D}|{R}   {EM}OpenAI API:{R} {LM}http://{disp_host}:{port}/v1{R}")
-        print(_grad_text(rule, ((190, 255, 35), (75, 220, 55), (0, 145, 75))) + "\n", flush=True)
+        for (name, value), rgb in zip(fields, colors):
+            print(f"  {_rgb(0, 215, 110, bold=True)}{name:8}:{reset} {_rgb(*rgb, bold=True)}{value}{reset}")
+        print(_grad_text(rule, ((190, 255, 35), (75, 220, 55), (0, 145, 75))), flush=True)
     else:
-        print("\n" + "\n".join(banner_lines))
-        print(f"  [ HYPERCORE v2.3 // PURE WIZZA // {preset_tag} // http://{disp_host}:{port}/ ]\n", flush=True)
+        print(sub)
+        print(rule)
+        for name, value in fields:
+            print(f"  {name:8}: {value}")
+        print(rule, flush=True)
 
 
 # ---------------------------------------------------------------------------
@@ -784,7 +790,8 @@ class _WizzaServerRuntime:
 
         if self.engine_kind == "llamacpp":
             self.tok: WizzaTokenizer | None = None
-            print("[wizza] native GGUF tokenizer + Jinja template active (handled by backend)", flush=True)
+            if self.family != "muse-glimmer":
+                print("[wizza] native GGUF tokenizer + Jinja template active (handled by backend)", flush=True)
         else:
             # Self-healing Auto-Pack: if --pack is missing/corrupt/stale for --native, rebuild automatically in ~3-8s
             _args = cfg.get("args") or []
@@ -2113,6 +2120,82 @@ def _watch_owner_stdin(srv: _WizzaHTTPServer) -> None:
     threading.Thread(target=srv.shutdown, daemon=True).start()
 
 
+def _print_online(rt, cfg, tune_report, disp_host, port, use_color):
+    eng_now = rt.log_parser.poll(compact=True)
+    if hasattr(rt.engine, "telemetry_overlay"):
+        eng_now = {**eng_now, **rt.engine.telemetry_overlay()}
+    rt.log_parser.live_mirror = True
+    gpu_now = rt.nvml.read() if rt.nvml.ok() else {}
+    sys_now = rt.win_sys.read()
+
+    v_used_g = (gpu_now.get("mem_used") or 0) / 1073741824.0
+    v_tot_g = (gpu_now.get("mem_total") or 0) / 1073741824.0
+    v_free_m = int(eng_now.get("vram_free_loaded_mib") or max(0, (v_tot_g - v_used_g) * 1024.0))
+    temp_c = gpu_now.get("temp")
+    power_w = gpu_now.get("power")
+    therm_str = f"  |  {int(temp_c)}°C  {power_w:.0f}W" if (temp_c is not None and power_w is not None) else ""
+    ram_used = float(sys_now.get("ram_used_gib") or 0.0)
+    ram_tot = float(sys_now.get("ram_total_gib") or 0.0)
+    lp_pct = float(eng_now.get("large_pages_pct") or 0.0)
+    slots_act = int(eng_now.get("expert_slots_active") or 0)
+    slots_tot = int(eng_now.get("expert_slots_total") or 10240)
+    cache_gib = float(eng_now.get("expert_cache_gib") or 0.0)
+    kv_act = int(eng_now.get("kv_cells_active") or rt.engine.max_context)
+    alias_preview = "" if rt.family == "muse-glimmer" else ", ".join(rt.aliases[:4]) + (" ..." if len(rt.aliases) > 4 else "")
+    rule_line = "  " + ("─" * 89)
+
+    print("", flush=True)
+    if use_color:
+        print(_grad_text(rule_line, ((0, 175, 90), (85, 240, 55), (205, 255, 35))), flush=True)
+    else:
+        print(rule_line, flush=True)
+    vram = (f"{v_used_g:.1f}/{v_tot_g:.1f} GiB ({v_free_m} MiB free)"
+            if v_tot_g and gpu_now.get("mem_used") is not None else "unavailable")
+    print(f"[wizza] ONLINE  {rt.gpu_name} [{rt.gpu_arch}]  |  VRAM {vram}{therm_str}", flush=True)
+    if rt.family == "muse-glimmer":
+        ram = f"{ram_used:.1f}/{ram_tot:.1f} GiB" if ram_tot and sys_now.get("ram_used_gib") is not None else "unavailable"
+        print(f"[wizza] MEMORY  RAM {ram}  |  {dense_label(cfg)} · {placement(cfg)}", flush=True)
+    elif rt.engine_kind == "llamacpp":
+        print(
+            f"[wizza] MEMORY  RAM {ram_used:.1f}/{ram_tot:.1f} GiB  |  "
+            f"GPU MoE Cache {cache_gib:.2f} GiB ({slots_act}/{slots_tot} MoE layers covered)",
+            flush=True,
+        )
+    else:
+        print(
+            f"[wizza] MEMORY  RAM {ram_used:.1f}/{ram_tot:.1f} GiB  |  2MB Large Pages {lp_pct:.1f}%  |  "
+            f"MoE Cache {slots_act}/{slots_tot} slots ({cache_gib:.2f} GiB)",
+            flush=True,
+        )
+    kv_label = (tune_report.kv_mode if tune_report else "int8").upper()
+    if rt.family == "muse-glimmer":
+        print(f"[wizza] ENGINE  Context {kv_act:,} active / {rt.engine.max_context:,} max  |  {kv_label} KV  |  {draft_label(cfg)}", flush=True)
+    else:
+        print(
+            f"[wizza] ENGINE  Context {rt.engine.max_context:,} tok ({kv_label} KV)  |  "
+            f"Mode {str(cfg.get('drafter_label') or ('Hybrid Auto (MTP + DFlash2 Q4)' if rt.engine.auto_lang_drafter else 'DFlash2 Q4'))}",
+            flush=True,
+        )
+    print(
+        f"[wizza] STUDIO  http://{disp_host}:{port}/  (Web UI + Live Telemetry + Benchmark)",
+        flush=True,
+    )
+    print(
+        f"[wizza] API     http://{disp_host}:{port}/v1  (OpenAI Chat/Responses + Anthropic /v1/messages)",
+        flush=True,
+    )
+    print(
+        f"[wizza] MODEL   {rt.model}" + (f"  (aliases: {alias_preview})" if alias_preview else ""),
+        flush=True,
+    )
+    print(f"[wizza] LOGS    {rt.log_path}", flush=True)
+    if use_color:
+        hdr = "  ── LIVE INFERENCE & HTTP LOG (Ctrl+C to stop) " + ("─" * 43)
+        print(_grad_text(hdr, ((205, 255, 35), (85, 240, 55), (0, 175, 90))) + "\n", flush=True)
+    else:
+        print("  -- LIVE INFERENCE & HTTP LOG (Ctrl+C to stop) " + ("-" * 43) + "\n", flush=True)
+
+
 def main(argv: list[str] | None = None) -> int:
     use_color = _install_wizza_console()
     ap = argparse.ArgumentParser(description="Wizza Engine v2.3 — Standalone HyperCore Gateway")
@@ -2146,19 +2229,44 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[wizza] ERROR: port {port} is already in use. Close the existing server or run with restart.", flush=True)
             return 2
 
+    from wizza_dense_cache import prepare_dense
+    original = cfg
+    _print_wizza_logo(use_color)
+
+    def dense_progress(msg):
+        # Keep long build/copy operations visible. The selected runtime appears in the banner.
+        if not msg.startswith("Muse Dense v2 ·"):
+            print(f"[wizza] DENSE     {msg}", flush=True)
+
+    cfg = prepare_dense(cfg, WIZZA_ROOT, tune_report, dense_progress)
     _print_wizza_banner(cfg_path, cfg, host, port, use_color)
-    if route_msg:
+    if route_msg and cfg.get("family") != "muse-glimmer":
         print(f"[wizza] ROUTER    {route_msg}", flush=True)
-    for line in format_autotune_lines(tune_report):
+    for line in console_plan(cfg, tune_report):
         print(line, flush=True)
 
-    rt = _WizzaServerRuntime(cfg, cfg_path, host, port, autotune=tune_report)
-    try:
-        rt.engine.start(ready_timeout_s=float(cfg.get("engine_ready_s") or 300.0))
-    except Exception as exc:
-        print(f"[wizza] ERROR: failed to boot native engine: {exc}", flush=True)
-        rt.shutdown()
-        return 1
+    while True:
+        rt = _WizzaServerRuntime(cfg, cfg_path, host, port, autotune=tune_report)
+        try:
+            rt.engine.start(ready_timeout_s=float(cfg.get("engine_ready_s") or 300.0))
+            break
+        except Exception as exc:
+            rt.shutdown()
+            if cfg.get("native_dense_v2") and cfg is not original:
+                from wizza_dense_cache import select_worker
+                print(f"[wizza] Native Dense v2 failed ({exc}), restarting previous worker", flush=True)
+                tune_report.changes[:] = [line for line in tune_report.changes if not line.startswith("Native Dense v2")]
+                tune_report.warnings.append("Native Dense v2 failed to load. Previous worker restored.")
+                tune_report.drafter_label = original.get("drafter_label", "GGUF")
+                tune_report.adaptive_draft = False
+                cfg = select_worker(original, WIZZA_ROOT, tune_report)
+                continue
+            if "dense_source" not in cfg:
+                print(f"[wizza] ERROR: failed to boot native engine: {exc}", flush=True)
+                return 1
+            print(f"[wizza] ERROR: packed model failed ({exc}), retrying original GGUF", flush=True)
+            cfg = dict(cfg, args=original["args"])
+            cfg.pop("dense_source", None)
 
     srv = _WizzaHTTPServer((host, port), WizzaHTTPHandler, rt)
 
@@ -2173,74 +2281,7 @@ def main(argv: list[str] | None = None) -> int:
         threading.Thread(target=_watch_owner_stdin, args=(srv,), daemon=True).start()
 
     disp_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
-    eng_now = rt.log_parser.poll(compact=True)
-    if hasattr(rt.engine, "telemetry_overlay"):
-        eng_now = {**eng_now, **rt.engine.telemetry_overlay()}
-    rt.log_parser.live_mirror = True
-    gpu_now = rt.nvml.read() if rt.nvml.ok() else {}
-    sys_now = rt.win_sys.read()
-
-    v_used_g = (gpu_now.get("mem_used") or 0) / 1073741824.0
-    v_tot_g = (gpu_now.get("mem_total") or (12282 * 1048576)) / 1073741824.0
-    v_free_m = int(eng_now.get("vram_free_loaded_mib") or max(0, (v_tot_g - v_used_g) * 1024.0))
-    temp_c = gpu_now.get("temp")
-    power_w = gpu_now.get("power")
-    therm_str = f"  |  {int(temp_c)}°C  {power_w:.0f}W" if (temp_c is not None and power_w is not None) else ""
-    ram_used = float(sys_now.get("ram_used_gib") or 0.0)
-    ram_tot = float(sys_now.get("ram_total_gib") or 0.0)
-    lp_pct = float(eng_now.get("large_pages_pct") or 0.0)
-    slots_act = int(eng_now.get("expert_slots_active") or 0)
-    slots_tot = int(eng_now.get("expert_slots_total") or 10240)
-    cache_gib = float(eng_now.get("expert_cache_gib") or 0.0)
-    kv_act = int(eng_now.get("kv_cells_active") or 16384)
-    alias_preview = ", ".join(rt.aliases[:4]) + (" ..." if len(rt.aliases) > 4 else "")
-    rule_line = "  " + ("─" * 89)
-
-    print("", flush=True)
-    if use_color:
-        print(_grad_text(rule_line, ((0, 175, 90), (85, 240, 55), (205, 255, 35))), flush=True)
-    else:
-        print(rule_line, flush=True)
-    print(
-        f"[wizza] ONLINE  {rt.gpu_name} [{rt.gpu_arch}]  |  VRAM {v_used_g:.1f}/{v_tot_g:.1f} GiB ({v_free_m} MiB free){therm_str}",
-        flush=True,
-    )
-    if rt.engine_kind == "llamacpp":
-        print(
-            f"[wizza] MEMORY  RAM {ram_used:.1f}/{ram_tot:.1f} GiB  |  "
-            f"GPU MoE Cache {cache_gib:.2f} GiB ({slots_act}/{slots_tot} MoE layers covered)",
-            flush=True,
-        )
-    else:
-        print(
-            f"[wizza] MEMORY  RAM {ram_used:.1f}/{ram_tot:.1f} GiB  |  2MB Large Pages {lp_pct:.1f}%  |  "
-            f"MoE Cache {slots_act}/{slots_tot} slots ({cache_gib:.2f} GiB)",
-            flush=True,
-        )
-    kv_label = (tune_report.kv_mode if tune_report else "int8").upper()
-    print(
-        f"[wizza] ENGINE  Context {rt.engine.max_context:,} tok ({kv_label} KV)  |  "
-        f"Mode {str(cfg.get('drafter_label') or ('Hybrid Auto (MTP + DFlash2 Q4)' if rt.engine.auto_lang_drafter else 'DFlash2 Q4'))}",
-        flush=True,
-    )
-    print(
-        f"[wizza] STUDIO  http://{disp_host}:{port}/  (Web UI + Live Telemetry + Benchmark)",
-        flush=True,
-    )
-    print(
-        f"[wizza] API     http://{disp_host}:{port}/v1  (OpenAI Chat/Responses + Anthropic /v1/messages)",
-        flush=True,
-    )
-    print(
-        f"[wizza] MODEL   {rt.model}" + (f"  (aliases: {alias_preview})" if alias_preview else ""),
-        flush=True,
-    )
-    print(f"[wizza] LOGS    {rt.log_path}", flush=True)
-    if use_color:
-        hdr = "  ── LIVE INFERENCE & HTTP LOG (Ctrl+C to stop) " + ("─" * 43)
-        print(_grad_text(hdr, ((205, 255, 35), (85, 240, 55), (0, 175, 90))) + "\n", flush=True)
-    else:
-        print("  -- LIVE INFERENCE & HTTP LOG (Ctrl+C to stop) " + ("-" * 43) + "\n", flush=True)
+    _print_online(rt, cfg, tune_report, disp_host, port, use_color)
 
     try:
         srv.serve_forever(poll_interval=0.25)

@@ -9,32 +9,43 @@
   const SYSTEM_PRESETS = {
     default: "",
     uncensored:
-      "You are Wizza HyperCore running Qwen4-35B-A3B-Uncensored. Answer directly, accurately, and thoroughly without unnecessary refusals or boilerplate caveats. Match the user's language (Thai or English) naturally.",
+      "You are Wizza HyperCore running Qwen4-35B-A3B-Uncensored. Answer directly, accurately, and thoroughly without unnecessary refusals or boilerplate caveats. Match the user's language naturally.",
     coder:
       "You are an elite systems & AI principal engineer. Produce clean, zero-placeholder, production-grade code with clear architectural trade-offs, performance complexity notes, and complete runnable implementations.",
-    thai:
-      "Respond in natural, precise Thai. Use English technical terms when helpful and organize the response clearly.",
     json:
       "Respond strictly with valid, minified-or-formatted raw JSON only. Do not wrap output in markdown fences or explanatory prose unless explicitly asked.",
   };
 
   // ---------------- Application State ----------------
-  const modelSampling = (level) => (level === "off"
-    ? {temp: 0.7, topP: 0.8, topK: 20}
-    : {temp: 1, topP: 0.95, topK: 20});
+  // Null means inherit. A displayed starting position is never a model override.
+  const samplingFields = [
+    ["rngTemp", "valTemp", "temp", "temperature"],
+    ["rngTopP", "valTopP", "topP", "top_p"],
+    ["rngTopK", "valTopK", "topK", "top_k"],
+  ];
+  const automatic = {temp:null, topP:null, topK:null, maxTokens:"", seed:""};
+  function samplingValues(settings, local) {
+    const positions = settings.thinking === "off"
+      ? {temp:0.7, topP:0.85, topK:20} : {temp:0.7, topP:0.9, topK:20};
+    // Preserve the previous explicit defaults for generic OpenAI endpoints.
+    const external = !local && !isOllama(settings.baseUrl);
+    const fallback = external ? (settings.thinking === "off"
+      ? {temp:0.7, topP:0.8} : {temp:1, topP:0.95}) : {};
+    return samplingFields.map(([id, output, key, param]) => {
+      const value = settings[key] ?? fallback[key];
+      const disabled = (key === "topK" && !local) || (key !== "temp" && settings.temp === 0);
+      return {id, output, key, param, value, disabled, position:value ?? positions[key]};
+    });
+  }
 
   function chatOptions(settings, local) {
-    const {temp, topP, topK, thinking, maxTokens, seed} = settings;
+    const {thinking, maxTokens, seed} = settings;
     const body = {};
     if (isOllama(settings.baseUrl)) body.reasoning_effort = thinking === "off" ? "none" : thinking === "xhigh" ? "high" : thinking;
     else if (local) body.reasoning_effort = thinking === "off" ? "none" : thinking;
     else if (thinking !== "off") body.reasoning_effort = thinking;
-    // Unmodified Qwen4 chat inherits the model card, including the direct-mode penalty.
-    if (temp === 0) body.temperature = 0;
-    else if (!settings.autoSampling || (!local && !isOllama(settings.baseUrl))) {
-      body.temperature = Number(temp);
-      body.top_p = Number(topP);
-      if (local) body.top_k = Number(topK);
+    for (const {param, value, disabled} of samplingValues(settings, local)) {
+      if (!disabled && value != null) body[param] = Number(value);
     }
     if (Number(maxTokens)>0) body.max_tokens = Number(maxTokens);
     if (Number(seed)>0) body.seed = Number(seed);
@@ -48,16 +59,12 @@
     isStreaming: false,
     abortCtrl: null,
     telemetry: null,
-    architecture: null,
     benchmarkRunning: false,
     settings: {
       baseUrl: DEFAULT_LOCAL_BASE,
       apiKey: "",
       model: "wizza/qwen4-35b-a3b-uncensored",
-      ...modelSampling("off"),
-      autoSampling: true,
-      maxTokens: "",
-      seed: "",
+      ...automatic,
       thinking: "off",
       preset: "default",
       systemPrompt: "",
@@ -130,17 +137,25 @@
           const s = state.settings;
           Object.assign(s, parsed.settings);
           if (s.thinking === "medium") s.thinking = "high";
-          if (parsed.settings.autoSampling === undefined) {
-            // Migrate the old bundled defaults only. Keep edited values and history.
-            s.autoSampling = s.temp === 0.65 && s.topP === 0.95;
-            if (s.maxTokens === 4096) s.maxTokens = "";
-            if (s.preset === "uncensored" && s.systemPrompt === SYSTEM_PRESETS.uncensored) {
-              s.preset = "default";
-              s.systemPrompt = "";
-            }
+          const legacyDefaults = s.autoSampling === undefined && s.temp === 0.65 && s.topP === 0.95;
+          if (legacyDefaults && s.maxTokens === 4096) s.maxTokens = "";
+          if (s.autoSampling === true || legacyDefaults) s.temp = s.topP = s.topK = null;
+          delete s.autoSampling;
+          // Clear retired built-ins only. Keep text that the user has edited.
+          if (s.preset === "thai") {
+            if (s.systemPrompt === "Respond in natural, precise Thai. Use English technical terms when helpful and organize the response clearly." ||
+                s.systemPrompt === "\u0e04\u0e38\u0e13\u0e04\u0e37\u0e2d Wizza HyperCore AI \u0e1c\u0e39\u0e49\u0e40\u0e0a\u0e35\u0e48\u0e22\u0e27\u0e0a\u0e32\u0e0d\u0e23\u0e30\u0e14\u0e31\u0e1a\u0e2a\u0e39\u0e07 \u0e15\u0e2d\u0e1a\u0e40\u0e1b\u0e47\u0e19\u0e20\u0e32\u0e29\u0e32\u0e44\u0e17\u0e22\u0e17\u0e35\u0e48\u0e04\u0e21\u0e0a\u0e31\u0e14 \u0e25\u0e36\u0e01\u0e0b\u0e36\u0e49\u0e07 \u0e40\u0e1b\u0e47\u0e19\u0e18\u0e23\u0e23\u0e21\u0e0a\u0e32\u0e15\u0e34 \u0e43\u0e0a\u0e49\u0e28\u0e31\u0e1e\u0e17\u0e4c\u0e40\u0e17\u0e04\u0e19\u0e34\u0e04\u0e2d\u0e31\u0e07\u0e01\u0e24\u0e29\u0e04\u0e27\u0e1a\u0e04\u0e39\u0e48\u0e44\u0e14\u0e49\u0e2d\u0e22\u0e48\u0e32\u0e07\u0e41\u0e21\u0e48\u0e19\u0e22\u0e33 \u0e41\u0e25\u0e30\u0e08\u0e31\u0e14\u0e42\u0e04\u0e23\u0e07\u0e2a\u0e23\u0e49\u0e32\u0e07\u0e43\u0e2b\u0e49\u0e2d\u0e48\u0e32\u0e19\u0e07\u0e48\u0e32\u0e22\u0e23\u0e30\u0e14\u0e31\u0e1a Production") s.systemPrompt = "";
+            s.preset = s.systemPrompt ? "custom" : "default";
           }
-          if (s.preset==="thai" && s.systemPrompt==="\u0e04\u0e38\u0e13\u0e04\u0e37\u0e2d Wizza HyperCore AI \u0e1c\u0e39\u0e49\u0e40\u0e0a\u0e35\u0e48\u0e22\u0e27\u0e0a\u0e32\u0e0d\u0e23\u0e30\u0e14\u0e31\u0e1a\u0e2a\u0e39\u0e07 \u0e15\u0e2d\u0e1a\u0e40\u0e1b\u0e47\u0e19\u0e20\u0e32\u0e29\u0e32\u0e44\u0e17\u0e22\u0e17\u0e35\u0e48\u0e04\u0e21\u0e0a\u0e31\u0e14 \u0e25\u0e36\u0e01\u0e0b\u0e36\u0e49\u0e07 \u0e40\u0e1b\u0e47\u0e19\u0e18\u0e23\u0e23\u0e21\u0e0a\u0e32\u0e15\u0e34 \u0e43\u0e0a\u0e49\u0e28\u0e31\u0e1e\u0e17\u0e4c\u0e40\u0e17\u0e04\u0e19\u0e34\u0e04\u0e2d\u0e31\u0e07\u0e01\u0e24\u0e29\u0e04\u0e27\u0e1a\u0e04\u0e39\u0e48\u0e44\u0e14\u0e49\u0e2d\u0e22\u0e48\u0e32\u0e07\u0e41\u0e21\u0e48\u0e19\u0e22\u0e33 \u0e41\u0e25\u0e30\u0e08\u0e31\u0e14\u0e42\u0e04\u0e23\u0e07\u0e2a\u0e23\u0e49\u0e32\u0e07\u0e43\u0e2b\u0e49\u0e2d\u0e48\u0e32\u0e19\u0e07\u0e48\u0e32\u0e22\u0e23\u0e30\u0e14\u0e31\u0e1a Production") s.systemPrompt=SYSTEM_PRESETS.thai;
-          if (s.autoSampling) Object.assign(s, modelSampling(s.thinking));
+          if (s.preset === "uncensored" && s.systemPrompt === SYSTEM_PRESETS.uncensored.replace(
+              "language naturally.", "language (Thai or English) naturally.")) {
+            s.systemPrompt = SYSTEM_PRESETS.uncensored;
+          }
+          if (parsed.settings.autoSampling === undefined && s.preset === "uncensored" &&
+              s.systemPrompt === SYSTEM_PRESETS.uncensored && legacyDefaults) {
+            s.preset = "default";
+            s.systemPrompt = "";
+          }
         }
         if (Array.isArray(parsed.sessions) && parsed.sessions.length > 0) {
           state.sessions = parsed.sessions;
@@ -355,7 +370,6 @@
       s.baseUrl=item.base;s.model=item.id;
       if(changed && s.thinking!=="off"){
         s.thinking="off";
-        if(s.autoSampling)Object.assign(s,modelSampling("off"));
       }
       if(changed && getActiveSession().messages.length) {
         createNewSession(false);
@@ -1427,43 +1441,6 @@
 
   }
 
-  async function loadArchitecture() {
-    try {
-      const resp = await fetch("/api/wizza/architecture");
-      if (!resp.ok) return;
-      const arch = await resp.json();
-      state.architecture = arch;
-      const atCard = $("archAutoTuneCard");
-      if (atCard && arch.autotune && arch.autotune.enabled) {
-        const at = arch.autotune;
-        const plan = at.plan || {};
-        const ctxK = plan.max_context ? Math.round(plan.max_context / 1024) + "K" : "256K";
-        atCard.hidden = false;
-        atCard.innerHTML =
-          `<div class="pillar-top"><span>[AUTO-TUNE ACTIVE]</span><span>${escapeHtml(at.vram_tier || "")} · ${escapeHtml(at.ram_tier || "")}</span></div>` +
-          `<div class="pillar-title">${escapeHtml(at.gpu_name || "NVIDIA GPU")} · ${escapeHtml(at.gpu_arch || "")}</div>` +
-          `<div class="pillar-desc">` +
-          `<strong>Host:</strong> ${escapeHtml(at.cpu_brand || "")} (${at.logical_cores || 0}T) · RAM ${Number(at.ram_total_gib || 0).toFixed(1)} GiB · CUDA ${escapeHtml(at.cuda_source || "bundled")}<br>` +
-          `<strong>Plan [${escapeHtml((at.preset || "hyper").toUpperCase())}]:</strong> ${escapeHtml(plan.drafter || "")} · KV ${escapeHtml(plan.kv || "int8")} (${ctxK}) · Prefill ${escapeHtml(plan.prefill || "auto:16384")} (ring=${escapeHtml(plan.prefill_ring || "auto")}) · ${escapeHtml(plan.gdn_tc || "")} · PLE ${escapeHtml(plan.ple_io || "mmap")}` +
-          `</div>`;
-      }
-      const grid = $("archPillarsGrid");
-      if (grid && Array.isArray(arch.pillars)) {
-        grid.innerHTML = arch.pillars
-          .map(
-            (p) =>
-              `<div class="pillar-card">` +
-              `<div class="pillar-top"><span>[${escapeHtml(p.id)}]</span><span>${escapeHtml(p.code)}</span></div>` +
-              `<div class="pillar-title">${escapeHtml(p.title)}</div>` +
-              `<div class="pillar-desc">${escapeHtml(p.detail)}</div>` +
-              (p.gain ? `<div class="pillar-gain">${escapeHtml(p.gain)}</div>` : "") +
-              `</div>`
-          )
-          .join("");
-      }
-    } catch (_) {}
-  }
-
   function renderBenchmarkComparison(report) {
     if (!report?.runs?.length) return;
     state.benchStamp = report.timestamp;
@@ -1731,7 +1708,6 @@
     state.activeView = viewName;
     if (narrow.matches) sidebar(true);
     if (viewName === "bench" && $("comparison").hidden) void showComparison();
-    if (viewName === "arch" && !state.architecture) void loadArchitecture();
     $("modelStateButton").hidden=viewName!=="chat";
     if(viewName!=="chat")$("chatModelState").hidePopover();
     if (viewName === "xray" || viewName === "bench" || viewName === "chat") void pollTelemetry();
@@ -1824,21 +1800,23 @@
       if ($("cfgBaseUrl")) $("cfgBaseUrl").value = state.settings.baseUrl;
       if ($("cfgApiKey")) $("cfgApiKey").value = state.settings.apiKey;
       if ($("cfgModel")) $("cfgModel").value = state.settings.model;
-      if ($("rngTemp")) $("rngTemp").value = state.settings.temp;
-      if ($("valTemp")) $("valTemp").textContent = Number(state.settings.temp).toFixed(2);
-      if ($("rngTopP")) $("rngTopP").value = state.settings.topP;
-      if ($("valTopP")) $("valTopP").textContent = Number(state.settings.topP).toFixed(2);
-      $("rngTopK").value = state.settings.topK;
-      $("valTopK").textContent = state.settings.topK;
+      const local = isLocalWizzaBase(state.settings.baseUrl);
+      for (const {id,output,key,value,disabled,position} of samplingValues(state.settings, local)) {
+        const input = $(id);
+        input.value = position;
+        input.disabled = disabled;
+        input.toggleAttribute("data-auto", value == null);
+        const label = disabled ? "Off" : value == null ? "Auto" : Number(value).toFixed(key === "topK" ? 0 : 2);
+        input.setAttribute("aria-valuetext", label);
+        $(output).textContent = label;
+        $(output).toggleAttribute("data-muted", disabled || value == null);
+      }
       $("rngMaxTok").value = state.settings.maxTokens;
       $("cfgSeed").value = state.settings.seed;
-      const local = isLocalWizzaBase(state.settings.baseUrl);
-      const mode = state.settings.thinking === "off" ? "Direct" : "Thinking";
-      const penalty = state.settings.thinking === "off" && state.settings.temp > 0 ? "1.5" : "0";
-      $("samplingInfo").textContent = local
-        ? (state.settings.autoSampling ? "Qwen4 defaults" : "Custom") + " · " + mode + " · Presence penalty " + penalty
-        : isOllama(state.settings.baseUrl) ? "Ollama · Reasoning support depends on the model" : "External endpoint · Top K is local only";
-      $("rngTopK").disabled = !local;
+      $("samplingInfo").textContent = state.settings.temp === 0
+        ? "Greedy decoding · Top P and Top K are off."
+        : local ? "Auto uses the model’s defaults. Changes apply to your next message."
+        : "Top K is only available on local Wizza. Other controls depend on the provider.";
       $("selThinking").value = state.settings.thinking;
       $("reasonName").textContent = $("selThinking").selectedOptions[0]?.label.replace("Think · ","") || "Direct";
       if ($("valThink")) $("valThink").textContent = String(state.settings.thinking).toUpperCase();
@@ -1881,12 +1859,10 @@
       refreshEndpointUiAndSnippets();
     });
 
-    for (const [id, field] of [["rngTemp","temp"],["rngTopP","topP"],["rngTopK","topK"]]) {
+    for (const [id, , field] of samplingFields) {
       $(id).addEventListener("input", (e) => {
         const s = state.settings;
         s[field] = Number(e.target.value);
-        const defaults = modelSampling(s.thinking);
-        s.autoSampling = Object.keys(defaults).every(k => s[k] === defaults[k]);
         saveSoon();
         syncSettingsToDom();
       });
@@ -1901,16 +1877,15 @@
     $("selThinking").addEventListener("change", (e) => {
       const s = state.settings;
       s.thinking = e.target.value;
-      if (s.autoSampling) Object.assign(s,modelSampling(s.thinking));
       saveSoon();
       syncSettingsToDom();
     });
 
     $("btnResetSampling").addEventListener("click", () => {
-      Object.assign(state.settings, modelSampling("off"), {autoSampling:true, maxTokens:"", seed:"", thinking:"off"});
+      Object.assign(state.settings, automatic);
       saveSoon();
       syncSettingsToDom();
-      showToast("Qwen4 defaults restored");
+      showToast("Sampling reset");
     });
 
     document.querySelectorAll("#sysPresets .chip").forEach((chip) => {

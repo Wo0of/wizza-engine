@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import ctypes
+import json
 import os
 import platform
 import re
@@ -644,6 +645,16 @@ class GgufModelSpec:
     repack_partial_blocks: list[tuple[int, float, tuple[str, ...]]] = field(default_factory=list)
     is_ple_only: bool = False
     is_dflash_draft: bool = False
+    base_name: str = ""
+    vocab_size: int = 0
+    draft_block_size: int = 0
+    draft_layers: tuple[int, ...] = ()
+    selector_rank: int = 0
+    selector_top_k: int = 0
+    selector_prev: tuple[int, ...] = ()
+    selector_next: tuple[int, ...] = ()
+    draft_fc: tuple[int, ...] = ()
+    dense_types: tuple[int, ...] = ()
 
     @property
     def is_moe(self) -> bool:
@@ -654,7 +665,7 @@ class GgufModelSpec:
         return sum(1 for x in self.swa_mask if x)
 
 
-_GGUF_SPEC_CACHE: dict[tuple[str, int, int], GgufModelSpec] = {}
+_GGUF_SPEC_CACHE: dict[tuple, GgufModelSpec] = {}
 
 
 def _skip_gguf_string_array(fh: Any, count: int) -> None:
@@ -700,6 +711,7 @@ def _scan_shard_tensors(
     shard_path: Path,
     *,
     read_kv: bool = False,
+    directory: dict | None = None,
 ) -> tuple[dict[str, Any], int, list[tuple[str, int, int]]]:
     """Read GGUF KV metadata (optional) and (tensor_name, ggml_type, exact_byte_size) from one shard."""
     kv_wanted: dict[str, Any] = {}
@@ -711,6 +723,9 @@ def _scan_shard_tensors(
         if len(hdr) < 24 or hdr[:4] != b"GGUF":
             return kv_wanted, 0, tensor_rows
         _magic, _ver, n_tensors, n_kv = struct.unpack("<4sIQQ", hdr)
+
+        if _ver not in (2, 3) or n_tensors > fsize // 32 or n_kv > fsize // 13:
+            raise ValueError("Invalid GGUF header")
 
         def rstr(skip: bool = False) -> str:
             raw_n = fh.read(8)
@@ -730,6 +745,8 @@ def _scan_shard_tensors(
                 if len(raw_ah) < 12:
                     return None
                 et, cnt = struct.unpack("<IQ", raw_ah)
+                if cnt > fsize or (et not in _GGUF_SCALAR_SIZES and et != 8):
+                    raise ValueError("Invalid or unsupported GGUF array")
                 if et in _GGUF_SCALAR_SIZES:
                     sz = _GGUF_SCALAR_SIZES[et]
                     if keep and cnt <= 512:
@@ -739,15 +756,11 @@ def _scan_shard_tensors(
                         return None
                     fh.seek(sz * cnt, 1)
                     return None
-                if et == 8:
-                    _skip_gguf_string_array(fh, cnt)
-                    return None
-                for _ in range(cnt):
-                    read_val(et, keep=False)
+                _skip_gguf_string_array(fh, cnt)
                 return None
             sz = _GGUF_SCALAR_SIZES.get(t)
             if not sz:
-                return None
+                raise ValueError("Unsupported GGUF metadata type")
             if not keep:
                 fh.seek(sz, 1)
                 return None
@@ -763,7 +776,10 @@ def _scan_shard_tensors(
                 return kv_wanted, n_tensors, tensor_rows
             vt = struct.unpack("<I", raw_vt)[0]
             keep = read_kv and (not k.startswith("tokenizer.")) and (
-                k in ("general.architecture", "general.name", "general.type", "general.file_type")
+                k in ("general.architecture", "general.name", "general.type", "general.file_type",
+                      "general.base_model.0.name", "dflash.block_size", "dflash.target_layers",
+                      "dflash.selector_rank", "dflash.selector_top_k", "dflash2.block_size",
+                      "dflash2.target_layers", "dflash2.selector_rank", "dflash2.selector_top_k")
                 or any(
                     k.endswith(suf)
                     for suf in (
@@ -781,25 +797,45 @@ def _scan_shard_tensors(
                     )
                 )
             )
+            keep |= k in ("general.alignment", "split.no", "split.count", "split.tensors.count")
             v = read_val(vt, keep=keep)
             if keep:
                 kv_wanted[k] = v
 
         raw_tensors: list[tuple[str, int, int]] = []
+        if directory is not None:
+            directory.update(start=fh.tell(), records={})
         for _ in range(n_tensors):
+            entry = fh.tell()
             tname = rstr()
             raw_nd = fh.read(4)
             if len(raw_nd) < 4:
                 break
             nd = struct.unpack("<I", raw_nd)[0]
-            fh.seek(8 * nd, 1)
+            if not 1 <= nd <= 4:
+                raise ValueError("Invalid tensor dimensions")
+            if tname in ("token_embd.weight", "output.weight", "selector_predecessor.weight",
+                         "selector_successor.weight", "fc.weight"):
+                kv_wanted["shape:"+tname] = struct.unpack("<"+"Q"*nd, fh.read(8*nd))
+            else:
+                fh.seek(8 * nd, 1)
             raw_to = fh.read(12)
             if len(raw_to) < 12:
                 break
             ttype, toff = struct.unpack("<IQ", raw_to)
             raw_tensors.append((tname, ttype, toff))
 
-        data_start = fh.tell()
+            if directory is not None:
+                if not tname or tname in directory["records"] or "\ufffd" in tname:
+                    raise ValueError("Invalid or repeated tensor name")
+                directory["records"][tname] = (entry, fh.tell() - 8, toff)
+
+        alignment = int(kv_wanted.get("general.alignment", 32))
+        if alignment < 1 or alignment > 1048576 or alignment & (alignment - 1):
+            raise ValueError("Bad GGUF alignment")
+        data_start = (fh.tell() + alignment - 1) & -alignment
+        if directory is not None:
+            directory.update(end=fh.tell(), data=data_start, alignment=alignment)
         if raw_tensors:
             raw_tensors.sort(key=lambda x: x[2])
             data_bytes = max(0, fsize - data_start)
@@ -816,15 +852,6 @@ def inspect_gguf_spec(path: Path) -> GgufModelSpec:
     if not path.is_file():
         return spec
 
-    try:
-        st = path.stat()
-        cache_key = (str(path.resolve()), int(st.st_mtime_ns), int(st.st_size))
-        cached = _GGUF_SPEC_CACHE.get(cache_key)
-        if cached is not None:
-            return cached
-    except OSError:
-        cache_key = None
-
     shards: list[Path] = []
     m = _SHARD_RE.search(path.name)
     if m:
@@ -837,8 +864,13 @@ def inspect_gguf_spec(path: Path) -> GgufModelSpec:
     if not shards:
         shards = [path]
 
+    stamps = [(p.resolve(), p.stat()) for p in shards]
+    cache_key = tuple((str(p), st.st_size, st.st_mtime_ns, st.st_ino) for p, st in stamps)
+    cached = _GGUF_SPEC_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
     spec.shard_count = len(shards)
-    tot_bytes = sum(s.stat().st_size for s in shards)
+    tot_bytes = sum(st.st_size for _, st in stamps)
     spec.total_gib = round(tot_bytes / (1024**3), 3)
 
     try:
@@ -847,6 +879,7 @@ def inspect_gguf_spec(path: Path) -> GgufModelSpec:
             try:
                 _kv2, _nt2, t2 = _scan_shard_tensors(extra_shard, read_kv=False)
                 all_tensors.extend(t2)
+                kv_wanted.update({k: v for k, v in _kv2.items() if k.startswith("shape:")})
             except Exception:
                 pass
 
@@ -858,6 +891,9 @@ def inspect_gguf_spec(path: Path) -> GgufModelSpec:
             spec.file_type = int(kv_wanted["general.file_type"])
 
         spec.block_count = int(kv_wanted.get(f"{arch}.block_count") or 0)
+        if not 0 <= spec.block_count <= 65536:
+            spec.block_count = 0
+            raise ValueError("Invalid GGUF block count")
         spec.expert_count = int(kv_wanted.get(f"{arch}.expert_count") or 0)
         spec.expert_used = int(kv_wanted.get(f"{arch}.expert_used_count") or 0)
         spec.context_length = int(kv_wanted.get(f"{arch}.context_length") or 32768)
@@ -902,8 +938,24 @@ def inspect_gguf_spec(path: Path) -> GgufModelSpec:
 
         if n_tensors_first <= 4 and spec.block_count == 0:
             spec.is_ple_only = True
-        low_name = path.name.lower()
-        spec.is_dflash_draft = (arch.lower() in ("dflash", "dflash2")) or low_name.startswith("dflash-")
+        spec.is_dflash_draft = arch.lower() in ("dflash", "dflash2") or (
+            arch != "muse-glimmer" and path.name.lower().startswith("dflash-"))
+
+        spec.base_name = str(kv_wanted.get("general.base_model.0.name") or "")
+        embedding = kv_wanted.get("shape:token_embd.weight") or kv_wanted.get("shape:output.weight")
+        if embedding and len(embedding) >= 2:
+            spec.vocab_size = embedding[1]
+        if spec.is_dflash_draft:
+            spec.draft_block_size = int(kv_wanted.get(f"{arch}.block_size") or 0)
+            spec.draft_layers = tuple(kv_wanted.get(f"{arch}.target_layers") or ())
+            spec.selector_rank = int(kv_wanted.get(f"{arch}.selector_rank") or 0)
+            spec.selector_top_k = int(kv_wanted.get(f"{arch}.selector_top_k") or 0)
+            spec.selector_prev = kv_wanted.get("shape:selector_predecessor.weight", ())[:2]
+            spec.selector_next = kv_wanted.get("shape:selector_successor.weight", ())[:2]
+            spec.draft_fc = kv_wanted.get("shape:fc.weight", ())[:2]
+        spec.dense_types = tuple(sorted({tt for name, tt, _ in all_tensors if name.startswith("blk.") and
+            name.endswith((".ffn_up.weight", ".ffn_gate.weight", ".ffn_down.weight", ".attn_q.weight",
+                           ".attn_k.weight", ".attn_v.weight", ".attn_gate.weight", ".attn_output.weight"))}))
 
         # Exact per-tensor breakdown: token_embd, non_expert, and per-block Dense CPU_REPACK FFN eligibility
         emb_bytes = 0
@@ -1065,35 +1117,6 @@ def _resolve_model_path(raw: str | None, wizza_root: Path) -> Path | None:
     return p
 
 
-def _muse_native_mode(
-    cfg: dict[str, Any], args: list[str], env: dict[str, str], root: Path,
-    gpu: GpuDeviceInfo, changes: list[str], warnings: list[str],
-) -> str:
-    """Select the measured Windows SM89 runtime for curated Muse 32K BF16 full-resident plans."""
-    if (cfg.get("family") != "muse-glimmer" or cfg.get("arch") != "muse_glimmer_iq2_s_dflash2"
-            or gpu.cc != 89 or sys.platform != "win32" or cfg.get("exe") != "bin/wizza-gguf.exe"
-            or _get_arg(args, "-np") != "1" or _get_arg(args, "--spec-draft-n-ubatch") != "16"):
-        return "stock"
-    mode = os.getenv("WIZZA_MUSE_MODE", cfg.get("muse_mode", "stock")).strip().lower()
-    if mode == "stock":
-        return mode
-    if mode not in ("fixed", "adaptive"):
-        warnings.append("Unknown WIZZA_MUSE_MODE, using stock GGUF")
-        return "stock"
-    folder = root / "bin" / "muse-sm89"
-    files = ("llama-server.exe", "llama.dll", "llama-common.dll", "llama-server-impl.dll",
-             "mtmd.dll", "ggml.dll", "ggml-cpu.dll", "ggml-base.dll", "ggml-cuda.dll")
-    if not all((folder / name).is_file() for name in files):
-        warnings.append("Muse SM89 runtime incomplete, using stock GGUF")
-        return "stock"
-    cfg["exe"] = "bin/muse-sm89/llama-server.exe"
-    env["WIZZA_MUSE_ADAPT"] = "1" if mode == "adaptive" else "0"
-    if mode == "adaptive":
-        _set_arg(args, "--spec-draft-sampling", "probabilistic")
-    changes.append(f"Muse SM89: {mode} DFlash-2")
-    return mode
-
-
 def _auto_tune_universal_gguf(
     cfg: dict[str, Any],
     args: list[str],
@@ -1117,7 +1140,7 @@ def _auto_tune_universal_gguf(
     if primary and primary.is_dgx_spark:
         phys_threads = max(4, min(16, hw.logical_cores))
 
-    model_path = _resolve_model_path(_get_arg(args, "-m"), wizza_root)
+    model_path = _resolve_model_path(_get_arg(args, "-m") or _get_arg(args, "--model"), wizza_root)
     draft_path = _resolve_model_path(
         _get_arg(args, "-md") or _get_arg(args, "--model-draft") or _get_arg(args, "--spec-draft-model"),
         wizza_root,
@@ -1135,6 +1158,27 @@ def _auto_tune_universal_gguf(
             expert_count=512 if str(cfg.get("family") or "").lower() == "nemochonk" else 0,
             total_gib=0.0,
         )
+
+    muse = model_spec.arch == "muse-glimmer" and not model_spec.is_moe
+    requested = 0
+    if muse:
+        raw = os.environ.get("WIZZA_MUSE_CONTEXT", cfg.get("muse_context"))
+        if raw is not None:
+            if str(raw) not in ("32768", "65536", "262144"):
+                raise ValueError("Muse context must be 32768, 65536 or 262144")
+            requested = int(raw)
+            if not model_spec.context_length or requested > model_spec.context_length:
+                raise ValueError(f"Muse context {requested} exceeds GGUF limit {model_spec.context_length}")
+            cfg["max_context"] = cfg["muse_context"] = requested
+            _set_arg(args, "-c", str(requested))
+            _set_arg(args, "-np", "1")
+            _set_arg(args, "--no-context-shift", "")
+            if draft_spec and 0 < draft_spec.context_length < requested:
+                _strip_draft_args(args)
+                _set_arg(args, "--spec-draft-sampling", None)
+                draft_spec = None
+                warnings.append("Draft context too short. Using Muse target only.")
+            changes.append(f"Muse: fixed {requested:,} token context, one slot")
 
     is_spark_uma = bool(primary and (primary.is_dgx_spark or (primary.is_uma and primary.vram_total_gib >= 48.0)))
     if not enabled or primary is None:
@@ -1183,7 +1227,7 @@ def _auto_tune_universal_gguf(
     cur_ctx = int(_get_arg(args, "-c") or cfg.get("max_context") or 32768)
 
     # Check if single GPU already fits with comfortable margin; otherwise engage multi-GPU tensor-split
-    quick_kv = estimate_kv_gib(model_spec, min(32768, spec_ctx_cap), "q8_0", draft_spec=draft_spec if is_dflash else None)
+    quick_kv = estimate_kv_gib(model_spec, requested or min(32768, spec_ctx_cap), "bf16" if requested else "q8_0", draft_spec=draft_spec if is_dflash else None)
     single_need = model_gib + (draft_gib if is_dflash else 0.0) + quick_kv + _compute_workspace_gib(256, has_draft, 1) + 0.35
     active_gpus: list[GpuDeviceInfo] = [primary]
     multi_gpu_indices: list[int] = []
@@ -1223,8 +1267,11 @@ def _auto_tune_universal_gguf(
 
     # 2. Solve exact VRAM budget: Regime 1 (Full-GPU) vs Regime 2 (MoE-Cache-Spill) vs Regime 3 (Dense-Surgical/Fit-Spill)
     n_active = len(active_gpus)
-    bf16_ok = (primary.cc >= 80) or (primary.cc == 0)
+    bf16_ok = all(g.cc >= 80 or g.cc == 0 for g in active_gpus)
     dense_kv_order = ["bf16", "q8_0", "q4_0"] if bf16_ok else ["f16", "q8_0", "q4_0"]
+    if muse:
+        # Preserve the full-precision cache. Reduce residency or context first.
+        dense_kv_order = dense_kv_order[:1]
     moe_kv_order = ["q8_0", "q4_0"]
     safe_buf = 0.35
 
@@ -1255,6 +1302,8 @@ def _auto_tune_universal_gguf(
             ctx_ladder = [max(cur_ctx, 32768), 32768, 16384, 8192]
         # Filter & deduplicate context ladder within model native limit
         ctx_candidates: list[int] = []
+        if requested:
+            ctx_ladder = [requested]
         for c_val in ctx_ladder:
             clamped = min(c_val, spec_ctx_cap)
             if clamped >= 4096 and clamped not in ctx_candidates:
@@ -1334,19 +1383,24 @@ def _auto_tune_universal_gguf(
         # A measured per-model limit can shorten a round; never grow the
         # solver's window, or override a spill / multi-GPU fallback.
         limits = cfg.get("draft_max_by_gpu")
-        if is_dflash and not multi_gpu_indices and isinstance(limits, dict):
+        if not muse and is_dflash and not multi_gpu_indices and isinstance(limits, dict):
             limit = limits.get(primary.name)
             if type(limit) is int and 0 < limit < full_plan["nmax"]:
                 changes.append(f"DFlash-2: {primary.name} draft limit {full_plan['nmax']} -> {limit}")
                 full_plan["nmax"] = limit
-        # The opt-in adaptive runtime allocates a full 16-position block. Use
-        # it only with the resident 32K configuration tested on this card.
-        muse_mode = "stock"
-        if (is_dflash and not multi_gpu_indices and full_plan["ctx"] == 32768
-                and full_plan["kv"] == "bf16" and full_plan["ub"] == 256):
-            muse_mode = _muse_native_mode(cfg, args, env, wizza_root, primary, changes, warnings)
-            if muse_mode == "adaptive":
-                full_plan["nmax"] = 15
+        if muse and is_dflash:
+            # FP32 target hidden states for the DFlash feature projection.
+            # Allocate up to 1/32 of remaining headroom to this transient buffer.
+            tap_bytes = len(draft_spec.draft_layers) * model_spec.embedding_length * 4
+            if tap_bytes:
+                budget = max(1, int(full_plan["headroom"] * (1 << 30) / 32 / tap_bytes))
+                batch = min(full_plan["ub"], max(draft_spec.draft_block_size, 1 << (budget.bit_length() - 1)))
+                full_plan["b"] = full_plan["ub"] = batch
+                changes.append(f"Muse DFlash-2: {tap_bytes} B/token capture, batch {batch}")
+            if "-lm" in args and "--load-mode" not in args:
+                _set_arg(args, "--load-mode", _get_arg(args, "-lm"))
+            if hw.ram_avail_gib > (model_gib + draft_gib) * 1.25 and "--load-mode" not in args and not is_spark_uma:
+                _set_arg(args, "--load-mode", "none")
         for fl in ("--moe-cache-fit", "--moe-cache-mib", "--moe-cache-cpu-share", "--no-host", "-lm", "-fitt", "-ncffn"):
             _set_arg(args, fl, None)
         _set_arg(args, "-ngl", "99")
@@ -1396,9 +1450,6 @@ def _auto_tune_universal_gguf(
         if is_dflash:
             cfg["drafter_label"] = f"DFlash-2 Q4_0 + N-Gram + 100% Full-GPU {kv_up} KV"
             gdn_label = f"FlashAttn + Full-GPU {kv_up} KV + DFlash-2 (n-max={full_plan['nmax']})"
-            if muse_mode != "stock":
-                width = "adaptive 3/15" if muse_mode == "adaptive" else f"fixed {full_plan['nmax']}"
-                cfg["drafter_label"] = f"Muse SM89 · DFlash-2 {width} · {kv_up} KV"
         elif is_mtp:
             cfg["drafter_label"] = f"MTP + N-Gram + 100% Full-GPU {kv_up} KV"
             gdn_label = f"FlashAttn + Full-GPU {kv_up} KV + MTP"
@@ -1514,7 +1565,11 @@ def _auto_tune_universal_gguf(
         # drop the heavy draft so maximum target layers remain on GPU (zero OOM + much faster decode!).
         dropped_draft = False
         if has_draft and (
-            (effective_vram <= 9.5 and (model_gib + draft_gib) > effective_vram)
+            # The DFlash context needs its target during creation. Native fit
+            # cannot measure that pair, so on a long-context spill avoid paging
+            # the draft through Windows shared GPU memory.
+            (requested > 32768 and is_dflash)
+            or (effective_vram <= 9.5 and (model_gib + draft_gib) > effective_vram)
             or ((not has_repack) and draft_gib > effective_vram * 0.22)
         ):
             _strip_draft_args(args)
@@ -1523,6 +1578,15 @@ def _auto_tune_universal_gguf(
             is_mtp = False
             draft_gib = 0.0
             dropped_draft = True
+
+        # The opt-in preset trades KV precision for residency only on a
+        # single-device Muse spill. Full-GPU plans retain the original cache.
+        fast_long = (requested == 262144 and not has_draft and n_active == 1
+                     and not primary.is_uma and primary.cc >= 75
+                     and (cfg.get("muse_fast_256k") is True or os.getenv("WIZZA_MUSE_FAST_256K") == "1"))
+        if fast_long:
+            dense_kv_order = ["q8_0"]
+            warnings.append("Muse 256K Fast uses Q8_0 KV. Model weights are unchanged. Answers may differ.")
 
         # Keep KV compact so maximum Dense layers stay on GPU
         kv_budget = max(0.60, effective_vram * 0.10)
@@ -1534,6 +1598,8 @@ def _auto_tune_universal_gguf(
             ctx_opts = [32768, 16384, 8192]
         else:
             ctx_opts = [16384, 8192, 4096]
+        if requested:
+            ctx_opts = [requested]
         kv_pick = dense_kv_order[0]
         ctx_pick = min(ctx_opts[-1], spec_ctx_cap)
         found_kv = False
@@ -1557,7 +1623,7 @@ def _auto_tune_universal_gguf(
             if found_kv:
                 break
 
-        ub_pick = 512 if effective_vram >= 14.5 else 256
+        ub_pick = 128 if fast_long else (512 if effective_vram >= 14.5 else 256)
         kv_used = estimate_kv_gib(
             model_spec,
             ctx_pick,
@@ -1569,14 +1635,15 @@ def _auto_tune_universal_gguf(
         total_need = model_gib + draft_gib + kv_used + ws
         deficit = max(0.0, total_need - (effective_vram - safe_buf))
 
-        # 4-Tier Surgical Offload Plan
-        offload_embd = model_spec.token_embd_gib >= 0.05
+        # With a fixed Muse window native fit needs an empty tensor override
+        # list to place layers and KV together. A manual -ot makes it abort.
+        offload_embd = not requested and model_spec.token_embd_gib >= 0.05
         rem_deficit = max(0.0, deficit - (model_spec.token_embd_gib if offload_embd else 0.0))
         chosen_full: list[int] = []
         chosen_partial: dict[tuple[str, ...], list[int]] = {}
         repack_covered = 0.0
 
-        if rem_deficit > 0.05 and has_repack:
+        if not requested and rem_deficit > 0.05 and has_repack:
             # Prefer middle/early repack blocks >= 6 first (preserving sensitive first layers on GPU), then < 6
             ordered_full = sorted(model_spec.repack_ffn_blocks, key=lambda x: (0 if x[0] >= 6 else 1, x[0]))
             for bi, ffn_gib in ordered_full:
@@ -1601,13 +1668,26 @@ def _auto_tune_universal_gguf(
         else:
             _set_arg(args, "--no-host", None)
 
-        # Always use `-fit on -fitt 512 -ngl auto` as live OOM shield for Dense spill!
-        _set_arg(args, "-fit", "on")
-        _set_arg(args, "-fitt", "512")
-        _set_arg(args, "-ngl", "auto")
+        # Leave global attention and its entire long KV on the GPU when
+        # offloading only the initial sliding-window layers makes that feasible.
+        prefix = 0
+        if (fast_long and model_spec.sliding_window and model_spec.block_count > 0
+                and len(model_spec.swa_mask) == model_spec.block_count
+                and False in model_spec.swa_mask):
+            local = model_spec.swa_mask.index(False)
+            core = model_gib - model_spec.token_embd_gib
+            need = core * (model_spec.block_count - local) / model_spec.block_count + kv_used + ws
+            if local and 0 < core and need <= min(primary.vram_free_gib, effective_vram - safe_buf):
+                prefix = local
+        margin = 1536 if fast_long else 512
+        _set_arg(args, "-fit", "off" if prefix else "on")
+        _set_arg(args, "-fitt", None if prefix else str(margin))
+        _set_arg(args, "-ngl", str(model_spec.block_count + 1 - prefix) if prefix else "auto")
+        if fast_long and hw.ram_avail_gib > model_gib * 1.5 and "--load-mode" not in args:
+            _set_arg(args, "--load-mode", "none")
 
         _set_arg(args, "-c", str(ctx_pick))
-        _set_arg(args, "-b", "2048")
+        _set_arg(args, "-b", str(ub_pick) if requested else "2048")
         _set_arg(args, "-ub", str(ub_pick))
         _set_arg(args, "-ctk", kv_pick)
         _set_arg(args, "-ctv", kv_pick)
@@ -1647,6 +1727,12 @@ def _auto_tune_universal_gguf(
                 f"VRAM Solver [Dense-Repack]: deficit {deficit:.1f} GiB -> offloaded token_embd + {n_repack_blks} CPU_REPACK FFN blocks "
                 f"(~{repack_covered + (model_spec.token_embd_gib if offload_embd else 0.0):.1f} GiB), -fit on -ngl auto, {ctx_pick // 1024}K {kv_up} KV, --poll 0 -t {safe_t}"
             )
+        elif prefix:
+            v_tier = f"Muse 256K Fast ({prefix} local layers on CPU)"
+            gdn_label = "FlashAttn + Q8_0 KV + global attention on GPU"
+            cfg["muse_cpu_prefix"] = prefix
+            cfg["drafter_label"] = "N-Gram" if _get_arg(args, "--spec-type") == "ngram-mod" else "Off"
+            changes.append(f"Muse: {prefix} leading sliding-window layers on CPU, all global layers on GPU")
         else:
             v_tier = f"Dense-Fit-Spill ({model_gib:.1f}G->{effective_vram:.1f}G)"
             gdn_label = f"FlashAttn + Live Auto-Fit ({kv_up} KV · Zero-OOM)"
@@ -1657,10 +1743,26 @@ def _auto_tune_universal_gguf(
             )
             drop_note = " (dropped heavy draft to keep max target layers on GPU)" if dropped_draft else ""
             changes.append(
-                f"VRAM Solver [Dense-AutoFit]: {model_gib:.1f} GiB > {effective_vram:.1f} GiB (deficit {deficit:.1f} GiB) -> "
-                f"token_embd->CPU + -fit on -fitt 512 -ngl auto, {ctx_pick // 1024}K {kv_up} KV, --poll 0 -t {safe_t}{drop_note}"
+                f"VRAM Solver [Dense-AutoFit]: {total_need:.1f} GiB required (deficit {deficit:.1f} GiB) -> "
+                f"-fit on -fitt {margin} -ngl auto, {ctx_pick // 1024}K {kv_up} KV, --poll 0 -t {safe_t}{drop_note}"
             )
 
+    if muse:
+        if is_dflash:
+            width = min(draft_spec.draft_block_size - 1, int(_get_arg(args, "--spec-draft-n-max") or 1))
+            _set_arg(args, "--spec-draft-n-max", str(width))
+            _set_arg(args, "--spec-draft-n-ubatch", str(draft_spec.draft_block_size))
+            cfg["drafter_label"] = f"Muse · DFlash-2 up to {width} · {kv_up} KV"
+            if full_plan and not multi_gpu_indices:
+                cfg["muse_resident"] = True
+        else:
+            _set_arg(args, "--spec-draft-sampling", None)
+            if requested and _get_arg(args, "--spec-type") == "ngram-mod":
+                _set_arg(args, "--spec-ngram-mod-n-match", "16")
+            if requested > 32768 and full_plan is None and dropped_draft:
+                changes.append("Muse: reserving GPU memory for the long window, using N-Gram without DFlash-2")
+            else:
+                changes.append("Muse: no compatible resident DFlash-2, keeping target verification")
     cfg["args"] = args
     cfg["env"] = env
     r_tier = (
@@ -1744,6 +1846,11 @@ def auto_tune_config(
 
     Disable auto-tuning via `cfg["auto_tune"] = false` or environment `WIZZA_AUTOTUNE=0`.
     """
+    if raw_cfg.get("model_selector") == "muse-glimmer":
+        from wizza_router import build_auto_config
+        resolved, _, _ = build_auto_config("muse", wizza_root, hw=hw,
+                                            auto_pack=raw_cfg.get("dense_autopack", True))
+        raw_cfg = {**resolved, **{k: v for k, v in raw_cfg.items() if k != "model_selector"}}
     cfg = copy.deepcopy(raw_cfg)
     preset = _infer_preset_kind(cfg, cfg_path)
     env_flag = os.environ.get("WIZZA_AUTOTUNE", "").strip().lower()

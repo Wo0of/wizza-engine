@@ -1,6 +1,6 @@
 # Run in x64 VS 2022 Developer PowerShell with the CUDA 12.9 toolkit and Ninja on PATH.
 # A fresh output directory keeps the working installation intact.
-param([Parameter(Mandatory=$true)][string]$OutputDir)
+param([Parameter(Mandatory=$true)][string]$OutputDir, [switch]$Legacy)
 $ErrorActionPreference = "Stop"
 $commit = "414ec44fc9d2cb3577891a0d00d0991860e3f0bf"
 $hash = "8ef68d2de9347e0f124356058210c0600385f44d3c3561f7ebf31aa9bc23661f"
@@ -21,6 +21,13 @@ try {
     if ($LASTEXITCODE) { throw "Patch check failed" }
     git -C src apply --no-index $patch
     if ($LASTEXITCODE) { throw "Patch failed" }
+    if (-not $Legacy) {
+        $fastPatch = Join-Path $PSScriptRoot "muse-fast.patch"
+        git -C src apply --no-index --check $fastPatch
+        if ($LASTEXITCODE) { throw "Muse Fast patch check failed" }
+        git -C src apply --no-index $fastPatch
+        if ($LASTEXITCODE) { throw "Muse Fast patch failed" }
+    }
     cmake -S src -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=89 -DGGML_NATIVE=ON -DGGML_CUDA_GRAPHS=ON -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_UI=OFF -DLLAMA_OPENSSL=OFF -DGGML_CCACHE=OFF -DLLAMA_BUILD_COMMON=ON -DBUILD_SHARED_LIBS=ON
     if ($LASTEXITCODE) { throw "CMake configuration failed" }
     cmake --build build --target llama-server -j 12

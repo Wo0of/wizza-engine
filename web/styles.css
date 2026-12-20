@@ -107,19 +107,18 @@ h3{font-size:16px;font-weight:600;margin:26px 0 12px;letter-spacing:-.2px}
 small{color:var(--sub);font-weight:400;font-size:12px}
 .action,.done{background:var(--ink);color:var(--paper);padding:10px 16px;border-radius:10px}
 .action,.small{float:right}.small,.chip,.tabs button{font-size:13px;padding:5px 10px;color:var(--sub)}
-.box,.kpis>div,.charts>div,.pillar-card,#benchComparisonBars{border:1px solid var(--line);border-radius:16px;margin:16px 0;padding:20px}
+.box,.kpis>div,.charts>div,#benchComparisonBars{border:1px solid var(--line);border-radius:16px;margin:16px 0;padding:20px}
 .box h3:first-child,.charts h3{margin-top:0}.box summary{font-weight:600}
 .box pre{clear:both;margin-bottom:0;white-space:pre}
-.kpis,.charts,#archPillarsGrid,#layerMatrixGrid{display:grid;gap:12px;grid-template-columns:repeat(2,minmax(0,1fr));margin:16px 0}
+.kpis,.charts,#layerMatrixGrid{display:grid;gap:12px;grid-template-columns:repeat(2,minmax(0,1fr));margin:16px 0}
 .kpis{grid-template-columns:repeat(auto-fit,minmax(185px,1fr))}
-.kpis>div,.charts>div,.pillar-card{margin:0;font-size:13px;color:var(--sub)}
+.kpis>div,.charts>div{margin:0;font-size:13px;color:var(--sub)}
 .kpis b{display:block;color:var(--ink);font-size:23px;font-weight:600;letter-spacing:-.7px;margin:4px 0}
 canvas{display:block;width:100%}
 #layerMatrixGrid{grid-template-columns:repeat(auto-fit,minmax(52px,1fr));gap:6px}
 .layer-cell{font-size:11px;text-align:center;background:var(--side);border-radius:7px;padding:6px}
 .qsa,.chip.active,.tabs .active{background:var(--tone);color:var(--accent)}
 .mtp{background:var(--ink);color:var(--paper)}#xrayLogConsole{max-height:300px}
-.pillar-top{color:var(--accent);display:flex;gap:8px;font-size:12px}.pillar-title{font-size:17px;font-weight:600;margin:8px 0;color:var(--ink)}
 #benchRunsTable,.msg-body table{display:block;overflow:auto}
 table{border-collapse:collapse}th,td{text-align:left;border-bottom:1px solid var(--line);padding:10px}
 .b-row+.b-row{margin-top:20px}.b-track{height:9px}
@@ -131,7 +130,11 @@ dialog::backdrop,#shade{background:#17161347}
 output{color:var(--sub);font-variant-numeric:tabular-nums}
 input[type=range]{width:100%;accent-color:var(--accent)}
 #connect label{flex-direction:column;gap:5px}
-#samplingInfo{font-size:13px;margin:6px 0 12px}
+#samplingInfo{font-size:13px;margin:6px 0 12px;color:var(--sub);line-height:1.4}
+#gen input[type=range][data-auto]{accent-color:var(--sub)}
+#gen input:disabled{opacity:.42;cursor:not-allowed}
+#gen output[data-muted]{color:var(--sub)}
+#gen input[type=number]:invalid{border-color:#d97448}
 .sampling-row{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:16px;font-size:14px}
 .sampling-row label{min-width:0}.sampling-row input{margin-top:6px}
 #sysPresets{flex-wrap:wrap}
@@ -143,7 +146,7 @@ input[type=range]{width:100%;accent-color:var(--accent)}
 #sidebar{position:fixed;inset:0 auto 0 0;z-index:3;width:min(290px,85vw)}
 #btnToggleSidebar,.workspace:not(.hide-left) #shade{display:flex!important}#shade{position:fixed;inset:0;z-index:2;border-radius:0}
 header{padding:0 13px;gap:2px;height:58px}.session-del{opacity:1}
-.page{padding:25px 20px 60px}.charts,#archPillarsGrid{grid-template-columns:minmax(0,1fr)}
+.page{padding:25px 20px 60px}.charts{grid-template-columns:minmax(0,1fr)}
 }
 @media(max-width:600px){
 header{padding:0 6px}.model{gap:5px;padding:7px;font-size:14px}.model>svg{display:none}
@@ -343,8 +346,8 @@ header #btnToggleTelemetry:hover{color:var(--ink);border-color:var(--edge)}
 .page{padding-top:32px}
 .page h1{font:650 32px/1.25 var(--display);letter-spacing:-1px;display:flex;align-items:center;gap:14px}
 
-.page h3,.dialog-title,.pillar-title{font-family:var(--display);font-weight:550;letter-spacing:0}
-.page .box,.kpis>div,.charts>div,.pillar-card,#benchComparisonBars,.modelCard,.signals,.compare-table{background:var(--panel);border-radius:12px}
+.page h3,.dialog-title{font-family:var(--display);font-weight:550;letter-spacing:0}
+.page .box,.kpis>div,.charts>div,#benchComparisonBars,.modelCard,.signals,.compare-table{background:var(--panel);border-radius:12px}
 .modelCard{overflow:hidden;position:relative}
 #phasePill{font:12px var(--mono);border-radius:5px}
 #phasePill[data-mode=idle]{color:var(--accent);background:var(--tone)}
@@ -361,9 +364,6 @@ header #btnToggleTelemetry:hover{color:var(--ink);border-color:var(--edge)}
 #xrayLogConsole{font-size:12px;border:1px solid var(--line)}
 .layer-cell{border-radius:4px;border:1px solid var(--line)}
 .layer-cell.mtp{color:#101308;background:var(--key)}
-.pillar-top{font:12px var(--mono);letter-spacing:.5px}
-.pillar-card{padding:22px;line-height:1.6}
-.pillar-gain{margin-top:10px;display:inline-block;padding:3px 10px;border-radius:999px;border:1px solid var(--line);font:12px var(--mono);color:var(--accent);background:color-mix(in srgb,var(--accent) 8%,transparent)}
 #view-api .box code{color:var(--accent)}
 #view-api .small,#btnResetSampling,#btnResetBaseUrl{border:1px solid var(--edge);border-radius:6px}
 dialog,#actions{background:var(--panel);border-radius:14px;border-color:var(--edge);box-shadow:0 32px 100px #0008}

@@ -1,5 +1,5 @@
 @echo off
-setlocal EnableExtensions
+setlocal EnableExtensions DisableDelayedExpansion
 chcp 65001 >nul
 
 set "WIZZA_DIR=%~dp0"
@@ -11,7 +11,7 @@ set "PYTHONDONTWRITEBYTECODE=1"
 set "PYTHONNOUSERSITE=1"
 set "PYTHONHOME="
 set "PYTHONPATH="
-set "WIZZA_COLOR=1"
+rem The launcher detects terminal color support and honors NO_COLOR.
 
 if exist "%WIZZA_DIR%\bin" set "PATH=%WIZZA_DIR%\bin;%PATH%"
 if defined CUDA_PATH if exist "%CUDA_PATH%\bin" set "PATH=%PATH%;%CUDA_PATH%\bin"

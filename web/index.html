@@ -4,10 +4,10 @@
 <title>Wizza Engine</title>
 <script>try{if(localStorage.getItem("wizza_theme")==="light")document.documentElement.classList.remove("dark")}catch{}</script>
 <link rel="icon" href="/wizza-assets/wizza.svg">
-<link rel="stylesheet" href="/wizza-assets/styles.css?v=studio19">
+<link rel="stylesheet" href="/wizza-assets/styles.css?v=studio20">
 <link rel="preload" as="font" href="/wizza-assets/inter-latin.woff2" type="font/woff2" crossorigin>
 <script defer src="/wizza-assets/chat-render.js?v=studio18"></script>
-<script defer src="/wizza-assets/app.js?v=studio19"></script>
+<script defer src="/wizza-assets/app.js?v=studio20"></script>
 <script defer src="/wizza-assets/scene.js?v=studio18"></script>
 </head><body>
 <div id="workspace" class="workspace">
@@ -24,7 +24,6 @@
 <button class="nav-tab active" data-view="chat" data-icon="chat">Chat</button>
 <button class="nav-tab" data-view="xray" data-icon="pulse">Performance</button>
 <button class="nav-tab" data-view="bench" data-icon="chart">Benchmark</button>
-<button class="nav-tab" data-view="arch" data-icon="stack">Architecture</button>
 <button class="nav-tab" data-view="api" data-icon="api">API access</button>
 </nav>
 <div class="cap" data-icon="recent">Recent chats</div>
@@ -138,11 +137,10 @@
 </div>
 <h3>Model layers</h3><p id="xrKernelLine"></p><div id="layerMatrixGrid"></div>
 <h3>Engine log <small>Wizza HyperCore v2.3 · Native Engine</small></h3><pre id="xrayLogConsole">Waiting for telemetry…</pre></div></section>
-<section class="view-pane" id="view-arch"><div class="page"><h1>Architecture</h1><p>Qwen4-35B-A3B · HyperCore v2.3 Multi-Series NVIDIA Inference Pipeline (10-Pillar Stack)</p><div id="archAutoTuneCard" class="box" hidden></div><div id="archPillarsGrid"></div></div></section>
 <section class="view-pane" id="view-bench"><div class="page">
 <button id="btnRunQuickBench" class="action">Run benchmark</button><h1>Benchmark</h1><p id="benchStatusTag">Test the local engine with two writing prompts and a code task.</p>
 <div id="comparison" hidden>
-<h3>HyperCore v2.0 Architecture Milestones <small>18 Dec 2026 · RTX 4070 SUPER</small></h3>
+<h3>HyperCore v2.0 Benchmarks <small>18 Dec 2026 · RTX 4070 SUPER</small></h3>
 <div class="compare-table"><table><thead><tr><th>Profile</th><th>Decode</th><th>First token</th><th>Avg. suite time</th></tr></thead><tbody id="compareBody"></tbody></table></div>
 <p>5-task multilingual + code suite (256 tokens/task, RTX 4070 SUPER 12 GB + Ryzen 9 7900 Zen4 AVX-512) with identical unmodified target model weights.</p>
 <h3>Real-world task velocity <small>Wizza HyperCore v2.0 · Adaptive Hybrid Auto-Drafter</small></h3>
@@ -177,12 +175,12 @@
 </dialog>
 <dialog id="settings"><div class="dialog-title">Settings<button data-close data-icon="close" title="Close"></button></div>
 <div class="tabs"><button data-tab="gen" class="active">Generation</button><button data-tab="connect">Connection</button></div>
-<div id="gen"><label class="motion-setting">Animate the Wizza logo<input type="checkbox" id="animateLogo"></label><button class="small" id="btnResetSampling">Reset</button><h3>Sampling</h3><p id="samplingInfo"></p>
+<div id="gen"><label class="motion-setting">Animate the Wizza logo<input type="checkbox" id="animateLogo"></label><button class="small" id="btnResetSampling">Reset</button><h3>Sampling</h3><p id="samplingInfo" role="status"></p>
 <label><span class="param">Temperature<output id="valTemp"></output></span><input id="rngTemp" type="range" min="0" max="1.5" step="0.05"></label>
 <label><span class="param">Top P<output id="valTopP"></output></span><input id="rngTopP" type="range" min="0.05" max="1" step="0.05"></label>
 <label><span class="param">Top K<output id="valTopK"></output></span><input id="rngTopK" type="range" min="1" max="64" step="1"></label>
-<div class="sampling-row"><label>Max output tokens<input id="rngMaxTok" type="number" min="1" step="1" placeholder="Until done"></label><label>Seed<input id="cfgSeed" type="number" min="1" step="1" placeholder="Random"></label></div>
-<h3>System prompt</h3><div id="sysPresets"><button class="chip" data-preset="default">Default</button><button class="chip" data-preset="uncensored">Wizza</button><button class="chip" data-preset="coder">Code</button><button class="chip" data-preset="thai">Thai</button><button class="chip" data-preset="json">JSON</button></div>
+<div class="sampling-row"><label>Max output tokens<input id="rngMaxTok" type="number" min="1" step="1" placeholder="Model limit"></label><label>Seed<input id="cfgSeed" type="number" min="1" max="4294967294" step="1" placeholder="Random"></label></div>
+<h3>System prompt</h3><div id="sysPresets"><button class="chip" data-preset="default">Default</button><button class="chip" data-preset="uncensored">Wizza</button><button class="chip" data-preset="coder">Code</button><button class="chip" data-preset="json">JSON</button></div>
 <textarea id="cfgSystemPrompt" placeholder="No additional instructions" rows="3" aria-label="System prompt"></textarea></div>
 <div id="connect" hidden><button class="small" id="btnResetBaseUrl">Use local</button><h3>OpenAI-compatible API</h3>
 <label>Base URL<input type="url" id="cfgBaseUrl"></label><label>Model ID<input id="cfgModel"></label><label>API key<input id="cfgApiKey" type="password" autocomplete="off" placeholder="Optional for local use"></label><p>Settings and chats are saved in this browser. An external endpoint receives the conversation when you send a message.</p></div>

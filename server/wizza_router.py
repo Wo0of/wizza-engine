@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from wizza_dflash_match import find_dflash2
 from wizza_autotune import HardwareProfile, inspect_gguf_spec, probe_hardware
 
 _TOOLS_DIR = Path(__file__).resolve().parents[1] / "tools"
@@ -98,15 +99,40 @@ def _is_auxiliary_gguf(p: Path) -> bool:
     return False
 
 
+def _has_siblings(path: Path) -> bool:
+    return any(p != path and not _is_auxiliary_gguf(p) for p in path.parent.glob("*.gguf"))
+
+
 def _default_pack_dir(wizza_root: Path, root_dir: Path, primary_gguf: Path) -> Path:
-    """Choose a collision-free `pack/` directory for a `qwen4exp` GGUF."""
-    models_root = (wizza_root / "models").resolve()
-    if primary_gguf.parent.resolve() == models_root:
-        safe = re.sub(r"[^a-zA-Z0-9._-]+", "-", primary_gguf.stem).strip("-") or "qwen4"
-        return models_root / f".pack-{safe}"
-    if root_dir.resolve() != models_root and (root_dir / "pack").is_dir():
-        return root_dir / "pack"
+    """Separate quants sharing one folder. Never rebuild another quant's pack."""
+    if primary_gguf.parent.resolve() == (wizza_root / "models").resolve() or _has_siblings(primary_gguf):
+        return primary_gguf.parent / f".pack-{primary_gguf.stem}"
     return primary_gguf.parent / "pack"
+
+
+def _model_key(root: Path, primary: Path) -> str:
+    folder = primary.parent
+    name = primary.stem
+    if folder != root / "models" and not _has_siblings(primary):
+        name = folder.name
+        if folder.is_relative_to(root / "models"):
+            base = root / "models" / folder.relative_to(root / "models").parts[0]
+            name = base.name
+            if folder != base and sum(not _is_auxiliary_gguf(p) for p in base.rglob("*.gguf")) > 1:
+                name = primary.stem
+    return re.sub(r"[^a-z0-9_.-]+", "-", name.lower()).strip(".-") or "custom"
+
+
+def check_model_files(path: Path) -> None:
+    if not path.is_file() or path.suffix.lower() != ".gguf" or _is_auxiliary_gguf(path):
+        raise ValueError("Select the main GGUF or the first file in a split model.")
+    match = _SHARD_RE.search(path.name)
+    if match:
+        total = int(match.group(2))
+        for n in range(1, total + 1):
+            part = path.with_name(f"{path.name[:match.start()]}-{n:05d}-of-{total:05d}.gguf")
+            if not part.is_file():
+                raise ValueError(f"Missing model part {n} of {total}: {part.name}")
 
 
 def _find_shared_qwen4_assets(wizza_root: Path, block_count: int) -> dict[str, Path | None]:
@@ -178,8 +204,8 @@ def _find_aux_assets(folder: Path, primary_gguf: Path, arch: str, wizza_root: Pa
                 break
         if ple_path is not None:
             break
-    # 2. Split shard 2 of a 2-shard qwen4exp model (e.g. SC117 Flash-Next)
-    if ple_path is None and arch == "qwen4exp":
+    # 2. Prefer the matching second shard over an unrelated .ple file. Split shard 2 of a 2-shard qwen4exp model (e.g. SC117 Flash-Next)
+    if arch == "qwen4exp":
         m = _SHARD_RE.search(primary_gguf.name)
         if m and int(m.group(1)) == 1 and int(m.group(2)) == 2:
             sh2 = primary_gguf.parent / f"{primary_gguf.name[:m.start()]}-00002-of-00002.gguf"
@@ -200,20 +226,22 @@ def _find_aux_assets(folder: Path, primary_gguf: Path, arch: str, wizza_root: Pa
         dv_hits = sorted(folder.rglob("draft_vocab.bin")) if folder.is_dir() else []
         if dv_hits:
             draft_vocab = dv_hits[0]
-    else:
-        for pat in ("mtp-*Wizza-Q4*.gguf", "mtp-*q4*.gguf", "mtp-*.gguf"):
-            hits = sorted(folder.rglob(pat))
-            if hits:
-                mtp_path = hits[0]
-                break
-
-    # 4. DFlash2 Q4 pack (`dflash2/*.pack`) or Universal `dflash-*.gguf`
+    # Never pick a loose draft recursively from a different model or quant.
+    # Curated configs supply explicit -md paths independently of discovery.
     dflash2_path: Path | None = None
-    df_hits = sorted(folder.rglob("*.pack")) if folder.is_dir() else []
-    if not df_hits and folder.is_dir():
-        df_hits = sorted(folder.rglob("dflash-*.gguf"))
-    if df_hits:
-        dflash2_path = df_hits[0]
+    if arch == "qwen4exp":
+        hits = sorted(folder.rglob("*.pack")) or sorted(folder.rglob("dflash-*.gguf"))
+        if hits:
+            dflash2_path = hits[0]
+    elif arch == "muse-glimmer":
+        dflash2_path = find_dflash2(primary_gguf, wizza_root)
+    elif not _has_siblings(primary_gguf):
+        df = list(primary_gguf.parent.glob("dflash-*.gguf"))
+        mtp = list(primary_gguf.parent.glob("mtp-*.gguf"))
+        if len(df) == 1:
+            dflash2_path = df[0]
+        if len(mtp) == 1:
+            mtp_path = mtp[0]
 
     # 5. Expert profile
     exp_prof: Path | None = None
@@ -236,25 +264,73 @@ def _match_curated_config(wizza_root: Path, folder: Path, primary_gguf: Path) ->
     cfg_dir = wizza_root / "config"
     if not cfg_dir.is_dir():
         return None
-    target_names = {folder.name.lower(), primary_gguf.name.lower()}
-    # Preferred order when multiple configs point to the same model (e.g. qwen4 focus/turbo/hyper/lossless)
-    for pref in ("focus", "hyper", "flashnext", "mistral5", "muse"):
-        for cp in sorted(cfg_dir.glob("*.json")):
-            if pref in cp.stem.lower():
-                try:
-                    txt = cp.read_text(encoding="utf-8-sig").lower()
-                    if any(n in txt for n in target_names):
-                        return cp
-                except Exception:
-                    pass
-    for cp in sorted(cfg_dir.glob("*.json")):
+    # Match the actual input, never a substring of the model directory.
+    for cp in sorted(cfg_dir.glob("*.json"), key=lambda p: ("focus" not in p.stem, p.name)):
         try:
-            txt = cp.read_text(encoding="utf-8-sig").lower()
-            if any(n in txt for n in target_names):
-                return cp
-        except Exception:
-            pass
+            cfg = json.loads(cp.read_text(encoding="utf-8-sig"))
+            args = cfg.get("args", [])
+            for flag in ("--native", "-m", "--model"):
+                if flag in args:
+                    source = wizza_root / args[args.index(flag) + 1]
+                    if source.resolve() == primary_gguf.resolve():
+                        return cp
+        except (ValueError, IndexError, AttributeError, TypeError, OSError):
+            continue
     return None
+
+
+def describe_model(wizza_root: Path, gp: Path, root_dir: Path, info: GgufInfo) -> DiscoveredModel:
+    aux = _find_aux_assets(root_dir, gp, info.arch, wizza_root=wizza_root)
+    is_hypercore = (info.arch == "qwen4exp") and (info.block_count in (40, 48))
+    backend = "hypercore" if is_hypercore else "universal"
+
+    tot_gib = info.total_gib
+    if aux["ple_path"] is not None and aux["ple_path"].parent == gp.parent:
+        # Already counted if split shard 2, otherwise add `.ple`
+        if not _SHARD_RE.search(aux["ple_path"].name):
+            tot_gib = round(tot_gib + aux["ple_path"].stat().st_size / (1024**3), 2)
+
+    feats: list[str] = []
+    if is_hypercore:
+        feats.append("HyperCore v2.3" if aux["pack_dir"] is not None else "HyperCore v2.3 (Auto-Pack)")
+        if aux["ple_path"]:
+            feats.append("PLE-SSD")
+        if aux["dflash2_path"]:
+            feats.append("DFlash2")
+        if aux["mtp_path"]:
+            feats.append("MTP")
+    else:
+        feats.append("Universal GGUF")
+        if info.expert_count > 0:
+            feats.append(f"MoE-{info.expert_count}E")
+        elif info.arch == "muse-glimmer":
+            feats.append("Dense AutoPack")
+        if aux["dflash2_path"]:
+            feats.append("DFlash-2")
+        if aux["mtp_path"]:
+            feats.append("MTP")
+
+    cur_cfg = None if info.arch == "muse-glimmer" else _match_curated_config(wizza_root, root_dir, gp)
+    title = info.name or root_dir.name
+    return DiscoveredModel(
+        key=_model_key(wizza_root, gp),
+        title=title,
+        root_dir=root_dir,
+        primary_gguf=gp,
+        arch=info.arch,
+        backend=backend,
+        total_gib=tot_gib,
+        block_count=info.block_count,
+        expert_count=info.expert_count,
+        context_length=info.context_length,
+        pack_dir=aux["pack_dir"],
+        ple_path=aux["ple_path"],
+        mtp_path=aux["mtp_path"],
+        dflash2_path=aux["dflash2_path"],
+        expert_profile=aux["expert_profile"],
+        config_file=cur_cfg,
+        features=feats,
+    )
 
 
 def discover_models(wizza_root: Path) -> list[DiscoveredModel]:
@@ -272,10 +348,8 @@ def discover_models(wizza_root: Path) -> list[DiscoveredModel]:
         if entry.is_file() and entry.suffix.lower() == ".gguf" and not _is_auxiliary_gguf(entry):
             ggufs = [entry]
             root_dir = models_dir
-            key = entry.stem.lower()
         elif entry.is_dir():
             root_dir = entry
-            key = entry.name.lower()
             ggufs = [
                 p for p in sorted(entry.rglob("*.gguf"))
                 if not _is_auxiliary_gguf(p) and ".cache" not in p.parts
@@ -288,64 +362,11 @@ def discover_models(wizza_root: Path) -> list[DiscoveredModel]:
             if rp in seen_ggufs:
                 continue
             info = inspect_gguf(gp)
-            if info.is_ple_only:
+            if info.is_ple_only or info.arch in ("dflash", "dflash2"):
                 continue
             seen_ggufs.add(rp)
 
-            aux = _find_aux_assets(root_dir, gp, info.arch, wizza_root=wizza_root)
-            is_hypercore = (info.arch == "qwen4exp") and (info.block_count in (40, 48))
-            backend = "hypercore" if is_hypercore else "universal"
-
-            tot_gib = info.total_gib
-            if aux["ple_path"] is not None and aux["ple_path"].parent == gp.parent:
-                # Already counted if split shard 2, otherwise add `.ple`
-                if not _SHARD_RE.search(aux["ple_path"].name):
-                    tot_gib = round(tot_gib + aux["ple_path"].stat().st_size / (1024**3), 2)
-
-            feats: list[str] = []
-            if is_hypercore:
-                feats.append("HyperCore v2.3" if aux["pack_dir"] is not None else "HyperCore v2.3 (Auto-Pack)")
-                if aux["ple_path"]:
-                    feats.append("PLE-SSD")
-                if aux["dflash2_path"]:
-                    feats.append("DFlash2 Q8_0")
-                if aux["mtp_path"]:
-                    feats.append("MTP")
-            else:
-                feats.append("Universal GGUF")
-                if info.expert_count > 0:
-                    feats.append(f"MoE-{info.expert_count}E")
-                if aux["dflash2_path"]:
-                    feats.append("DFlash-2")
-                if aux["mtp_path"]:
-                    feats.append("MTP")
-
-            cur_cfg = _match_curated_config(wizza_root, root_dir, gp)
-            title = info.name or root_dir.name
-            found.append(
-                DiscoveredModel(
-                    key=key,
-                    title=title,
-                    root_dir=root_dir,
-                    primary_gguf=gp,
-                    arch=info.arch,
-                    backend=backend,
-                    total_gib=tot_gib,
-                    block_count=info.block_count,
-                    expert_count=info.expert_count,
-                    context_length=info.context_length,
-                    pack_dir=aux["pack_dir"],
-                    ple_path=aux["ple_path"],
-                    mtp_path=aux["mtp_path"],
-                    dflash2_path=aux["dflash2_path"],
-                    expert_profile=aux["expert_profile"],
-                    config_file=cur_cfg,
-                    features=feats,
-                )
-            )
-            # Only register the primary model per folder unless multiple distinct standalone GGUFs exist
-            if entry.is_dir():
-                break
+            found.append(describe_model(wizza_root, gp, root_dir, info))
 
     return found
 
@@ -355,6 +376,39 @@ def _rel_str(p: Path, root: Path) -> str:
         return str(p.resolve().relative_to(root.resolve())).replace("\\", "/")
     except ValueError:
         return str(p.resolve())
+
+
+def _muse_primary(root: Path, hw: HardwareProfile) -> Path:
+    """Prefer an explicit launcher choice, then a resident Muse, then the smallest spill."""
+    try:
+        choice = json.loads((root / "cache/launcher/selection.json").read_bytes())
+        selected = (root / choice["model"]).resolve()
+    except (KeyError, OSError, ValueError, TypeError):
+        selected = None
+    candidates = []
+    library = root / "models"
+    files = sorted(library.rglob("*.gguf"))
+    if selected and selected.suffix.lower() == ".gguf" and selected.is_file():
+        files.insert(0, selected)
+    for path in files:
+        shard = _SHARD_RE.search(path.name)
+        if ".cache" in path.parts or (shard and int(shard.group(1)) != 1):
+            continue
+        try:
+            spec = inspect_gguf_spec(path)
+            if spec.arch != "muse-glimmer" or spec.is_dflash_draft or spec.is_moe or spec.is_ple_only:
+                continue
+            check_model_files(path)
+        except (OSError, TypeError, ValueError, RuntimeError):
+            continue
+        if path.resolve() == selected:
+            return path
+        candidates.append((spec.total_gib, path))
+    if not candidates:
+        raise FileNotFoundError("No complete Muse Glimmer GGUF found in models/.")
+    free = max((g.vram_free_gib for g in hw.gpus), default=0)
+    fits = [item for item in candidates if item[0] <= free]
+    return min(fits or candidates, key=lambda x: (-x[0] if fits else x[0], str(x[1])))[1]
 
 
 def build_auto_config(
@@ -372,6 +426,11 @@ def build_auto_config(
     t_str = str(target).strip().strip('"').strip("'")
     low = t_str.lower()
 
+    if low in ("muse", "muse15", "glimmer", "muse-glimmer"):
+        hw = hw or probe_hardware(wizza_root)
+        t_str = str(_muse_primary(wizza_root, hw))
+        low = t_str.lower()
+
     # 1. Known preset shortcuts -> curated configs in `config/`
     preset_map = {
         "focus": wizza_root / "config" / "wizza-qwen4-focus.json",
@@ -385,14 +444,12 @@ def build_auto_config(
         "mistral5": wizza_root / "config" / "wizza-mistral5-nano.json",
         "mistral": wizza_root / "config" / "wizza-mistral5-nano.json",
         "nemo": wizza_root / "config" / "wizza-mistral5-nano.json",
-        "muse": wizza_root / "config" / "wizza-muse-glimmer-30b.json",
-        "glimmer": wizza_root / "config" / "wizza-muse-glimmer-30b.json",
-        "muse-glimmer": wizza_root / "config" / "wizza-muse-glimmer-30b.json",
-        "muse15": wizza_root / "config" / "wizza-muse-glimmer-30b.json",
     }
     if low in preset_map and preset_map[low].is_file():
         cp = preset_map[low]
         cfg = json.loads(cp.read_text(encoding="utf-8-sig"))
+        if not auto_pack and cfg.get("engine_kind") == "llamacpp":
+            cfg["dense_autopack"] = False
         backend = "Universal GGUF (wizza-gguf.exe)" if cfg.get("engine_kind") == "llamacpp" else "HyperCore CUDA (wizza-engine.exe)"
         return cfg, cp, f"Curated preset '{cp.stem}' -> {backend}"
 
@@ -406,11 +463,15 @@ def build_auto_config(
 
     if p_cand.is_file() and p_cand.suffix.lower() == ".json":
         cfg = json.loads(p_cand.read_text(encoding="utf-8-sig"))
+        if cfg.get("model_selector") == "muse-glimmer":
+            return build_auto_config("muse", wizza_root, mode=mode, hw=hw, auto_pack=auto_pack)
+        if not auto_pack and cfg.get("engine_kind") == "llamacpp":
+            cfg["dense_autopack"] = False
         backend = "Universal GGUF (wizza-gguf.exe)" if cfg.get("engine_kind") == "llamacpp" else "HyperCore CUDA (wizza-engine.exe)"
         return cfg, p_cand, f"Config '{p_cand.name}' -> {backend}"
 
     # 3. Match against auto-discovered models by folder key / partial name
-    discovered = discover_models(wizza_root)
+    discovered = discover_models(wizza_root) if not p_cand.exists() else []
     chosen: DiscoveredModel | None = None
     if not p_cand.exists():
         for dm in discovered:
@@ -425,36 +486,28 @@ def build_auto_config(
             ggufs = [g for g in sorted(p_cand.rglob("*.gguf")) if not _is_auxiliary_gguf(g) and ".cache" not in g.parts]
             if not ggufs:
                 raise FileNotFoundError(f"No primary .gguf found inside directory: {p_cand}")
-            gp = ggufs[0]
+            gp = next((p for p in ggufs if not inspect_gguf_spec(p).is_dflash_draft), None)
+            if gp is None:
+                raise FileNotFoundError("No target GGUF in " + str(p_cand))
             root_dir = p_cand
         else:
             gp = p_cand
             root_dir = p_cand.parent
         info = inspect_gguf(gp)
-        aux = _find_aux_assets(root_dir, gp, info.arch, wizza_root=wizza_root)
-        is_hc = (info.arch == "qwen4exp") and (info.block_count in (40, 48))
-        chosen = DiscoveredModel(
-            key=re.sub(r"[^a-z0-9_-]+", "-", (gp.stem if root_dir.resolve() == (wizza_root / "models").resolve() else root_dir.name).lower()).strip("-") or "custom",
-            title=info.name or gp.stem,
-            root_dir=root_dir,
-            primary_gguf=gp,
-            arch=info.arch,
-            backend="hypercore" if is_hc else "universal",
-            total_gib=info.total_gib,
-            block_count=info.block_count,
-            expert_count=info.expert_count,
-            context_length=info.context_length,
-            pack_dir=aux["pack_dir"],
-            ple_path=aux["ple_path"],
-            mtp_path=aux["mtp_path"],
-            dflash2_path=aux["dflash2_path"],
-            expert_profile=aux["expert_profile"],
-            config_file=_match_curated_config(wizza_root, root_dir, gp),
-        )
+        if info.arch in ("dflash", "dflash2"):
+            raise ValueError("Select the target GGUF. Wizza will find its draft.")
+        chosen = describe_model(wizza_root, gp, root_dir, info)
 
-    # Prefer curated config if one exists for a discovered folder and user didn't pass a bare external .gguf
-    if chosen.config_file is not None and chosen.config_file.is_file() and not (p_cand.is_file() and p_cand.suffix.lower() == ".gguf"):
+    check_model_files(chosen.primary_gguf)
+    # Preserve exact curated dense pairs even when passed a bare GGUF.
+    if chosen.config_file is not None and chosen.config_file.is_file() and (not p_cand.is_file() or (chosen.backend == "universal" and not chosen.expert_count)):
+        if chosen.config_file.name == "wizza-qwen4-focus.json" and mode in ("focus", "turbo", "hyper", "lossless"):
+            requested = chosen.config_file.with_name(f"wizza-qwen4-{mode}.json")
+            if requested.is_file():
+                chosen.config_file = requested
         cfg = json.loads(chosen.config_file.read_text(encoding="utf-8-sig"))
+        if not auto_pack and cfg.get("engine_kind") == "llamacpp":
+            cfg["dense_autopack"] = False
         backend = "Universal GGUF (wizza-gguf.exe)" if cfg.get("engine_kind") == "llamacpp" else "HyperCore CUDA (wizza-engine.exe)"
         return cfg, chosen.config_file, f"Auto-matched '{chosen.config_file.name}' -> {backend}"
 
@@ -652,6 +705,16 @@ def build_auto_config(
     # Full-GPU / Multi-GPU / MoE-Cache-Spill / Dense-Surgical-Repack-Spill / Dense-AutoFit allocation!
     phys_t = max(4, hw.logical_cores // 2) if hw.logical_cores >= 8 else max(2, hw.logical_cores)
     ctx = min(32768, chosen.context_length or 32768)
+    muse_context = None
+    default_kv = "q8_0"
+    if chosen.arch == "muse-glimmer":
+        # Match the named shortcut even when the menu caches an untuned recipe.
+        default_kv = "f16"
+        preset = wizza_root / "config" / "wizza-muse-glimmer-30b.json"
+        if preset.is_file():
+            muse_context = json.loads(preset.read_text(encoding="utf-8-sig")).get("muse_context")
+            if muse_context is not None:
+                ctx = int(muse_context)
 
     u_args: list[str] = [
         "-m", _rel_str(chosen.primary_gguf, wizza_root),
@@ -662,8 +725,8 @@ def build_auto_config(
         "-b", "2048",
         "-ub", "512",
         "-fa", "on",
-        "-ctk", "q8_0",
-        "-ctv", "q8_0",
+        "-ctk", default_kv,
+        "-ctv", default_kv,
         "-t", str(phys_t),
         "-tb", str(phys_t),
         "--poll", "0",
@@ -672,7 +735,18 @@ def build_auto_config(
 
     drafter_lbl = "Universal GGUF · CUDA FlashAttn"
     # Auto-wire DFlash-2 `.gguf` assistant (block-diffusion speculative decoding) if present in the folder
-    if chosen.dflash2_path is not None and chosen.dflash2_path.is_file() and chosen.dflash2_path.suffix.lower() == ".gguf":
+    if chosen.arch == "muse-glimmer":
+        if chosen.dflash2_path is None:
+            free = max((g.vram_free_gib for g in hw.gpus), default=0)
+            chosen.dflash2_path = find_dflash2(chosen.primary_gguf, wizza_root, available_gib=free)
+        if chosen.dflash2_path:
+            draft = inspect_gguf_spec(chosen.dflash2_path)
+            u_args.extend(["-md", _rel_str(chosen.dflash2_path, wizza_root), "-ngld", "99",
+                           "--spec-type", "draft-dflash2", "--spec-draft-sampling", "probabilistic",
+                           "--spec-draft-n-max", str(draft.draft_block_size - 1),
+                           "--spec-draft-n-ubatch", str(draft.draft_block_size)])
+            drafter_lbl = "Muse Glimmer · DFlash-2"
+    elif chosen.dflash2_path is not None and chosen.dflash2_path.is_file() and chosen.dflash2_path.suffix.lower() == ".gguf":
         u_args.extend([
             "-md", _rel_str(chosen.dflash2_path, wizza_root),
             "-ngld", "99",
@@ -685,7 +759,7 @@ def build_auto_config(
             "--spec-ngram-mod-n-min", "4",
             "--spec-ngram-mod-n-max", "12",
         ])
-        drafter_lbl = "DFlash-2 Q4_0 + N-Gram + CUDA FlashAttn"
+        drafter_lbl = "DFlash-2 + N-Gram + CUDA FlashAttn"
     elif chosen.mtp_path is not None and chosen.mtp_path.is_file() and chosen.mtp_path.suffix.lower() == ".gguf":
         u_args.extend([
             "-md", _rel_str(chosen.mtp_path, wizza_root),
@@ -713,7 +787,7 @@ def build_auto_config(
     nemo_tmpl = wizza_root / "config" / "mistralai-NemoChonk.jinja"
     if chosen.arch == "nemochonk" and nemo_tmpl.is_file():
         u_args.extend(["--chat-template-file", _rel_str(nemo_tmpl, wizza_root), "--reasoning-format", "deepseek"])
-    else:
+    elif chosen.arch != "muse-glimmer":
         u_args.extend(["--reasoning-format", "auto"])
     u_args.append("--no-ui")
 
@@ -740,6 +814,16 @@ def build_auto_config(
         "api_monitor": True,
         "env": {},
         "args": u_args,
+        "dense_autopack": bool(auto_pack and chosen.arch == "muse-glimmer"),
     }
+    if chosen.arch == "muse-glimmer":
+        if muse_context is not None:
+            cfg["muse_context"] = muse_context
+        cfg.update(direct_answer_prefill=True, engine_brand=f"WIZZA ENGINE — {chosen.title}")
+        cfg["aliases"].extend(["muse", "muse-glimmer", "glimmer", chosen.primary_gguf.stem,
+                               f"meta-models/{chosen.title}"])
+        if "uncensored" in chosen.primary_gguf.stem.casefold():
+            cfg["aliases"].extend([f"wizza/{chosen.key}-uncensored",
+                                   f"AtomicChat/{chosen.title}-Uncensored-GGUF"])
     pseudo = wizza_root / "config" / f"wizza-auto-{chosen.key}.json"
     return cfg, pseudo, f"Auto-Routed '{chosen.title}' (arch={chosen.arch}, {chosen.total_gib:.1f} GiB) -> Universal GGUF (wizza-gguf.exe)"

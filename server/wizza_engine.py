@@ -24,8 +24,10 @@ from pathlib import Path
 from typing import Any, Iterator
 
 if __package__:
+    from .wizza_console import MuseBoot, dense_label, draft_label
     from .wizza_phases import CodeRows, PhaseMeter, draft_keys
 else:
+    from wizza_console import MuseBoot, dense_label, draft_label
     from wizza_phases import CodeRows, PhaseMeter, draft_keys
 
 
@@ -1226,6 +1228,11 @@ class WizzaLlamaCppBridge:
         self._last_draft_offered = 0
         self._last_draft_accept_pct = 0.0
         self._has_mtp = any(a in ("-md", "--model-draft", "--spec-draft-model") for a in self.args)
+        self._muse = cfg.get("family") == "muse-glimmer"
+        self._active_ctx = self.max_context
+        if (cfg.get("muse_elastic_kv") and not cfg.get("muse_context") and self.max_context >= 8192
+                and self._arg_int("-c", 0) == self.max_context and self._arg_int("-np", 0) == 1):
+            self._active_ctx = self.max_context // 2
         self._gen_id = 0
         self._live: dict[str, Any] = {
             "state": "loading",
@@ -1273,13 +1280,16 @@ class WizzaLlamaCppBridge:
         assert self.proc is not None and self.proc.stdout is not None
         t0 = time.monotonic()
         said: set[str] = set()
+        boot = MuseBoot(self.cfg, self._active_ctx) if self._muse else None
+        if boot:
+            boot.emit(1)
         host_exp_mib = 0
         cpu_share_pct = 0
         lm_mode = "none"
         threads_n = self._arg_int("-t", 12)
 
         def say_once(key: str, msg: str) -> None:
-            if key not in said:
+            if not boot and key not in said:
                 said.add(key)
                 print(msg, flush=True)
 
@@ -1302,6 +1312,8 @@ class WizzaLlamaCppBridge:
                 except Exception:
                     pass
 
+            if boot and boot.next_step <= 6:
+                boot.observe(line, time.monotonic() - t0)
             m_he = re_host_exp.search(line)
             if m_he:
                 host_exp_mib = int(m_he.group(1))
@@ -1338,12 +1350,12 @@ class WizzaLlamaCppBridge:
             if "common_speculative_impl_draft_dflash: adding speculative" in line:
                 say_once(
                     "dflash",
-                    "[wizza] boot 2/4  DFlash-2 drafter ready: GPU Q4_0 block-diffusion (n-max="
+                    "[wizza] boot 2/4  DFlash-2 drafter ready: GPU block-diffusion (n-max="
                     + str(self._arg_int("--spec-draft-n-max", 3))
-                    + ", N-Gram hybrid)",
+                    + (", N-Gram hybrid)" if any("ngram-mod" in x for x in self.args) else ")"),
                 )
                 with self._state_lock:
-                    self._recent_logs.append("Wizza · GGUF  DFlash-2 Q4_0 drafter loaded on GPU")
+                    self._recent_logs.append("Wizza · GGUF  DFlash-2 drafter loaded on GPU")
                 continue
 
             m_th = re_thr.search(line)
@@ -1356,9 +1368,9 @@ class WizzaLlamaCppBridge:
                         kv_t = self.args[idx + 1].upper()
                 kv_mib_txt = f" ({self._kv_mib} MiB)" if self._kv_mib else ""
                 repack_txt = " + AVX-512 CPU_REPACK" if "--no-host" in self.args else ""
-                msg = f"[wizza] boot 3/4  CUDA FlashAttn + {kv_t} K/V ready: {self.max_context:,} ctx{kv_mib_txt}{repack_txt} ({threads_n} CPU threads)"
+                msg = f"[wizza] boot 3/4  CUDA FlashAttn + {kv_t} K/V ready: {self._active_ctx:,} ctx{kv_mib_txt}{repack_txt} ({threads_n} CPU threads)"
                 with self._state_lock:
-                    self._recent_logs.append(f"Wizza · GGUF  FlashAttn + {kv_t} K/V ({self.max_context:,} ctx)")
+                    self._recent_logs.append(f"Wizza · GGUF  FlashAttn + {kv_t} K/V ({self._active_ctx:,} ctx)")
                 say_once("kv", msg)
                 continue
 
@@ -1366,7 +1378,8 @@ class WizzaLlamaCppBridge:
                 dt = time.monotonic() - t0
                 msg = f"[wizza] boot 4/4  model ready: Universal GGUF online on internal loopback (boot {dt:.1f} s)"
                 with self._state_lock:
-                    self._recent_logs.append(f"Wizza · GGUF  Universal GGUF ready ({dt:.1f} s)")
+                    name = dense_label(self.cfg) if self._muse else "Universal GGUF"
+                    self._recent_logs.append(f"Wizza · GGUF  {name} ready ({dt:.1f} s)")
                 say_once("ready", msg)
                 continue
 
@@ -1391,7 +1404,103 @@ class WizzaLlamaCppBridge:
                     self._recent_logs.append(f"Wizza · GGUF  ERROR: {line[:150]}")
                 print(f"[wizza-gguf] ERROR: {line[:180]}", flush=True)
 
+    def _ensure_muse_context(self, body: bytes, max_new: int) -> None:
+        """Called under _gen_lock. Grow once, before dispatch, never clip the user's request."""
+        if self._active_ctx >= self.max_context:
+            return
+        if max_new < self._active_ctx:
+            try:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{self.internal_port}/v1/chat/completions/input_tokens",
+                    data=body, headers={"Content-Type": "application/json"})
+                with self._opener.open(req, timeout=10) as r:
+                    n = json.load(r)["input_tokens"]
+                # Keep space for the speculative block and template boundary.
+                if type(n) is int and 0 < n <= self._active_ctx - max_new - max(32, self._arg_int("--spec-draft-n-ubatch", 0) + 1):
+                    return
+            except (OSError, KeyError, TypeError, ValueError):
+                pass  # Older tokenizers must never lead to silent truncation.
+        previous = self._active_ctx
+        print(f"[wizza] KV      Growing Muse KV from {previous} to {self.max_context}. Rebuilding prompt cache.", flush=True)
+        self.stop()
+        if self._log_thr is not None:
+            self._log_thr.join(timeout=2)
+        self._active_ctx = self.max_context
+        try:
+            self._start_once(300)
+        except Exception as exc:
+            self.stop()
+            if self._log_thr is not None:
+                self._log_thr.join(timeout=2)
+            self._active_ctx = previous
+            self._start_once(300)
+            self.loaded = True
+            raise EngineError("Cannot expand Muse KV. Previous capacity restored, request was not truncated.") from exc
+        self.loaded = True
+
+    def _muse_probe_baseline(self, pf: float, tg: float) -> bool:
+        """Compare only like-for-like starts. A cold device has no speed expectation."""
+        profile = self.cfg.get("muse_probe_profile")
+        if not profile or min(pf, tg) <= 0:
+            return False
+        path = Path(profile)
+        try:
+            samples = json.loads(path.read_bytes())
+            if not isinstance(samples, list):
+                return False
+            samples = [(float(p), float(t)) for p, t in samples[-7:] if p > 0 and t > 0]
+        except (OSError, TypeError, ValueError, OverflowError):
+            samples = []
+        if samples and pf < statistics.median(p for p, t in samples) / 2 and tg < statistics.median(t for p, t in samples) / 2:
+            return True
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(f".{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(samples[-6:] + [(pf, tg)]), encoding="utf-8")
+            tmp.replace(path)
+        except OSError:
+            pass
+        return False
+
+    def _muse_probe_slow(self) -> bool:
+        """Check prefill AND decode. Ignore unavailable metrics, timeouts and cold graphs."""
+        body = json.dumps(dict(prompt="A short test. " * 32, n_predict=12, temperature=0,
+                               seed=42, ignore_eos=True, stream=False, cache_prompt=False)).encode()
+        for trial in range(2):
+            try:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{self.internal_port}/completion", data=body,
+                    headers={"Content-Type": "application/json"})
+                with self._opener.open(req, timeout=12) as r:
+                    t = json.load(r)["timings"]
+                pf, tg = float(t["prompt_per_second"]), float(t["predicted_per_second"])
+                print(f"[wizza] AUTOTUNE  Startup probe {trial+1} · Prefill {pf:.1f} tok/s  |  Decode {tg:.1f} tok/s", flush=True)
+                if not self._muse_probe_baseline(pf, tg):
+                    return False
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                print(f"[wizza] WARN: Muse startup probe unavailable ({type(exc).__name__})", flush=True)
+                return False
+        return True
+
     def start(self, ready_timeout_s: float = 300.0) -> None:
+        deadline = time.monotonic() + max(30.0, ready_timeout_s)
+        for attempt in range(2):
+            self._start_once(max(0.0, deadline - time.monotonic()))
+            if not self.cfg.get("muse_start_probe") or not self._muse_probe_slow():
+                break
+            if attempt or deadline - time.monotonic() < 30:
+                print("[wizza] WARN: Muse is still slow. Check VRAM pressure and competing GPU workloads.", flush=True)
+                break
+            print("[wizza] WARN: Muse startup unusually slow twice. Reloading this worker once.", flush=True)
+            self.stop()
+            if self._log_thr is not None:
+                self._log_thr.join(timeout=2)
+            time.sleep(1)
+        self.loaded = True
+        with self._state_lock:
+            self._live.update(state="idle", phase=None)
+
+    def _start_once(self, ready_timeout_s: float) -> None:
         if not self.exe.is_file():
             raise EngineError(f"Engine binary not found: {self.exe}")
         self.internal_port = self._pick_free_port()
@@ -1410,27 +1519,30 @@ class WizzaLlamaCppBridge:
             env["PATH"] = os.pathsep.join(extra_paths) + os.pathsep + env.get("PATH", "")
 
         resolved_args = self._resolve_args()
+        if self._active_ctx < self.max_context:
+            resolved_args[resolved_args.index("-c") + 1] = str(self._active_ctx)
         cmd = [
             str(self.exe),
             "--host", "127.0.0.1",
             "--port", str(self.internal_port),
             *resolved_args,
         ]
-        print(f"[wizza-gguf] Launching Universal GGUF runtime ({self.exe.name}, {len(resolved_args)} precision args)", flush=True)
-        kv_lbl = resolved_args[resolved_args.index("-ctk") + 1].upper() if ("-ctk" in resolved_args and resolved_args.index("-ctk") + 1 < len(resolved_args)) else "Q8_0"
-        has_md = ("-md" in resolved_args) or ("--model-draft" in resolved_args)
-        ngl_v = resolved_args[resolved_args.index("-ngl") + 1] if ("-ngl" in resolved_args and resolved_args.index("-ngl") + 1 < len(resolved_args)) else "99"
-        if "--moe-cache-fit" in resolved_args or "--moe-cache-mib" in resolved_args:
-            b1_msg = "[wizza] boot 1/4  sizing In-Graph GPU MoE cache & loading weights into VRAM ..."
-        elif "--no-host" in resolved_args:
-            b1_msg = f"[wizza] boot 1/4  loading Surgical GPU layers, {kv_lbl} KV & AVX-512 CPU_REPACK ..."
-        elif ngl_v == "auto":
-            b1_msg = f"[wizza] boot 1/4  auto-fitting max GPU layers & {kv_lbl} KV into VRAM (Zero-OOM) ..."
-        elif has_md:
-            b1_msg = f"[wizza] boot 1/4  loading 100% Full-GPU layers, {kv_lbl} KV & speculative drafter into VRAM ..."
-        else:
-            b1_msg = f"[wizza] boot 1/4  loading 100% Full-GPU layers & {kv_lbl} KV into VRAM ..."
-        print(b1_msg, flush=True)
+        if not self._muse:
+            print(f"[wizza-gguf] Launching Universal GGUF runtime ({self.exe.name}, {len(resolved_args)} precision args)", flush=True)
+            kv_lbl = resolved_args[resolved_args.index("-ctk") + 1].upper() if ("-ctk" in resolved_args and resolved_args.index("-ctk") + 1 < len(resolved_args)) else "Q8_0"
+            has_md = ("-md" in resolved_args) or ("--model-draft" in resolved_args)
+            ngl_v = resolved_args[resolved_args.index("-ngl") + 1] if ("-ngl" in resolved_args and resolved_args.index("-ngl") + 1 < len(resolved_args)) else "99"
+            if "--moe-cache-fit" in resolved_args or "--moe-cache-mib" in resolved_args:
+                b1_msg = "[wizza] boot 1/4  sizing In-Graph GPU MoE cache & loading weights into VRAM ..."
+            elif "--no-host" in resolved_args:
+                b1_msg = f"[wizza] boot 1/4  loading Surgical GPU layers, {kv_lbl} KV & AVX-512 CPU_REPACK ..."
+            elif ngl_v == "auto":
+                b1_msg = f"[wizza] boot 1/4  auto-fitting max GPU layers & {kv_lbl} KV into VRAM (Zero-OOM) ..."
+            elif has_md:
+                b1_msg = f"[wizza] boot 1/4  loading 100% Full-GPU layers, {kv_lbl} KV & speculative drafter into VRAM ..."
+            else:
+                b1_msg = f"[wizza] boot 1/4  loading 100% Full-GPU layers & {kv_lbl} KV into VRAM ..."
+            print(b1_msg, flush=True)
         creation = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
         self.proc = subprocess.Popen(
             cmd,
@@ -1451,10 +1563,16 @@ class WizzaLlamaCppBridge:
             try:
                 with self._opener.open(health_url, timeout=2.0) as resp:
                     if resp.status == 200:
-                        self.loaded = True
-                        with self._state_lock:
-                            self._live.update(state="idle", phase=None)
+                        if self._muse and self.cfg.get("muse_context"):
+                            url = f"http://127.0.0.1:{self.internal_port}/props"
+                            with self._opener.open(url, timeout=5) as props:
+                                actual = json.load(props).get("default_generation_settings", {}).get("n_ctx")
+                            if actual != self._active_ctx:
+                                raise EngineError(f"Muse requested {self._active_ctx} tokens, worker reported {actual}")
                         return
+            except EngineError:
+                self.stop()
+                raise
             except Exception:
                 pass
             time.sleep(0.5)
@@ -1496,7 +1614,7 @@ class WizzaLlamaCppBridge:
             tot_cache_mib = self._moe_cache_mib + self._moe_compute_cache_mib
             cache_gib = round(tot_cache_mib / 1024.0, 2) if tot_cache_mib > 0 else 0.0
             kv_gib = round(self._kv_mib / 1024.0, 2) if self._kv_mib > 0 else 0.22
-            return {
+            result = {
                 "requests_total": self._requests_total,
                 "last_decode_tok_s": self._last_decode_tps,
                 "median_decode_tok_s": med,
@@ -1509,7 +1627,7 @@ class WizzaLlamaCppBridge:
                 "last_draft_accepted": self._last_draft_accepted,
                 "last_draft_offered": self._last_draft_offered,
                 "last_draft_accept_pct": self._last_draft_accept_pct,
-                "kv_cells_active": self.max_context,
+                "kv_cells_active": self._active_ctx,
                 "kv_cells_max": self.max_context,
                 "kv_gib": kv_gib,
                 "kv_max_gib": kv_gib,
@@ -1525,6 +1643,11 @@ class WizzaLlamaCppBridge:
                 "recent_requests": list(self._recent_requests),
                 "recent_logs": list(self._recent_logs),
             }
+            if self._muse:
+                result.update(expert_slots_total=0, expert_slots_active=0, expert_cache_gib=0.0,
+                              mtp_format="", mtp_vram_mib=0, mtp_draft_vocab=0, mtp_head_mib=0.0,
+                              prompt_kernels_line=dense_label(self.cfg), drafter=draft_label(self.cfg))
+            return result
 
     def chat_stream(
         self,
@@ -1601,7 +1724,7 @@ class WizzaLlamaCppBridge:
                 if (
                     self.cfg.get("direct_answer_prefill") is True
                     and not tools and norm_msgs and norm_msgs[-1].get("role") == "user"
-                    # On this IQ2_S preset the prefix caused prompt echo in Thai.
+                    # The assistant prefix can echo the prompt in Thai.
                     # Use only for plain English/ASCII text, never tool transcripts.
                     and all(
                         m.get("role") in ("system", "developer", "user", "assistant")
@@ -1617,15 +1740,16 @@ class WizzaLlamaCppBridge:
             if disable_think:
                 payload["reasoning_budget"] = 0
 
-        url = f"http://127.0.0.1:{self.internal_port}/v1/chat/completions"
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-
+        if self._muse:
+            # Internal SSE progress keeps long prefills visible and the connection active.
+            payload["return_progress"] = True
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         with self._gen_lock:
+            t_start = time.perf_counter()
+            self._ensure_muse_context(body, payload["max_tokens"])
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{self.internal_port}/v1/chat/completions",
+                data=body, headers={"Content-Type": "application/json"}, method="POST")
             self._gen_id += 1
             gid = self._gen_id
             if "temperature" in payload and payload["temperature"] is not None:
@@ -1639,13 +1763,12 @@ class WizzaLlamaCppBridge:
                     samp_parts.append(f"top_p={float(payload['top_p']):g}")
                 if payload.get("top_k") is not None:
                     samp_parts.append(f"top_k={int(payload['top_k'])}")
-            draft_lbl = str(self.cfg.get("drafter_label") or "In-Graph MoE Cache + N-Gram")
+            draft_lbl = draft_label(self.cfg) if self._muse else str(self.cfg.get("drafter_label") or "In-Graph MoE Cache + N-Gram")
             print(
                 f"[wizza] {time.strftime('%H:%M:%S')}  REQ     msgs={len(norm_msgs)}  max_new={payload['max_tokens']}  "
                 f"{' '.join(samp_parts)}  drafter={draft_lbl}",
                 flush=True,
             )
-            t_start = time.perf_counter()
             t_first: float | None = None
             gen_cnt = 0
             reasoning_cnt = 0
@@ -1670,6 +1793,9 @@ class WizzaLlamaCppBridge:
                     generated=0,
                     elapsed_s=0.0,
                     tok_s=None,
+                    max_tokens=payload["max_tokens"],
+                    prompt_total=0, prompt_tokens=0, prompt_read=0, reused=0,
+                    prefill_tok_s_mean=0.0,
                 )
 
             try:
@@ -1688,6 +1814,20 @@ class WizzaLlamaCppBridge:
                         except Exception:
                             continue
 
+                        progress = obj.get("prompt_progress")
+                        if self._muse and isinstance(progress, dict):
+                            prompt_tok = int(progress.get("total") or 0)
+                            done = int(progress.get("processed") or 0)
+                            cached_tok = int(progress.get("cache") or 0)
+                            ms = float(progress.get("time_ms") or 0)
+                            rate = max(0, done - cached_tok) * 1000 / ms if ms > 0 else 0.0
+                            with self._state_lock:
+                                self._live.update(prompt_total=prompt_tok, prompt_tokens=prompt_tok,
+                                                  prompt_read=done, reused=cached_tok,
+                                                  elapsed_s=round(time.perf_counter() - t_start, 2),
+                                                  prefill_tok_s_mean=round(rate, 1))
+                            # Progress frames have no generated token. Do not forward role-only deltas.
+                            continue
                         if isinstance(obj.get("usage"), dict):
                             u = obj["usage"]
                             prompt_tok = int(u.get("prompt_tokens") or prompt_tok)
