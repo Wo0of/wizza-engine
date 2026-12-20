@@ -256,6 +256,11 @@
   function isOllama(base) {
     return /^http:\/\/(localhost|127\.0\.0\.1):11434\/v1$/i.test(normalizeBaseUrl(base));
   }
+  function localModelTitle(id) {
+    if (id===WIZZA_ID) return "Qwen4 35B A3B";
+    if (id==="wizza/qwen38-flashnext-iq2-xs") return "Qwen3.8 Flash Next";
+    return id;
+  }
   function providerName(base) {
     return isLocalWizzaBase(base) ? "Wizza" : isOllama(base) ? "Ollama" : "External";
   }
@@ -366,7 +371,7 @@
       const query=filter.value.trim().toLowerCase(), current=normalizeBaseUrl(state.settings.baseUrl);
       const local=isLocalWizzaBase(current);
       const id=state.telemetry?.model || WIZZA_ID;
-      available=[{id,base:DEFAULT_LOCAL_BASE,title:id===WIZZA_ID?"Qwen4 35B A3B":id,meta:"Wizza · Native engine"},...listed];
+      available=[{id,base:DEFAULT_LOCAL_BASE,title:localModelTitle(id),meta:"Wizza · Native engine"},...listed];
       if(!local && state.settings.model && !available.some(x=>x.id===state.settings.model && x.base===current)){
         available.push({id:state.settings.model,title:state.settings.model,base:current,meta:providerName(current)+" · Configured"});
       }
@@ -1202,6 +1207,18 @@
     $("phasePill").dataset.mode = active ? "active" : idle ? "idle" : "";
     set("modelQueue", live.state ? num(live.queued)+" queued" + (active ? "  ·  "+sec(live.elapsed_s) : "") : "");
     const ref = active ? live : idle && recent && recent.gen === live.gen ? recent : null;
+    const panel = $("phaseReadout");
+    panel.hidden = !ref || ref.thinking_tokens == null;
+    panel.dataset.active = writing ? live.phase : "";
+    const rate = n => n == null ? "–" : fmt(n)+" tok/s";
+    set("thinkingRate", rate(ref?.thinking_tok_s));
+    set("answerRate", rate(ref?.answer_tok_s));
+    const tokenLabel = n => num(n)+" token"+(n===1 ? "" : "s");
+    set("thinkingCount", ref?.thinking_tokens ? tokenLabel(ref.thinking_tokens) :
+        active && live.phase==="thinking" ? "Starting" : "No thinking");
+    set("answerCount", ref?.answer_tokens ? tokenLabel(ref.answer_tokens) : active ? "Waiting" : "No answer");
+    set("answerDelay", sec(ref?.first_answer_s));
+    set("answerHint", ref?.first_answer_s != null ? "From request start" : active ? "Pending" : "Not reached");
     const input = ref?.prompt_tokens || 0, reused = Math.min(input,ref?.reused || 0);
     const output = ref?.generated ?? ref?.output_tokens ?? 0;
     const done = Math.max(reused,live.prompt_read||0);
@@ -1250,14 +1267,14 @@
       body.dataset.rows=fingerprint;
       body.replaceChildren();
       if(!rows.length) {
-        const cell=body.insertRow().insertCell();cell.colSpan=9;
+        const cell=body.insertRow().insertCell();cell.colSpan=11;
         cell.textContent=data ? "No completed requests yet" : "Waiting for connection";
       }
       for (const r of rows) {
         const row=body.insertRow();
         const result = ({length:"Token limit",stop:"Complete",cancel:"Cancelled",error:"Failed",tool_calls:"Tool call"})[r.finish] || r.finish;
         const values=[typeof r.time==="string" ? r.time : new Date(r.time*1000).toLocaleTimeString("en-GB"),result + (r.reasoning_recoveries ? " · Recovery" : ""),
-          num(r.prompt_total ?? r.prompt_tokens),num(r.reused),formatPrefill(prefillRate(r)),num(r.output_tokens),sec(r.first_engine_token_s),fmt(r.decode_tok_s),sec(r.duration_s)];
+          num(r.prompt_total ?? r.prompt_tokens),num(r.reused),formatPrefill(prefillRate(r)),num(r.output_tokens),sec(r.first_engine_token_s),fmt(r.decode_tok_s),fmt(r.thinking_tok_s),fmt(r.answer_tok_s),sec(r.duration_s)];
         values.forEach(value => row.insertCell().textContent=value);
         if (r.finish==="error")row.cells[1].classList.add("failed");
       }
@@ -1312,8 +1329,13 @@
         try { await fillLegacyTimings(data.model_state?.requests); }
         catch { /* Keep live telemetry available when optional timings are missing. */ }
       }
+      const modelChanged = data.model && state.telemetry?.model !== data.model;
       state.telemetry = data;
-      applyTelemetryToUi(data);
+      if (modelChanged && isLocalWizzaBase(state.settings.baseUrl)) {
+        const id = state.settings.model;
+        if (!id || id === WIZZA_ID || id === "wizza/qwen38-flashnext-iq2-xs") state.settings.model = data.model;
+        refreshEndpointUiAndSnippets();
+      } else applyTelemetryToUi(data);
       return data;
     } catch (_) {
       state.telemetry=null;
@@ -1568,7 +1590,7 @@
     const isLocal = isLocalWizzaBase(base);
     const key = isLocal ? "wizza-local" : isOllama(base) ? "ollama" : "YOUR_API_KEY";
 
-    $("modelName").textContent = isLocal && (model === WIZZA_ID || state.telemetry?.aliases?.includes(model)) ? "Qwen4 35B A3B" : model;
+    $("modelName").textContent = isLocal ? localModelTitle(state.telemetry?.model || model) : model;
     $("selectModel").title = model;
     $("chatInput").placeholder = isLocal ? "Ask Wizza anything…" : "Send a message…";
     $("privacy").textContent = isLocal ? "Local inference · Chats saved in this browser" : isOllama(base) ? "Ollama · " + base : "External API · Messages sent to " + base;
@@ -1741,7 +1763,7 @@
     }
     const lines = [
       `# ${sess.title}`,
-      `> Exported from **Wizza Engine v2.0 (HyperCore)** • Model: \`${state.settings.model}\` • Endpoint: \`${normalizeBaseUrl(state.settings.baseUrl)}\``,
+      `> Exported from **Wizza Engine v2.3 (HyperCore)** • Model: \`${state.settings.model}\` • Endpoint: \`${normalizeBaseUrl(state.settings.baseUrl)}\``,
       "",
     ];
     sess.messages.forEach((m) => {

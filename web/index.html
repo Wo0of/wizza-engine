@@ -4,10 +4,10 @@
 <title>Wizza Engine</title>
 <script>try{if(localStorage.getItem("wizza_theme")==="light")document.documentElement.classList.remove("dark")}catch{}</script>
 <link rel="icon" href="/wizza-assets/wizza.svg">
-<link rel="stylesheet" href="/wizza-assets/styles.css?v=studio18">
+<link rel="stylesheet" href="/wizza-assets/styles.css?v=studio19">
 <link rel="preload" as="font" href="/wizza-assets/inter-latin.woff2" type="font/woff2" crossorigin>
 <script defer src="/wizza-assets/chat-render.js?v=studio18"></script>
-<script defer src="/wizza-assets/app.js?v=studio18"></script>
+<script defer src="/wizza-assets/app.js?v=studio19"></script>
 <script defer src="/wizza-assets/scene.js?v=studio18"></script>
 </head><body>
 <div id="workspace" class="workspace">
@@ -105,6 +105,11 @@
 <div class="modelHead"><h3>Model state</h3><span id="phasePill" role="status">Connecting</span><span id="modelQueue"></span></div>
 <div class="modelHead"><strong id="stageLine">Waiting for data</strong><span id="stageDetail"></span></div>
 <div class="meter"><i id="stageProgress"></i></div>
+<div class="phaseReadout" id="phaseReadout" role="group" aria-label="Generation phases" hidden>
+<div data-phase="thinking"><span>Thinking</span><strong id="thinkingRate">–</strong><small id="thinkingCount"></small></div>
+<div data-phase="answering"><span>Answer</span><strong id="answerRate">–</strong><small id="answerCount"></small></div>
+<div><span>First answer</span><strong id="answerDelay">–</strong><small id="answerHint"></small></div>
+</div>
 <div class="modelHead contextHead"><b id="ctxLabel">Context</b><span id="ctxCount"></span></div>
 <div class="meter context"><i id="ctxReuse"></i><i id="ctxInput"></i><i id="ctxOut"></i></div>
 <div class="legend"><span id="reuseCount">Reused</span><span id="newCount">New input</span><span id="outCount">Output</span><span id="kvCount"></span></div>
@@ -122,8 +127,8 @@
 <div><h3>Decode speed <small>Last minute</small></h3><canvas id="chartDecode" width="900" height="196"></canvas></div>
 <div><h3>GPU load <small>VRAM in gray</small></h3><canvas id="chartGpu" width="900" height="196"></canvas></div></div>
 <h3>Recent requests <small>Local API</small></h3>
-<div class="compare-table recorded activity"><table><thead><tr><th>Started</th><th>Result</th><th>Input</th><th>Reused</th><th title="New input tokens per second">Prefill</th><th>Output</th><th title="Engine queue and prompt processing included. Reasoning tokens count.">First token</th><th title="Output tokens per second">Decode</th><th>Total</th></tr></thead><tbody id="requestRows"></tbody></table></div>
-<p class="note">Prefill and decode are in tok/s. Prefill excludes reused tokens. First token includes queue time, prompt processing and the first reasoning token when thinking is on.</p>
+<div class="compare-table recorded activity"><table><thead><tr><th>Started</th><th>Result</th><th>Input</th><th>Reused</th><th title="New input tokens per second">Prefill</th><th>Output</th><th title="Engine queue and prompt processing included. Reasoning tokens count.">First token</th><th title="Output tokens per second">Decode</th><th>Thinking</th><th>Answer</th><th>Total</th></tr></thead><tbody id="requestRows"></tbody></table></div>
+<p class="note">Rates are in tok/s. Thinking and answer show average token delivery per phase. First answer includes prefill and thinking. A dash indicates no sample or a phase shorter than 50 ms.</p>
 <h3>Engine statistics <small>Since load</small></h3>
 <div class="kpis">
 <div>Peak decode<b><span id="xrPeakTps">–</span> tok/s</b>Last <span id="xrLastTps"></span> · Median <span id="xrMedTps"></span></div>
@@ -132,8 +137,8 @@
 <div>Last expert cache hit<b><span id="xrHitPct">–</span>%</b><span id="xrSlots"></span> slots · Initial <span id="xrCacheGib"></span> GiB</div>
 </div>
 <h3>Model layers</h3><p id="xrKernelLine"></p><div id="layerMatrixGrid"></div>
-<h3>Engine log <small>Wizza HyperCore v2.0 · Native Engine</small></h3><pre id="xrayLogConsole">Waiting for telemetry…</pre></div></section>
-<section class="view-pane" id="view-arch"><div class="page"><h1>Architecture</h1><p>Qwen4-35B-A3B · HyperCore v2.0 Multi-Series NVIDIA Inference Pipeline (10-Pillar Stack)</p><div id="archAutoTuneCard" class="box" hidden></div><div id="archPillarsGrid"></div></div></section>
+<h3>Engine log <small>Wizza HyperCore v2.3 · Native Engine</small></h3><pre id="xrayLogConsole">Waiting for telemetry…</pre></div></section>
+<section class="view-pane" id="view-arch"><div class="page"><h1>Architecture</h1><p>Qwen4-35B-A3B · HyperCore v2.3 Multi-Series NVIDIA Inference Pipeline (10-Pillar Stack)</p><div id="archAutoTuneCard" class="box" hidden></div><div id="archPillarsGrid"></div></div></section>
 <section class="view-pane" id="view-bench"><div class="page">
 <button id="btnRunQuickBench" class="action">Run benchmark</button><h1>Benchmark</h1><p id="benchStatusTag">Test the local engine with two writing prompts and a code task.</p>
 <div id="comparison" hidden>

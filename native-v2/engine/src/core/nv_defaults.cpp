@@ -129,7 +129,10 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"WIZZA_PREFILL_CPU_SHARE_NT", "32"},
             {"WIZZA_PREFILL_CPU_SHARE_MAX", "6144"},
         };
-        if (mj == 9) t.push_back({"WIZZA_PF_FUSED", "1"});
+        // IQ4_XS gate/up with Q4_K down needs both switches. Kernel setup
+        // still checks geometry, device support and occupancy before dispatch.
+        t.push_back({"WIZZA_PF_FUSED", "1"});
+        if (cc == 89) t.push_back({"WIZZA_KDOWN", "1"});
         if (adapt_fetch_default_card(major, minor, main_vram_bytes)) t.push_back({"WIZZA_ADAPT_FETCH", "2"});
         else if (main_vram_bytes > kAdaptFetchMaxVramBytes) t.push_back({"WIZZA_VERIFY_DEVICE_HITS", "1"});
     } else if (mj == 10 && (mn == 0 || mn == 3)) {
@@ -314,13 +317,13 @@ std::vector<std::string> apply_nv_defaults(int major, int minor, uint64_t main_v
             sm121 ? "WIZZA_SM121_PERF" :
             sm120 ? "WIZZA_SM120_PERF" :
             sm70 ? "WIZZA_SM70_PERF" : "WIZZA_SM60_PERF";
-        std::fprintf(stderr, "wizza-hypercore: [WIZZA ENGINE v2.0] %s NVIDIA HyperCore Profile ACTIVE\n", arch_label);
+        std::fprintf(stderr, "wizza-hypercore: [WIZZA ENGINE] %s NVIDIA HyperCore Profile ACTIVE\n", arch_label);
         std::fprintf(stderr, "wizza: %s: %zu %sspeed switches on by default (%s=0 turns them off%s; a switch you set is kept%s): ",
                      arch_label, set.size(), sm121 || fetch_set ? "" : "exact ",
                      perf_var,
                      sm75 || sm80 || sm89 || sm90 || sm100 || sm121 || sm120 || sm70 ? ", as does WIZZA_DEFAULTS=026" : "",
                      fetch_set ? "; ADAPT_FETCH is on because this card has 16 GiB of memory or less, it does not give bit-for-bit the same text, WIZZA_ADAPT_FETCH=0 turns it off" : "");
-        for (size_t i = 0; i < set.size(); ++i) std::fprintf(stderr, "%s%s", i ? " " : "", set[i].c_str() + 7);
+        for (size_t i = 0; i < set.size(); ++i) std::fprintf(stderr, "%s%s", i ? " " : "", set[i].c_str() + (sizeof("WIZZA_") - 1));
         std::fprintf(stderr, "\n");
     }
     return set;

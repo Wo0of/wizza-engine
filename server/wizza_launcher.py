@@ -1,5 +1,5 @@
 """
-WIZZA ENGINE v2.0 — INTERACTIVE GREEN-LIME USER LAUNCHER
+WIZZA ENGINE v2.3 — INTERACTIVE GREEN-LIME USER LAUNCHER
 ========================================================
 100% Pure Python stdlib launcher called by WIZZA.cmd.
 Avoids Windows cmd.exe UTF-8 / goto byte-offset bugs on every locale while rendering
@@ -159,7 +159,7 @@ def _launch_mode(mode: str, color: bool, extra_args: list[str] | None = None, ex
         return _launch_auto(mode, color)
 
     _stop_if_running(label, color)
-    _set_title(f"WIZZA ENGINE v2.0 - {label} LIVE CONSOLE (http://127.0.0.1:8090/)")
+    _set_title(f"WIZZA ENGINE v2.3 - {label} LIVE CONSOLE (http://127.0.0.1:8090/)")
     env = dict(os.environ)
     env["WIZZA_COLOR"] = "1" if color else "0"
     env["PYTHONUTF8"] = "1"
@@ -186,7 +186,7 @@ def _launch_auto(target: str, color: bool, mode: str = "hyper") -> int:
     label = str(cfg.get("model_name") or target).upper()
     print(f"\n{_grad('[wizza]', bold=True, color=color)} {_c(route_msg, (165, 255, 115), True, color)}", flush=True)
     _stop_if_running(label, color)
-    _set_title(f"WIZZA ENGINE v2.0 - {label} (AUTO-ROUTER)")
+    _set_title(f"WIZZA ENGINE v2.3 - {label} (AUTO-ROUTER)")
     env = dict(os.environ)
     env["WIZZA_COLOR"] = "1" if color else "0"
     env["PYTHONUTF8"] = "1"
@@ -295,7 +295,7 @@ def _print_status(color: bool) -> None:
 
 
 def _render_menu(color: bool) -> None:
-    _set_title("WIZZA ENGINE v2.2 - SMART LAUNCHER")
+    _set_title("WIZZA ENGINE v2.3 - SMART LAUNCHER")
     online = _port_open("127.0.0.1", 8090)
     hw = probe_hardware(WIZZA_ROOT)
     cp = WIZZA_ROOT / "config" / "wizza-qwen4-focus.json"
@@ -304,7 +304,7 @@ def _render_menu(color: bool) -> None:
     raw = json.loads(cp.read_text(encoding="utf-8-sig")) if cp.is_file() else {}
     _t, rep = auto_tune_config(raw, WIZZA_ROOT, cfg_path=cp, hw=hw)
 
-    g = hw.gpus[rep.primary_gpu_index] if (0 <= rep.primary_gpu_index < len(hw.gpus)) else hw.primary_gpu
+    g = hw.device(rep.primary_gpu_index) or hw.primary_gpu
     therm = ""
     nv = WizzaNvml(rep.primary_gpu_index)
     if nv.ok():
@@ -338,7 +338,7 @@ def _render_menu(color: bool) -> None:
         print(_grad(ln, (s0, s1, s2), bold=True, color=color))
     print(
         "  "
-        + _grad("  HYPERCORE v2.2  //  PURE WIZZA  //  AUTO-PACK + SMART AUTO-TUNER  (ZERO-CONFIG PORTABLE)", bold=True, color=color)
+        + _grad("  HYPERCORE v2.3  //  PURE WIZZA  //  AUTO-PACK + SMART AUTO-TUNER  (ZERO-CONFIG PORTABLE)", bold=True, color=color)
     )
     print(_grad(bar, bold=True, color=color))
 
@@ -473,11 +473,17 @@ def main(argv: list[str] | None = None) -> int:
                 if not ggufs:
                     print(_c(f"  [wizza-pack] ERROR: No .gguf found inside {target}", (255, 95, 95), True, color))
                     return 1
+                if (any(flag in rest for flag in ("--verify-index", "--upgrade-index", "--repair-index"))
+                        and not any(a == "--out" or a.startswith("--out=") for a in rest)
+                        and (target / "pack").is_dir()):
+                    args = [*args, "--out", str(target / "pack")]
                 target = ggufs[0]
             return autopack_cli(["--gguf", str(target), *args[2:]])
         if cmd in ("models", "list", "ls"):
             _print_discovered_models(color)
             return 0
+        if cmd == "calibrate":
+            return subprocess.call([sys.executable, str(WIZZA_ROOT / "server/wizza_calibration.py"), *rest], cwd=WIZZA_ROOT)
         if cmd in ("check", "autotune", "hw", "info"):
             _print_all_presets_check(color)
             return 0
@@ -490,7 +496,7 @@ def main(argv: list[str] | None = None) -> int:
             webbrowser.open("http://127.0.0.1:8090/")
             return 0
         if cmd in ("-h", "--help", "help"):
-            print("Usage: WIZZA.cmd [focus|turbo|hyper|lossless|flashnext|mistral5|muse [adaptive|fixed|stock]|models|run <path-or-name>|pack <gguf>|check|status|studio|stop]")
+            print("Usage: WIZZA.cmd [focus|turbo|hyper|lossless|flashnext|mistral5|muse [adaptive|fixed|stock]|models|run <path-or-name>|pack <gguf>|check|calibrate [--adaptive]|status|studio|stop]")
             return 0
         # Direct drop-in: `WIZZA.cmd path\to\model.gguf`
         if Path(args[0]).exists():

@@ -1,14 +1,4 @@
-"""
-WIZZA ENGINE v2.0 — SMART AUTO-HARDWARE TUNER
-=============================================
-Zero-dependency hardware profiler & adaptive resource allocator (stdlib + ctypes).
-
-Automatically inspects the host machine's NVIDIA GPU(s), compute capability (sm_75..sm_121),
-VRAM / Unified Memory (DGX Spark GB10 128 GB UMA), PCIe link, system RAM, CPU topology (x86_64 & ARM64 Grace),
-and available CUDA runtime libraries before booting `wizza-engine`, then adapts engine flags and environment knobs
-so EVERY NVIDIA generation (RTX 20 / 30 / 40 / 50, A100, H100/H200, B100/B200, DGX Spark GB10) gets
-maximum speed and zero-OOM stability out of the box — with zero manual config editing.
-"""
+"""Wizza hardware discovery and launch planning. Plans are estimates, not a fit guarantee."""
 from __future__ import annotations
 
 import copy
@@ -110,6 +100,11 @@ class HardwareProfile:
     cuda_lib_dirs: list[str] = field(default_factory=list)
     cuda_source: str = "system"
 
+    physical_cores: int = 0
+
+    def device(self, index: int) -> GpuDeviceInfo | None:
+        return next((g for g in self.gpus if g.index == index), None)
+
     @property
     def primary_gpu(self) -> GpuDeviceInfo | None:
         return self.gpus[0] if self.gpus else None
@@ -136,11 +131,12 @@ class AutoTuneReport:
     changes: list[str]
     warnings: list[str]
     hardware: HardwareProfile
+    pool_workers: int | None = None
+    calibration: str = "not applicable"
+    adaptive_draft: bool = False
 
     def to_dict(self) -> dict[str, Any]:
-        g = self.hardware.gpus[self.primary_gpu_index] if (
-            0 <= self.primary_gpu_index < len(self.hardware.gpus)
-        ) else self.hardware.primary_gpu
+        g = self.hardware.device(self.primary_gpu_index) or self.hardware.primary_gpu
         return {
             "enabled": self.enabled,
             "preset": self.preset_kind,
@@ -157,6 +153,8 @@ class AutoTuneReport:
             "ram_avail_gib": round(self.hardware.ram_avail_gib, 1),
             "cpu_brand": self.hardware.cpu_brand,
             "logical_cores": self.hardware.logical_cores,
+            "physical_cores": self.hardware.physical_cores or None,
+            "vram_free_gib": round(g.vram_free_gib, 2) if g and g.vram_free_mib >= 0 else None,
             "is_hybrid_intel": self.hardware.is_hybrid_intel,
             "cuda_source": self.cuda_source,
             "plan": {
@@ -164,6 +162,9 @@ class AutoTuneReport:
                 "max_context": self.max_context,
                 "prefill": self.prefill_chunk,
                 "prefill_ring": self.prefill_ring,
+                "pool_workers": self.pool_workers,
+                "calibration": self.calibration,
+                "adaptive_draft": self.adaptive_draft,
                 "drafter": self.drafter_label,
                 "gdn_tc": self.gdn_tc_label,
                 "ple_io": self.ple_io,
@@ -234,7 +235,7 @@ def _probe_nvidia_gpus() -> list[GpuDeviceInfo]:
             except Exception:
                 pass
             mem = _MemInfo()
-            v_tot, v_free = 0, 0
+            v_tot, v_free = 0, -1
             if lib.nvmlDeviceGetMemoryInfo(h, ctypes.byref(mem)) == 0:
                 v_tot = int(mem.total // 1048576)
                 v_free = int(mem.free // 1048576)
@@ -295,6 +296,46 @@ def _probe_ram() -> tuple[float, float]:
         except Exception:
             pass
     return 32.0, 16.0
+
+
+def _available_cores(logical: int) -> tuple[int, int]:
+    """Count distinct cores in the process affinity. Unknown topology returns zero."""
+    try:
+        if sys.platform == "win32":
+            lib = ctypes.WinDLL("kernel32", use_last_error=True)
+            affinity, system = ctypes.c_size_t(), ctypes.c_size_t()
+            if not lib.GetProcessAffinityMask(ctypes.c_void_p(-1), ctypes.byref(affinity), ctypes.byref(system)):
+                return logical, 0
+            # GROUP_AFFINITY in a single processor group. Avoid guessing on multi-group hosts.
+            if lib.GetActiveProcessorGroupCount() != 1:
+                return logical, 0
+            logical = max(1, bin(affinity.value).count("1"))
+            size = ctypes.c_ulong()
+            query = lib.GetLogicalProcessorInformationEx
+            query(0, None, ctypes.byref(size))  # RelationProcessorCore
+            buf = ctypes.create_string_buffer(size.value)
+            if not query(0, buf, ctypes.byref(size)):
+                return logical, 0
+            pos = physical = 0
+            while pos < size.value:
+                rel, length = struct.unpack_from("<II", buf, pos)
+                if rel != 0 or length < 32 + ctypes.sizeof(ctypes.c_size_t) or pos + length > size.value:
+                    return logical, 0
+                mask = ctypes.c_size_t.from_buffer(buf, pos + 32).value
+                physical += bool(mask & affinity.value)
+                pos += length
+            return logical, min(physical, logical)
+        if hasattr(os, "sched_getaffinity"):
+            available = os.sched_getaffinity(0)
+            logical = max(1, len(available))
+            cores = set()
+            for cpu in available:
+                topology = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology")
+                cores.add(tuple(int((topology / field).read_text()) for field in ("physical_package_id", "core_id")))
+            return logical, len(cores)
+    except (OSError, ValueError, AttributeError, struct.error):
+        pass
+    return logical, 0
 
 
 def _probe_cpu() -> tuple[str, int, bool]:
@@ -430,6 +471,7 @@ def probe_hardware(wizza_root: Path, configured_lib_dirs: list[str] | None = Non
             g.vram_total_mib = int(round(ram_tot * 1024))
             g.vram_free_mib = int(round(ram_avail * 1024))
     cpu_brand, logical, is_hybrid = _probe_cpu()
+    logical, physical = _available_cores(logical)
     cuda_dirs, cuda_src = discover_cuda_lib_dirs(wizza_root, configured_lib_dirs)
     return HardwareProfile(
         gpus=gpus,
@@ -437,6 +479,7 @@ def probe_hardware(wizza_root: Path, configured_lib_dirs: list[str] | None = Non
         ram_avail_gib=ram_avail,
         cpu_brand=cpu_brand,
         logical_cores=logical,
+        physical_cores=physical,
         is_hybrid_intel=is_hybrid,
         cuda_lib_dirs=cuda_dirs,
         cuda_source=cuda_src,
@@ -536,15 +579,17 @@ def _pick_primary_gpu(gpus: list[GpuDeviceInfo], preferred_idx: int | None) -> t
         return None, []
     supported = [g for g in gpus if g.cc >= 75]
     pool = supported if supported else gpus
-    # Sort by highest VRAM, then highest compute capability, then lowest index
-    ranked = sorted(pool, key=lambda g: (g.vram_total_mib, g.cc, -g.index), reverse=True)
+    # Do not put a busy card ahead of a usable one solely because its label says 24 GB.
+    def capacity(g: GpuDeviceInfo) -> int:
+        return int(_tier_memory(g) * 1024)
+    ranked = sorted(pool, key=lambda g: (capacity(g), g.cc, -g.index), reverse=True)
     primary = ranked[0]
     if preferred_idx is not None:
         for g in pool:
-            if g.index == preferred_idx and g.vram_total_mib >= primary.vram_total_mib - 512:
+            if g.index == preferred_idx and capacity(g) >= capacity(primary) - 512:
                 primary = g
                 break
-    peers = [g.index for g in ranked if g.index != primary.index and g.cc >= 75 and g.vram_total_mib >= 5500][:3]
+    peers = [g.index for g in ranked if g.index != primary.index and g.cc >= 75 and not g.is_uma and capacity(g) >= 5500][:3]
     return primary, peers
 
 
@@ -1149,7 +1194,7 @@ def _auto_tune_universal_gguf(
         and model_gib > 0.1
         and (single_need - model_spec.token_embd_gib) > primary_usable
     ):
-        peer_objs = [hw.gpus[i] for i in peers if 0 <= i < len(hw.gpus)]
+        peer_objs = [g for i in peers if (g := hw.device(i)) is not None]
         active_gpus = [primary, *peer_objs]
         multi_gpu_indices = [g.index for g in peer_objs]
         active_set = {g.index for g in active_gpus}
@@ -1674,6 +1719,14 @@ def _measure_hypercore_sizes(args: list[str], wizza_root: Path) -> tuple[float, 
 # ---------------------------------------------------------------------------
 # Adaptive Resource Allocation Engine
 # ---------------------------------------------------------------------------
+def _tier_memory(gpu: GpuDeviceInfo) -> float:
+    # Native allocator checks current free bytes again after CUDA initialization.
+    # Account for other processes without charging normal desktop use twice.
+    if gpu.vram_free_mib < 0 or gpu.is_uma:
+        return gpu.vram_total_gib
+    return min(gpu.vram_total_gib, gpu.vram_free_gib + 1.5)
+
+
 def auto_tune_config(
     raw_cfg: dict[str, Any],
     wizza_root: Path,
@@ -1684,6 +1737,7 @@ def auto_tune_config(
     draft_spec: GgufModelSpec | None = None,
     hc_vram_need_gib: float | None = None,
     hc_ram_need_gib: float | None = None,
+    use_calibration: bool = True,
 ) -> tuple[dict[str, Any], AutoTuneReport]:
     """
     Return a deep-copied, hardware-adapted config plus a human/API-readable AutoTuneReport.
@@ -1752,28 +1806,44 @@ def auto_tune_config(
     hc_vram_need = hc_vram_need_gib if hc_vram_need_gib is not None else meas_vram_need
     hc_ram_need = hc_ram_need_gib if hc_ram_need_gib is not None else meas_ram_need
 
-    # 1. Pick Primary GPU & optional Multi-GPU Peer Caches (unlocks 2x4090 / 2x5090 whenever model overflows primary!)
+    # Pick the primary GPU and optional peer caches before computing tier sizes.
     pref_gpu = cfg.get("gpu")
-    primary, peers = _pick_primary_gpu(hw.gpus, int(pref_gpu) if pref_gpu is not None else None)
+    visible = env.get("CUDA_VISIBLE_DEVICES", os.getenv("CUDA_VISIBLE_DEVICES"))
+    devices = hw.gpus
+    if visible is not None:
+        first = visible.split(",")[0].strip()
+        devices = [g for g in hw.gpus if first == str(g.index)]
+        if not devices:
+            warnings.append("Unresolved CUDA visibility mask. Keeping the explicit launch configuration.")
+            cfg["auto_tune"] = False
+            result, manual = auto_tune_config(cfg, wizza_root, cfg_path, hw)
+            manual.warnings.extend(warnings)
+            return result, manual
+    primary, peers = _pick_primary_gpu(devices, int(pref_gpu) if pref_gpu is not None else None)
     assert primary is not None
     cfg["gpu"] = primary.index
-    primary_overflows = (
-        (hc_vram_need > primary.vram_total_gib) if hc_vram_need > 0.1 else (primary.vram_total_gib < 29.0)
-    )
-    if primary.index != 0 or len(hw.gpus) > 1:
+    v_gib = _tier_memory(primary)
+    if v_gib < primary.vram_total_gib:
+        warnings.append(f"GPU #{primary.index}: {primary.vram_free_gib:.1f} GiB free. Using the {v_gib:.1f} GiB planning tier.")
+    if v_gib < 5.5:
+        warnings.append("Very little GPU memory available. Free VRAM or choose a smaller model before launch.")
+    primary_overflows = v_gib < (hc_vram_need if hc_vram_need > 0.1 else 29.0)
+    if visible is not None:
+        # --gpu overrides the CUDA mask inside the executable. Do not expose hidden devices.
+        peers = []
+        warnings.append("CUDA visibility is externally managed. Automatic peer selection disabled.")
+    elif primary.index != 0 or len(hw.gpus) > 1:
         if peers and cfg.get("multi_gpu", True) is not False and primary_overflows and (not primary.is_uma):
             gpu_list = ",".join(str(i) for i in [primary.index, *peers])
             _set_arg(args, "--gpu", gpu_list)
             for slot_i, _peer in enumerate(peers, start=1):
                 _set_arg(args, f"--expert-cache-device{slot_i}", "auto")
             _set_arg(args, "--remote-expert-opt", "")
-            peer_vram = sum(hw.gpus[i].vram_total_gib for i in peers if i < len(hw.gpus))
+            peer_vram = sum(g.vram_total_gib for g in hw.gpus if g.index in peers)
             changes.append(f"Multi-GPU: +{len(peers)} peer cache GPU(s) (+{peer_vram:.0f} GiB VRAM)")
-        elif primary.index != 0:
+        else:
             _set_arg(args, "--gpu", str(primary.index))
             changes.append(f"Primary GPU auto-selected -> GPU #{primary.index} ({primary.name})")
-            peers = []
-        else:
             peers = []
     else:
         peers = []
@@ -1906,9 +1976,8 @@ def auto_tune_config(
         env.pop("WIZZA_L2_PF", None)  # Avoid PCIe-streaming regression on Ampere
         _apply_gdn_tc_policy()
         changes.append(f"Ampere sm_{cc}: QFUSE=0 + 128-row staged fused prefill + exact GR_UP75 decode stack")
-    else:
-        # NVIDIA Turing (RTX 2060-2080 Ti / TITAN RTX / T4 / Quadro RTX: sm_75)
-        arch_tier = f"Turing (sm_{cc})" if cc == 75 else f"CUDA (sm_{cc})"
+    elif cc == 75:
+        arch_tier = "Turing (sm_75)"
         env["WIZZA_SM75_PERF"] = "1"
         env["WIZZA_PF_FUSED_SM75"] = "1"
         env["WIZZA_PF_FUSED_KQ"] = "1"
@@ -1923,6 +1992,12 @@ def auto_tune_config(
         env.pop("WIZZA_GDN_TC_NP", None)
         env.pop("WIZZA_SELECT_TWO_PASS", None)
         changes.append(f"Turing sm_{cc}: m8n8k16 INT8 Tensor-Core fused prefill (PF_FUSED_SM75=1) + safe Turing decode")
+    else:
+        arch_tier = f"CUDA (sm_{cc}, unclassified)"
+        for k in ("WIZZA_QFUSE", "WIZZA_L2_PF", "WIZZA_GDN_TC", "WIZZA_GDN_TC_NP",
+                  "WIZZA_PF_FUSED", "WIZZA_PF_FUSED_KQ", "WIZZA_KDOWN", "WIZZA_DF2_GEMM_TC"):
+            env.pop(k, None)
+        warnings.append("No validated architecture profile. Native CUDA support is required.")
 
     # 3. VRAM & UMA Tier Allocation (DGX Spark UMA / 6-8GB / 10-14GB / 16-20GB / 24-28GB / 32GB+ / 64GB+)
     is_flashnext = (
@@ -1930,7 +2005,6 @@ def auto_tune_config(
         or "flashnext" in str(cfg.get("model_name") or "").lower()
         or "flash-next" in str(cfg.get("model_name") or "").lower()
     )
-    v_gib = primary.vram_total_gib
     is_spark_uma = primary.is_dgx_spark or (primary.is_uma and v_gib >= 48.0)
     is_pcie5_x16 = (primary.pcie_gen >= 5 and primary.pcie_width >= 16 and not primary.is_uma)
     env["WIZZA_PF_HC_REGION"] = "1"
@@ -1947,6 +2021,9 @@ def auto_tune_config(
     env.pop("WIZZA_PREFILL_STREAM_MIN", None)
     env.pop("WIZZA_BRANCH", None)
 
+    if v_gib < 10.5 and not is_spark_uma:
+        # A large fixed resident KV allocation can exhaust an already busy card.
+        _set_arg(args, "--kv-resident", None)
     if is_spark_uma:
         # NVIDIA DGX Spark GB10 (128 GB Unified LPDDR5X) or large-UMA Grace/Orin: 100% resident MoE + OS headroom
         vram_tier = "DGX-Spark-128GB-UMA" if primary.is_dgx_spark else f"{int(round(v_gib))}GB-Unified-UMA"
@@ -1971,7 +2048,8 @@ def auto_tune_config(
     elif v_gib < 10.5:
         # 6-8 GB GPU (RTX 2060/2070/2080 8GB, 3060 Ti, 3070, 4060, 4060 Ti 8GB, 5060 8GB)
         vram_tier = "6-8GB-Compact"
-        kv_mode = "q4_0"
+        # Under temporary pressure preserve the normal precision of larger cards.
+        kv_mode = "int8" if primary.vram_total_gib >= 10.5 else "q4_0"
         max_ctx = 65536 if v_gib < 7.5 else 131072
         reserve_mib = 640 if v_gib < 7.5 else 768
         _set_arg(args, "--kv", kv_mode)
@@ -1991,7 +2069,7 @@ def auto_tune_config(
         env.pop("WIZZA_DRAFT_AUTO_LANG", None)
         env.pop("WIZZA_VERIFY_DEVICE_HITS", None)
         changes.append(
-            f"VRAM {v_gib:.1f} GiB -> Compact tier: KV q4_0 ({max_ctx//1024}K), DFlash2-only (+562 MiB MoE cache), prefill auto:8192"
+            f"VRAM {v_gib:.1f} GiB -> Compact tier: KV {kv_mode} ({max_ctx//1024}K), DFlash2 only, prefill auto:8192"
         )
     elif v_gib < 14.5:
         # 10-14 GB GPU (RTX 2080 Ti 11GB, 3060 12GB, 3080 10/12GB, 4070, 4070 SUPER, 4070 Ti, 5070 12GB)
@@ -2097,7 +2175,7 @@ def auto_tune_config(
         _set_arg(args, "--prefill", "auto:32768")
         env["WIZZA_PREFILL_LEND_PCT"] = "90"
         env.pop("WIZZA_PREFILL_RING", None)  # full 512-slot PCIe ring
-        total_hc_vram = v_gib + sum(hw.gpus[i].vram_total_gib for i in peers if 0 <= i < len(hw.gpus))
+        total_hc_vram = v_gib + sum(_tier_memory(g) for g in hw.gpus if g.index in peers)
         hc_fits_full = (total_hc_vram >= hc_vram_need) if hc_vram_need > 0.1 else (bool(peers) and total_hc_vram >= 44.0)
         if hc_fits_full:
             # Multi-GPU peer cache (e.g. 2x 4090 = 48 GiB) fits 100% of experts -> exact unbiased router!
@@ -2137,7 +2215,7 @@ def auto_tune_config(
             )
     else:
         # 32 GB+ GPU (RTX 5090 32GB, RTX 6000 Ada 48GB, A100 40/80GB, H100/H200 80/141GB, B100/B200 180GB, RTX PRO 6000 96GB)
-        total_hc_vram = v_gib + sum(hw.gpus[i].vram_total_gib for i in peers if 0 <= i < len(hw.gpus))
+        total_hc_vram = v_gib + sum(_tier_memory(g) for g in hw.gpus if g.index in peers)
         is_datacenter_vram = (total_hc_vram >= 60.0)
         hc_fits_full = (
             (total_hc_vram >= hc_vram_need)
@@ -2184,6 +2262,9 @@ def auto_tune_config(
 
     # 4. System RAM Tier Allocation (DGX Spark UMA / 16GB / 32GB / 64GB / 96GB+) — size-aware for heavy quants
     r_gib = hw.ram_total_gib
+    if not primary.is_uma and 0 <= hw.ram_avail_gib < r_gib * 0.5:
+        r_gib = min(r_gib, hw.ram_avail_gib + 4.0)
+        warnings.append(f"Host memory pressure: {hw.ram_avail_gib:.1f} GiB available. Reducing host cache budget.")
     need_direct_ple = is_flashnext or (hc_ram_need > 0.1 and hc_ram_need > r_gib * 0.85)
     if is_spark_uma:
         ram_tier = f"{int(round(r_gib))}GB-Unified-LPDDR5X"
@@ -2246,8 +2327,9 @@ def auto_tune_config(
     if hw.is_hybrid_intel:
         _set_arg(args, "--pool-affinity", "auto")
         changes.append(f"Hybrid Intel CPU ({hw.cpu_brand}) -> --pool-affinity auto (P-cores prioritized)")
-    phys_c = max(4, hw.logical_cores // 2) if hw.logical_cores >= 8 else max(2, hw.logical_cores)
-    pool_w = min(12, hw.logical_cores) if is_spark_uma else min(8, phys_c)
+    phys_c = hw.physical_cores or (hw.logical_cores // 2 if hw.logical_cores >= 8 else hw.logical_cores)
+    phys_c = max(1, min(phys_c, hw.logical_cores) - 1)  # reserve one host core
+    pool_w = min(12 if is_spark_uma else 8, phys_c)
     if preset in ("focus", "lossless") or _get_arg(args, "--pool-workers") is not None:
         _set_arg(args, "--host-core", "last")
         _set_arg(args, "--pool-workers", str(pool_w))
@@ -2255,19 +2337,28 @@ def auto_tune_config(
     cfg["args"] = args
     cfg["env"] = env
 
+    calibration = "not applicable"
+    if ((preset == "focus" or is_flashnext) and not peers and primary.cc in ARCH_FAMILIES
+            and primary.cc >= 75 and _get_arg(args, "--draft") == "dflash2"):
+        if __package__:
+            from .wizza_calibration import apply_calibration
+        else:
+            from wizza_calibration import apply_calibration
+        calibration = (apply_calibration(cfg, hw, primary, wizza_root, changes, warnings, flash=is_flashnext)
+                       if use_calibration else "bypassed")
     if preset == "focus":
-        drafter_label = "DFlash2 Indexed Q8_0 Focus (Exact Router)"
+        drafter_label = "DFlash2 Indexed Focus (Exact Router)"
     elif env.get("WIZZA_DRAFT_AUTO_LANG") == "1":
-        drafter_label = "Hybrid MTP+DFlash2 Indexed Q8_0"
+        drafter_label = "Hybrid MTP+DFlash2 Indexed"
     else:
-        drafter_label = "DFlash2 Indexed Q8_0"
+        drafter_label = "DFlash2 Indexed"
     gdn_tc_label = (
         f"GDN-TC NP={env.get('WIZZA_GDN_TC_NP', '3')}"
         if env.get("WIZZA_GDN_TC") == "1"
         else "GDN Bit-Exact"
     )
     prefill_chunk = _get_arg(args, "--prefill", "auto:16384") or "auto:16384"
-    prefill_ring = env.get("WIZZA_PREFILL_RING", "512(auto)")
+    prefill_ring = env.get("WIZZA_PREFILL_RING", "auto")
 
     report = AutoTuneReport(
         enabled=True,
@@ -2277,6 +2368,9 @@ def auto_tune_config(
         arch_tier=arch_tier,
         primary_gpu_index=primary.index,
         multi_gpu_indices=peers,
+        pool_workers=int(_get_arg(args, "--pool-workers", "0") or 0) or None,
+        calibration=calibration,
+        adaptive_draft=env.get("WIZZA_DF2_ADAPTIVE") == "1",
         cuda_source=hw.cuda_source,
         kv_mode=kv_mode,
         max_context=max_ctx,
@@ -2296,9 +2390,7 @@ def auto_tune_config(
 def format_autotune_lines(rep: AutoTuneReport) -> list[str]:
     """Format clean Green-Lime-ready startup lines for the live CMD console."""
     lines: list[str] = []
-    g = rep.hardware.gpus[rep.primary_gpu_index] if (
-        0 <= rep.primary_gpu_index < len(rep.hardware.gpus)
-    ) else rep.hardware.primary_gpu
+    g = rep.hardware.device(rep.primary_gpu_index) or rep.hardware.primary_gpu
     if not rep.enabled or g is None:
         lines.append("[wizza] AUTOTUNE  Manual config mode (WIZZA_AUTOTUNE=0 or NVML offline)")
         for w in rep.warnings:
@@ -2320,6 +2412,8 @@ def format_autotune_lines(rep: AutoTuneReport) -> list[str]:
         f"KV {rep.kv_mode} ({rep.max_context // 1024}K) · Prefill {rep.prefill_chunk} (ring={rep.prefill_ring}) · "
         f"{rep.gdn_tc_label} · PLE {rep.ple_io} · ConvCache {rep.conv_cache_mib} MiB"
     )
+    if rep.pool_workers:
+        lines.append(f"[wizza] AUTOTUNE  Workers {rep.pool_workers} | Calibration {rep.calibration} | Adaptive draft {rep.adaptive_draft}")
     for ch in rep.changes:
         lines.append(f"[wizza] AUTOTUNE  + {ch}")
     for w in rep.warnings:
@@ -2332,7 +2426,7 @@ def _cli_main(argv: list[str] | None = None) -> int:
     import json
 
     root = Path(__file__).resolve().parents[1]
-    ap = argparse.ArgumentParser(description="Wizza Engine v2.0 — Smart Auto-Hardware Tuner Diagnostic")
+    ap = argparse.ArgumentParser(description="Wizza Engine v2.3 — Smart Auto-Hardware Tuner Diagnostic")
     ap.add_argument("--config", default=str(root / "config" / "wizza-qwen4-turbo.json"))
     ap.add_argument("--json", action="store_true", help="Print structured JSON report")
     ap.add_argument("--summary", action="store_true", help="Print compact 2-line hardware summary for CMD menu")
@@ -2363,9 +2457,7 @@ def _cli_main(argv: list[str] | None = None) -> int:
     if ns.json:
         print(json.dumps(rep.to_dict(), indent=2, ensure_ascii=False))
     elif ns.summary:
-        g = rep.hardware.gpus[rep.primary_gpu_index] if (
-            0 <= rep.primary_gpu_index < len(rep.hardware.gpus)
-        ) else rep.hardware.primary_gpu
+        g = rep.hardware.device(rep.primary_gpu_index) or rep.hardware.primary_gpu
         if g:
             extra = f" (+{len(rep.multi_gpu_indices)} GPU)" if rep.multi_gpu_indices else ""
             print(f"GPU    : {g.name} ({g.vram_total_gib:.1f} GiB · sm_{g.cc}){extra} | RAM {rep.hardware.ram_total_gib:.1f} GiB")

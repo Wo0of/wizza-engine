@@ -262,6 +262,8 @@ public:
     struct L3Prefetch {
         const uint16_t* router = nullptr;
         int n_embd = 0, n_expert = 0, nt = 0, k = 0, top = 0;
+        int predicted[2] = {-1, -1};
+        int n_predicted = 0;  // bypass router GEMV for already ranked cache hints
         NativeFmt fmt;
         std::function<const uint8_t*(int)> blob;
     };

@@ -1615,6 +1615,7 @@ struct Drive {
     const wizza::core::ArenaExpertSource* l3_arena = nullptr;
     int l3_top = 4;
     wizza::ExpertBudget wz_pf;
+    std::vector<wizza::ExpertHistory> wz_history;
 };
 
 void drive_pool(void* user, const float* x_f, const int32_t* ids, const float* weights, int64_t n_embd, int64_t k,
@@ -1655,6 +1656,8 @@ void drive_pool_multi_impl(void* user, const float* x_f, const int32_t* ids, int
     const int64_t misses0=t->d.multi_misses;
     wizza::core::expert_pool_dispatch_multi(t->d, x_f, ids, n_tok, k, out, arithmetic);
     t->wz_pf.observe(layer,t->d.multi_misses-misses0);
+    if (!t->wz_history.empty() && !t->d.failed && t->d.host_res && layer>=0 && layer<(int64_t)t->wz_history.size())
+        t->wz_history[(size_t)layer].observe(ids,(int)(n_tok*k),t->d.host_res+layer*t->d.n_expert,(int)t->d.n_expert);
     t->cpu_ms += std::chrono::duration<double, std::milli>(Clock::now() - a).count();
     ++t->calls;
     // WIZZA_L3_PF: while the GPU runs the next layer's attention, the workers read the experts its router is likely to
@@ -1668,6 +1671,10 @@ void drive_pool_multi_impl(void* user, const float* x_f, const int32_t* ids, int
         q.nt = (int) n_tok;
         q.k = (int) k;
         q.top = t->wz_pf.top(nl,q.nt,t->l3_top);
+        if(!t->wz_history.empty()) {
+            q.n_predicted=t->wz_history[(size_t)nl].predict(t->d.host_res+nl*t->d.n_expert,q.n_expert,q.predicted,q.top);
+            if(!q.n_predicted) return;
+        }
         q.fmt = wizza::kernels::cpu::expert_layout().fmt[(size_t) nl];
         wizza::core::FileExpertSource* fsrc = t->l3_src;
         const wizza::core::ArenaExpertSource* asrc = t->l3_arena;
@@ -10700,7 +10707,8 @@ int main(int argc, char** argv) {
             auto* asrc = dynamic_cast<wizza::core::ArenaExpertSource*>(srcp);
             std::vector<std::vector<uint16_t>> routers((size_t) g.n_layers);
             bool ok = (fsrc != nullptr || asrc != nullptr) && wizza::kernels::cpu::cpu_avx2_ok() && stages.empty();
-            for (int64_t l = 0; l < g.n_layers && ok; ++l) {
+            const bool history = wizza::enabled("WIZZA_PF_HISTORY");
+            for (int64_t l = 0; l < g.n_layers && ok && !history; ++l) {
                 const wizza::core::WeightRef* w = wt.find("blk." + std::to_string(l) + ".ffn_gate_inp.weight");
                 ok = w != nullptr && w->kind == wizza::core::WeightKind::Bf16InF32 &&
                      w->bytes == (uint64_t) (g.n_expert * g.n_embd) * 2;
@@ -10710,11 +10718,13 @@ int main(int argc, char** argv) {
             }
             if (ok) {
                 drive.l3_routers = std::move(routers);
+                if(history) drive.wz_history.resize((size_t)g.n_layers);
                 drive.wz_pf.active=wizza::enabled("WIZZA_PF");
                 drive.l3_src = fsrc;
                 drive.l3_arena = fsrc == nullptr ? asrc : nullptr;
                 if (const char* v = std::getenv("WIZZA_L3_PF_TOP")) drive.l3_top = std::max(1, std::min(16, std::atoi(v)));
-                std::fprintf(stderr, "wizza generate: L3 prefetch on: the next layer's top %d non-resident experts, %lld MiB of routers in RAM\n",
+                if(history) std::fprintf(stderr,"wizza generate: L3 expert history enabled (two predictions per layer at most)\n");
+                else std::fprintf(stderr, "wizza generate: L3 prefetch on: the next layer's top %d non-resident experts, %lld MiB of routers in RAM\n",
                              drive.l3_top, (long long) (g.n_layers * g.n_expert * g.n_embd * 2 >> 20));
             } else {
                 (void) cudaGetLastError();
@@ -16644,7 +16654,7 @@ int main(int argc, char** argv) {
             }
         }
         g_gpu_pause_idle.idle(gpu_pause_now());   // AMD on Linux: the gap before the first request starts here (the start-up's own pauses are not a "between")
-        std::printf("READY %lld stop hold holdb\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
+        std::printf("READY %lld stop hold holdb df2phase\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
         std::fflush(stdout);
         std::string line;
         int64_t rounds = 0;
@@ -19106,6 +19116,9 @@ int main(int argc, char** argv) {
             // (</think>) came first, with the session at exactly what was emitted (serve_hold_remaining); DONE says "hold".
             // Absent = as before.  An older engine skips the key (unknown keys are skipped), and says no "hold" in READY.
             long long req_hold_n = -1, req_hold_id = -1;
+            int req_phase_end = -1;
+            bool req_code = false;
+            std::vector<int32_t> req_code_rows;
             // tuning keys (setup's calibration measures settings without restarting the engine): the PCIe share of
             // the missed experts and the draft-probability floor, for this request only
             double req_pcie_frac = o.pcie_frac, req_spec_min_p = o.spec_min_p;
@@ -19174,6 +19187,21 @@ int main(int argc, char** argv) {
                     else if (key == "draft") req_draft = tok.substr(eq + 1);
                     else if (key == "pipe") req_pipe = std::max(0.0, (double) fv);
                     else if (key == "aux_cpus") req_aux_cpus = std::atoi(tok.c_str() + eq + 1) != 0 ? 1 : 0;
+                    else if (key == "wz_end") {
+                        const long id = std::strtol(tok.c_str()+eq+1, nullptr, 10);
+                        if (id > 0 && id < g.n_vocab) req_phase_end = (int)id;
+                    }
+                    else if (key == "wz_code") req_code = fv == 1;
+                    else if (key == "wz_rows") {
+                        const char* q = tok.c_str()+eq+1;
+                        while (*q && req_code_rows.size() < 256) {
+                            char* end = nullptr;
+                            const long value = std::strtol(q, &end, 10);
+                            if (end == q || (*end && *end != ',') || value < 0 || value >= g.n_vocab) break;
+                            req_code_rows.push_back((int32_t)value);
+                            q = *end ? end+1 : end;
+                        }
+                    }
                     else if (key == "slot_read") req_slot_read = std::atoi(tok.c_str() + eq + 1) != 0;
                     else if (key == "img_keys") {
                         req_img_keys.clear();
@@ -20421,7 +20449,8 @@ int main(int argc, char** argv) {
             if (use_df2) {   // the drafter's ring goes on from the live conversation, or starts over (a parked or edited one)
                 std::vector<int32_t> idv(ids.begin(), ids.end());
                 bool cold = false;
-                df2.begin_request(idv.data(), (int64_t) idv.size(), reread_to > 0 ? 0 : resume, &cold);
+                df2.begin_request(idv.data(), (int64_t) idv.size(), reread_to > 0 ? 0 : resume, &cold,
+                                  req_df2 ? &req_code_rows : nullptr);
                 if (df2.last_rebuilt > 0)
                     std::fprintf(stderr, "wizza serve: DFlash2: %s%lld context rows of the window rebuilt from the drafter's log in %.1f ms%s\n",
                                  df2.last_swapped ? "a parked conversation came back: " : "", (long long) df2.last_rebuilt, df2.last_ms,
@@ -23071,7 +23100,20 @@ int main(int argc, char** argv) {
                 wizza::enabled("WIZZA_AV") && !wz_short && !req_min_p_set && use_mtp && !req_df2 &&
                 !spec_cost && !gated_proposal && !pipe && !multi_gpu && !req_sp.greedy &&
                 (!wz_prob || !wizza::core::spec_gate_pick()) && S_mtp>=2 && S_mtp<=8);
+            // Independent cost histories. Phase signals only affect draft verification
+            // widths. They never introduce a stop ID, a thinking budget or a token bias.
+            const bool wz_safe = req_df2 && !req_min_p_set && !gated_proposal && !pipe &&
+                !multi_gpu && S_mtp>=3 && S_mtp<=8 &&
+                (req_sp.greedy || !wizza::core::spec_gate_pick());
+            const bool wz_phases = wz_safe && (req_phase_end >= 0 || req_code);
+            bool wz_in_reason = wz_phases && req_phase_end >= 0;
+            wizza::DraftLookahead wz_reason(o.draft_conf, wz_in_reason);
+            const double wz_code_start = wz_phases && req_code && o.draft_conf >= .15 && o.draft_conf <= .8
+                ? o.draft_conf * .85 : o.draft_conf;
+            wizza::DraftLookahead wz_answer(wz_code_start,
+                wz_phases || (wz_safe && wizza::enabled("WIZZA_DF2_ADAPTIVE")));
             const auto wz_before=drive.wz_pf;
+            std::fill(drive.wz_history.begin(),drive.wz_history.end(),wizza::ExpertHistory{});
             static const bool wz_edit=[] {auto v=std::getenv("WIZZA_EDIT");return !v || *v!='0';}();
             wizza::EditDraft wz_ed;
             bool wz_aligned=false;
@@ -23127,7 +23169,7 @@ int main(int argc, char** argv) {
                         wizza::spec::WindowRuleIn wr;
                         wr.use_mtp = use_mtp; wr.draft_on = draft_on; wr.df2_active = req_df2; wr.spec_cost = spec_cost; wr.first_window = first_window;
                         wr.chain_rows = chain_rows; wr.cap = S_mtp; wr.start = T; wr.spec_min_p = wz_budget.floor;
-                        wr.draft_conf = o.draft_conf; wr.dprob = dprob.data();
+                        wr.draft_conf = wz_in_reason ? wz_reason.threshold : wz_answer.threshold; wr.dprob = dprob.data();
                         T = wizza::spec::choose_window(wr);
                     }
                     if (first_window) T = merge_T > 0 ? merge_T : 1;
@@ -23576,11 +23618,13 @@ int main(int argc, char** argv) {
                     draft_offered += T - 1;
                     draft_accepted += a;
                 }
+                const bool wz_was_reason = wz_in_reason;
                 const bool initial_round = first_window;   // a single-row window: no proposal to learn from
                 first_window = false;
                 bool eos = false;
                 for (int i = merged ? a : 0; i <= a && produced_n < cap_now() && !eos; ++i) {   // (merged: row T-1 only)
                     std::printf("T %d\n", (int) outv[(size_t) i]);
+                    if (wz_in_reason && outv[(size_t)i] == req_phase_end) wz_in_reason = false;
                     if (hold_on && (int64_t) outv[(size_t) i] == req_hold_id) hold_on = false;
                     if (dump_on) dump_ids.push_back(outv[(size_t) i]);
                     if (req_logprobs >= 0) emit_lp_line(ver, i, outv[(size_t) i], req_logprobs, req_allowed);
@@ -23709,10 +23753,26 @@ int main(int argc, char** argv) {
                 else if (timed_round && !eos)   // a chained window: its MTP part, its chain, its cost
                     policy.observe_chain(T_mtp, chain_n, a, cm,
                                          std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
+                auto& wz_df2 = wz_was_reason ? wz_reason : wz_answer;
+                if (wz_df2.active && wz_was_reason == wz_in_reason && timed_round && !eos && !merged && !from_sfx &&
+                    !win_forced && chain_n==0 && T_mtp==T)
+                    wz_df2.observe(T_mtp,a,std::chrono::duration<double,std::milli>(Clock::now()-round0).count());
                 if (eos) { finish = "stop"; break; }
                 if (stop_req.load()) { finish = "cancel"; break; }
                 x = outv[(size_t) a];
                 p += a + 1;
+            }
+            if (wz_phases)
+                std::fprintf(stderr,"wizza dflash2: phase code=%d thinking=%d %.3f->%.3f answer=%d %.3f->%.3f\n",
+                    int(req_code),wz_reason.rounds,wz_reason.initial,wz_reason.threshold,
+                    wz_answer.rounds,wz_answer.initial,wz_answer.threshold);
+            else if (wz_answer.active)
+                std::fprintf(stderr,"wizza lookahead: samples=%d updates=%d confidence=%.3f -> %.3f\n",
+                    wz_answer.rounds,wz_answer.updates,wz_answer.initial,wz_answer.threshold);
+            if (!drive.wz_history.empty()) {
+                long long hits=0, trials=0;
+                for(const auto& layer:drive.wz_history){ hits+=layer.hits; trials+=layer.trials; }
+                std::fprintf(stderr,"wizza expert history: %lld hits / %lld predictions\n",hits,trials);
             }
             if (wz_budget.active || wz_prob || drive.wz_pf.active)
                 std::fprintf(stderr,"wizza budget: prob=%d adaptive=%d samples=%d updates=%d floor=%.3f prefetch=%lld skip=%lld cap_sum=%lld\n",

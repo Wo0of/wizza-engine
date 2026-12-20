@@ -1,11 +1,11 @@
 """
-WIZZA ENGINE v2.2 — UNIFIED MODEL AUTO-ROUTER & ZERO-CONFIG AUTO-PACKER
+WIZZA ENGINE v2.3 — UNIFIED MODEL AUTO-ROUTER & ZERO-CONFIG AUTO-PACKER
 =======================================================================
 Drop ANY `.gguf` model into `models/` (or pass any external path via
 `WIZZA.cmd run <path>` / `WIZZA.cmd <path>` / `wizza_server.py --model <path>`).
 
 The Unified Auto-Router inspects the GGUF binary header in <1 ms and automatically picks:
-  1. `bin/wizza-engine.exe` (40L) / `bin/wizza-flashnext.exe` (48L) — Wizza HyperCore v2.2 Fast-Path
+  1. `bin/wizza-engine.exe` (40L) / `bin/wizza-flashnext.exe` (48L) — Wizza HyperCore v2.3 Fast-Path
      for ANY `qwen4exp` model (Qwen4-35B-A3B, Qwen3.8-Flash-Next, any quant IQ1..Q8_0):
      - If `pack/` is missing or stale -> automatically runs pure-Wizza Auto-Pack (`tools/wizza_autopack.py`)
        in ~3-8s (zero external deps, atomic, bit-exact, auto-invalidates on GGUF swap)!
@@ -113,7 +113,7 @@ def _find_shared_qwen4_assets(wizza_root: Path, block_count: int) -> dict[str, P
     """
     Locate matching-geometry (40L Qwen4 vs 48L Flash-Next) lossless companion helpers
     (`dflash2-q4.pack`, `draft_vocab.bin`, `expert-profile.bin`) from installed Wizza models
-    so dropping a fresh GGUF quant works out of the box at full HyperCore v2.2 speed.
+    so dropping a fresh GGUF quant works out of the box at full HyperCore v2.3 speed.
     """
     out: dict[str, Path | None] = {"dflash2_path": None, "draft_vocab": None, "expert_profile": None}
     models_dir = wizza_root / "models"
@@ -304,7 +304,7 @@ def discover_models(wizza_root: Path) -> list[DiscoveredModel]:
 
             feats: list[str] = []
             if is_hypercore:
-                feats.append("HyperCore v2.2" if aux["pack_dir"] is not None else "HyperCore v2.2 (Auto-Pack)")
+                feats.append("HyperCore v2.3" if aux["pack_dir"] is not None else "HyperCore v2.3 (Auto-Pack)")
                 if aux["ple_path"]:
                     feats.append("PLE-SSD")
                 if aux["dflash2_path"]:
@@ -461,7 +461,7 @@ def build_auto_config(
     if hw is None:
         hw = probe_hardware(wizza_root)
 
-    # 4A. Auto-generate Wizza HyperCore v2.2 config (`bin/wizza-engine` 40L | `bin/wizza-flashnext` 48L)
+    # 4A. Auto-generate Wizza HyperCore v2.3 config (`bin/wizza-engine` 40L | `bin/wizza-flashnext` 48L)
     # Zero-config Auto-Pack: if ANY `qwen4exp` GGUF lacks a valid `pack/`, build it automatically in ~3-8s!
     pack_note = ""
     if chosen.backend == "hypercore" and chosen.arch == "qwen4exp" and chosen.block_count in (40, 48):
@@ -619,7 +619,7 @@ def build_auto_config(
         ])
         tok_dir = chosen.pack_dir / "tokenizer"
         cfg = {
-            "engine_brand": f"WIZZA ENGINE v2.2 — HYPERCORE ({chosen.title})",
+            "engine_brand": f"WIZZA ENGINE v2.3 — HYPERCORE ({chosen.title})",
             "exe": exe_rel,
             "auto_tune": True,
             "lib_dirs": ["bin"],
@@ -645,7 +645,7 @@ def build_auto_config(
             "args": args,
         }
         pseudo = wizza_root / "config" / f"wizza-auto-{chosen.key}.json"
-        return cfg, pseudo, f"Auto-Routed '{chosen.title}' (arch={chosen.arch}, {chosen.block_count}L) -> HyperCore v2.2 ({Path(exe_rel).name}){pack_note}"
+        return cfg, pseudo, f"Auto-Routed '{chosen.title}' (arch={chosen.arch}, {chosen.block_count}L) -> HyperCore v2.3 ({Path(exe_rel).name}){pack_note}"
 
     # 4B. Auto-generate Universal GGUF config (`bin/wizza-gguf.exe`) for ANY other architecture
     # Base flags stay hardware-neutral; `auto_tune_config()` (Real VRAM Budget Solver) then computes exact
@@ -718,7 +718,7 @@ def build_auto_config(
     u_args.append("--no-ui")
 
     cfg = {
-        "engine_brand": f"WIZZA ENGINE v2.0 — UNIVERSAL ({chosen.title})",
+        "engine_brand": f"WIZZA ENGINE v2.3 — UNIVERSAL ({chosen.title})",
         "engine_kind": "llamacpp",
         "family": chosen.arch,
         "drafter_label": drafter_lbl,

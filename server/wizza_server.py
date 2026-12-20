@@ -1,5 +1,5 @@
 """
-WIZZA ENGINE v2.0 — STANDALONE HYPERCORE GATEWAY & STUDIO SERVER
+WIZZA ENGINE v2.3 — STANDALONE HYPERCORE GATEWAY & STUDIO SERVER
 ================================================================
 100% Pure Wizza Python Server (stdlib + regex + jinja2).
 Zero dependency on external control packages or AppData runtimes.
@@ -42,6 +42,7 @@ if str(SERVER_DIR) not in sys.path:
 from wizza_autotune import AutoTuneReport, auto_tune_config, format_autotune_lines
 from wizza_engine import EngineError, WizzaEngineBridge, WizzaLlamaCppBridge, WizzaLogParser, WizzaNvml, WizzaWinSys
 from wizza_router import build_auto_config
+from wizza_phases import PhaseMeter
 from wizza_tokenizer import StreamUtf8Decoder, WizzaTokenizer, parse_qwen4_tool_calls
 
 WEB_DIR = WIZZA_ROOT / "web"
@@ -61,7 +62,7 @@ CONTENT_TYPES = {
 
 ARCHITECTURE_SPEC = {
     "engine": "WIZZA ENGINE",
-    "codename": "HYPERCORE v2.0",
+    "codename": "HYPERCORE v2.3",
     "target_model": "Qwen4-35B-A3B (IQ4_XS + Q5_1 Exact PLE + Adaptive Hybrid MTP/DFlash2)",
     "model_params": {
         "total_parameters": "35B (Mixture-of-Experts + Per-Layer N-Gram Embedding)",
@@ -460,9 +461,9 @@ def _print_wizza_banner(cfg_path: Path, cfg: dict[str, Any], host: str, port: in
             c_right = _lerp_rgb((150, 255, 30), (225, 255, 55), vy)
             print(_grad_text(line, (c_left, c_mid, c_right), bold=True))
         sub = (
-            "  [ UNIVERSAL GGUF v2.0 // 100% PURE WIZZA // CUDA IN-GRAPH MoE CACHE + FLASHATTN ]"
+            "  [ UNIVERSAL GGUF v2.3 // 100% PURE WIZZA // CUDA IN-GRAPH MoE CACHE + FLASHATTN ]"
             if is_universal
-            else "  [ HYPERCORE v2.0 // 100% PURE WIZZA // NVIDIA CUDA MULTI-SERIES + AVX-512 // 2MB PAGES ]"
+            else "  [ HYPERCORE v2.3 // 100% PURE WIZZA // NVIDIA CUDA MULTI-SERIES + AVX-512 // 2MB PAGES ]"
         )
         print(_grad_text(sub, ((0, 200, 105), (110, 250, 50), (210, 255, 35)), bold=True))
         rule = "  " + ("─" * 89)
@@ -475,7 +476,7 @@ def _print_wizza_banner(cfg_path: Path, cfg: dict[str, Any], host: str, port: in
         print(_grad_text(rule, ((190, 255, 35), (75, 220, 55), (0, 145, 75))) + "\n", flush=True)
     else:
         print("\n" + "\n".join(banner_lines))
-        print(f"  [ HYPERCORE v2.0 // PURE WIZZA // {preset_tag} // http://{disp_host}:{port}/ ]\n", flush=True)
+        print(f"  [ HYPERCORE v2.3 // PURE WIZZA // {preset_tag} // http://{disp_host}:{port}/ ]\n", flush=True)
 
 
 # ---------------------------------------------------------------------------
@@ -837,6 +838,7 @@ class _WizzaServerRuntime:
             self.engine: Any = WizzaLlamaCppBridge(cfg, self.log_path)
         else:
             self.engine = WizzaEngineBridge(cfg, self.log_path)
+            self.engine.bind_code_rows(self.tok)
 
         self.series_lock = threading.Lock()
         self.gpu_series: dict[str, collections.deque[float]] = {
@@ -923,6 +925,7 @@ class _WizzaServerRuntime:
         stop_list = list(stops or [])
         eos_ids = self.tok.eos_ids
         think_end_id = self.tok.think_end_id
+        meter = PhaseMeter(thinking_on, think_end_id, eos_ids)
         dec = StreamUtf8Decoder(self.tok)
 
         in_think = thinking_on
@@ -969,7 +972,8 @@ class _WizzaServerRuntime:
                 cancel_ev,
                 prompt_tail_text=drafter_txt,
                 has_tools=has_tools,
-                thinking_on=thinking_on,
+                thinking_on=in_think,
+                meter=meter,
             )
             try:
                 for tid in gen:
@@ -1007,6 +1011,7 @@ class _WizzaServerRuntime:
                         reasoning_tokens += 1
                         pending += piece
                         if "</think>" in pending:
+                            meter.thinking = False
                             before, after = pending.split("</think>", 1)
                             if before:
                                 reasoning_chunks.append(before)
@@ -1280,8 +1285,14 @@ class WizzaHTTPHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
         self._cors_headers()
-        self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.end_headers()
+            self.wfile.write(data)
+        except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
+            # Closing Studio can cancel an in-flight telemetry poll.
+            if not self.path.startswith("/api/wizza/telemetry"):
+                raise
+            self.close_connection = True
 
     def _send_text(self, code: int, text: str, ctype: str = "text/plain; charset=utf-8") -> None:
         data = text.encode("utf-8")
@@ -1442,7 +1453,7 @@ class WizzaHTTPHandler(BaseHTTPRequestHandler):
             disp_host = "127.0.0.1" if rt.host in ("0.0.0.0", "::", "") else rt.host
             self._send_json(200, {
                 "status": "online" if rt.engine.loaded else "loading",
-                "engine": str(rt.cfg.get("engine_brand") or "WIZZA ENGINE v2.0 — HYPERCORE"),
+                "engine": str(rt.cfg.get("engine_brand") or "WIZZA ENGINE v2.3 — HYPERCORE"),
                 "model": rt.model,
                 "aliases": list(rt.aliases),
                 "max_context": rt.engine.max_context,
@@ -2104,7 +2115,7 @@ def _watch_owner_stdin(srv: _WizzaHTTPServer) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     use_color = _install_wizza_console()
-    ap = argparse.ArgumentParser(description="Wizza Engine v2.0 — Standalone HyperCore Gateway")
+    ap = argparse.ArgumentParser(description="Wizza Engine v2.3 — Standalone HyperCore Gateway")
     ap.add_argument("--config", default=str(WIZZA_ROOT / "config" / "wizza-qwen4-hyper.json"))
     ap.add_argument("--model", default=None, help="Auto-route any model name, folder in models/, or .gguf path")
     ap.add_argument("--mode", default="focus", choices=["focus", "hyper", "turbo", "lossless"], help="HyperCore tuning mode when auto-routing qwen4exp")

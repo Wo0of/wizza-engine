@@ -795,15 +795,18 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
             }
         }
     }
+    const bool has_q8 = std::any_of(tensors_.begin(),tensors_.end(),
+        [](const Tensor& t){ return t.dtype=="q8_0"; });
+    const char* matrix_type = q4_ ? (has_q8 ? "Q4_0/Q8_0" : "Q4_0") : "Q8_0";
     const double head_mib = head_indexed_ ? 0.0 : (double) (n_dvocab_ * bind_row_bytes) / 1048576.0;
     if (ctx_cap_ > 0) {
         std::fprintf(stderr, "wizza dflash2: %lld-token draft head (%lld listed + %lld context rows, %.1f MiB%s), drafter %.0f MiB of VRAM (%s weights)\n",
                      (long long) n_dvocab_, (long long) ctx_base_, (long long) ctx_cap_, head_mib,
-                     head_indexed_ ? ", indexed" : "", (double) vram_ / 1048576.0, q4_ ? "Q4_0" : "Q8_0");
+                     head_indexed_ ? ", indexed" : "", (double) vram_ / 1048576.0, matrix_type);
     } else {
         std::fprintf(stderr, "wizza dflash2: %lld-token draft head (%.1f MiB%s), drafter %.0f MiB of VRAM (%s weights)\n", (long long) n_dvocab_,
                      head_mib, head_indexed_ ? ", indexed" : (dhead_shared_ ? ", the MTP drafter's copy, no second one" : ""),
-                     (double) vram_ / 1048576.0, q4_ ? "Q4_0" : "Q8_0");
+                     (double) vram_ / 1048576.0, matrix_type);
     }
     if (cb_pruned_slab_ != nullptr)
         std::fprintf(stderr, "wizza dflash2: selector codebooks: %lld pruned rows in VRAM (%.1f MiB VRAM, %.1f MiB host-mapped fallback)\n",
@@ -1372,9 +1375,25 @@ bool Dflash2Drafter::rebuild(int64_t lo, int64_t hi, int64_t* rebuilt, int64_t* 
     return true;
 }
 
-bool Dflash2Drafter::begin_request(const int32_t* ids, int64_t n, int64_t resume, bool* cold) {
+bool Dflash2Drafter::begin_request(const int32_t* ids, int64_t n, int64_t resume, bool* cold,
+                                    const std::vector<int32_t>* extra_vocab) {
     resume = std::max<int64_t>(0, std::min(resume, n));
-    ctx_update_request(ids, n, resume);
+    // Reconstruct only the dynamic head on a code request or after one.
+    // Never carry a language's additional candidates into another conversation.
+    const bool seeded = extra_vocab && !extra_vocab->empty() && ctx_cap_ > 0;
+    ctx_update_request(ids, n, (ctx_seeded_ || seeded) ? 0 : resume);
+    ctx_seeded_ = seeded;
+    if (seeded) {
+        const auto before = ctx_vocab_pend_.size();
+        // Keep at least a quarter of the original capacity available to generated identifiers.
+        const auto ceiling = (size_t)(ctx_cap_ * 3 / 4);
+        for (int32_t tok : *extra_vocab) {
+            if (ctx_vocab_pend_.size() >= ceiling || ctx_vocab_pend_.size() - before >= 256) break;
+            ctx_note(tok);
+        }
+        std::fprintf(stderr, "wizza dflash2: prompt rows=%zu code rows=%zu capacity=%lld\n",
+                     before, ctx_vocab_pend_.size()-before, (long long)ctx_cap_);
+    }
     if (cold) *cold = false;
     ++ring_stats.requests;
     last_rebuilt = last_missing = 0;

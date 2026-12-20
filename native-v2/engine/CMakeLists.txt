@@ -1,12 +1,12 @@
 # ==============================================================================
-# WIZZA ENGINE v2.2 — HYPERCORE (Qwen4-35B-A3B · Pure NVIDIA CUDA Multi-Series)
+# WIZZA ENGINE v2.3 — HYPERCORE (Qwen4-35B-A3B · Pure NVIDIA CUDA Multi-Series)
 # ==============================================================================
 # 100% Pure Wizza build targeting Qwen4-35B-A3B (q4_lite) on NVIDIA CUDA
 # Turing (sm_75), Ampere (sm_80/sm_86), Ada (sm_89), Hopper (sm_90),
 # and Blackwell (sm_120/sm_121 + PTX) with x86 AVX2 / AVX-512 hybrid CPU expert pool.
 # ==============================================================================
 cmake_minimum_required(VERSION 3.24)
-project(wizza VERSION 2.2.0 LANGUAGES CXX)
+project(wizza VERSION 2.3.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

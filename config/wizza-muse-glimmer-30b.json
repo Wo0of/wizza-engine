@@ -1,5 +1,5 @@
 {
-  "engine_brand": "WIZZA ENGINE v2.0 — MUSE GLIMMER 1.5 30B (IQ2_S · SM89 ADAPTIVE + BF16 KV + DFLASH-2)",
+  "engine_brand": "WIZZA ENGINE v2.3 — MUSE GLIMMER 1.5 30B (IQ2_S · SM89 ADAPTIVE + BF16 KV + DFLASH-2)",
   "engine_kind": "llamacpp",
   "family": "muse-glimmer",
   "direct_answer_prefill": true,

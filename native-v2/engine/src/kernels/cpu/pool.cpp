@@ -1696,12 +1696,18 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
 }
 
 void ExpertPool::prefetch_next(const L3Prefetch& q, const float* x, const int32_t* res_row) {
-    if (!static_slices_ || q.router == nullptr || q.nt <= 0 || q.top <= 0 || !q.blob) return;
+    if (!static_slices_ || q.nt <= 0 || q.top <= 0 || !q.blob) return;
+    if (!q.n_predicted && q.router == nullptr) return;
+    if (q.n_predicted < 0 || q.n_predicted > 2) return;
+    for(int i=0;i<q.n_predicted;++i)
+        if(q.predicted[i]<0 || q.predicted[i]>=q.n_expert || res_row[q.predicted[i]]>=0) return;
     wait_parked("before a prefetch");
     pfq_ = q;
-    pf_x_.assign(x, x + (size_t) q.nt * (size_t) q.n_embd);
-    pf_res_.assign(res_row, res_row + q.n_expert);
-    pf_logits_.resize((size_t) q.nt * (size_t) q.n_expert);
+    if (!q.n_predicted) {
+        pf_x_.assign(x, x + (size_t) q.nt * (size_t) q.n_embd);
+        pf_res_.assign(res_row, res_row + q.n_expert);
+        pf_logits_.resize((size_t) q.nt * (size_t) q.n_expert);
+    }
     pf_arrive_.store(0, std::memory_order_relaxed);
     mode_ = 9;
     njobs_ = n_;
@@ -1714,6 +1720,11 @@ void ExpertPool::prefetch_task(int j) {
     const L3Prefetch& q = pfq_;
     const int W = n_;
     auto stop = [&] { return pf_abort_.load(std::memory_order_acquire); };
+    int picks[16];
+    int np = q.n_predicted;
+    if (np) {
+        for (int i=0;i<np;++i) picks[i]=q.predicted[i];
+    } else {
     // 1. this worker's experts of the router: logits [t][e] for e in [e0, e1)
     const int e0 = q.n_expert * j / W, e1 = q.n_expert * (j + 1) / W, ne = e1 - e0;
     if (ne > 0) {
@@ -1786,8 +1797,6 @@ void ExpertPool::prefetch_task(int j) {
         for (int r = 0; r < k; ++r)
             if (pf_res_[(size_t) order[(size_t) r]] < 0) votes[(size_t) order[(size_t) r]] += k - r;
     }
-    int picks[16];
-    int np = 0;
     const int top = (std::min)(q.top, 16);
     for (int p = 0; p < top; ++p) {
         int best = -1;
@@ -1796,6 +1805,7 @@ void ExpertPool::prefetch_task(int j) {
         if (best < 0) break;
         picks[np++] = best;
         votes[(size_t) best] = 0;
+    }
     }
     // 4. read this worker's slices of the picked blobs: the gate and up rows [ff*j/W, ff*(j+1)/W), the down rows
     // [embd*j/W, embd*(j+1)/W) - exactly the rows the static phases give this worker

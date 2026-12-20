@@ -1,5 +1,5 @@
 """
-WIZZA ENGINE v2.0 — NATIVE PROCESS BRIDGE, NVML TELEMETRY & LOG PARSER
+WIZZA ENGINE v2.3 — NATIVE PROCESS BRIDGE, NVML TELEMETRY & LOG PARSER
 ======================================================================
 100% pure Wizza implementation using Python stdlib + ctypes (nvml.dll / kernel32.dll).
 Zero dependency on external control packages.
@@ -22,6 +22,11 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any, Iterator
+
+if __package__:
+    from .wizza_phases import CodeRows, PhaseMeter, draft_keys
+else:
+    from wizza_phases import CodeRows, PhaseMeter, draft_keys
 
 
 # ---------------------------------------------------------------------------
@@ -325,7 +330,7 @@ class WizzaLogParser:
             self._prefill_samples.clear()
             self.state = self._fresh_state()
             s = self.state
-            self._recent_logs.append("Wizza HyperCore v2.0 native engine booted")
+            self._recent_logs.append("Wizza HyperCore v2.3 native engine booted")
             return
 
         if any(k in stripped for k in ("wizza ", "wizza:", "wizza-", "decode expert cache", "expert cache ", "elastic K/V", "DFlash2", "large pages")):
@@ -543,6 +548,8 @@ class WizzaEngineBridge:
         self.env_cfg: dict[str, str] = {str(k): str(v) for k, v in (cfg.get("env") or {}).items()}
         self.lib_dirs: list[str] = list(cfg.get("lib_dirs") or [])
         self.auto_lang_drafter = self.env_cfg.get("WIZZA_DRAFT_AUTO_LANG") == "1"
+        self.phase_supported = False
+        self.code_rows = None
 
         self.proc: subprocess.Popen[str] | None = None
         self._log_fh: Any = None
@@ -644,7 +651,7 @@ class WizzaEngineBridge:
                     detail = s.split("elastic K/V:", 1)[1].split(";")[0].strip()
                     say("kv", f"[wizza] boot 5/6  Elastic INT8 K/V ready: {detail}")
                 elif "DFlash2 drafter on" in s:
-                    say("df2", "[wizza] boot 6/6  DFlash2 Q4 drafter + CUDA graphs captured (window <= 8)")
+                    say("df2", "[wizza] boot 6/6  DFlash2 drafter ready · " + s.split("); ")[-1])
                 elif "WIZZA_VERIFY_DEVICE_HITS=1" in s:
                     say("dh", "[wizza] boot 6/6  DeviceHits ON (--pcie-frac 0, zero PCIe flag spins)")
                 elif "MiB of VRAM free with everything loaded" in s:
@@ -683,7 +690,7 @@ class WizzaEngineBridge:
         self._log_fh.write(f"[wizza] {time.strftime('%Y-%m-%d %H:%M:%S')} engine started: {' '.join(cmd)}\n")
         self._log_fh.flush()
 
-        print(f"[wizza-hypercore] Launching native HyperCore v2.0 ({len(self.args)} precision args)", flush=True)
+        print(f"[wizza-hypercore] Launching native HyperCore v2.3 ({len(self.args)} precision args)", flush=True)
         self._lines = queue.Queue()
         creation = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
         if sys.platform == "win32" and os.environ.get("WIZZA_NO_PRIO", "0") != "1":
@@ -729,6 +736,7 @@ class WizzaEngineBridge:
                     parts = line.split()
                     if len(parts) >= 2 and parts[1].isdigit():
                         self.max_context = int(parts[1])
+                    self.phase_supported = "df2phase" in parts and "--draft-model" in self.args
                     self.loaded = True
                     self.gen_id += 1
                     with self._state_lock:
@@ -838,6 +846,11 @@ class WizzaEngineBridge:
         re.I,
     )
 
+    def bind_code_rows(self, tokenizer):
+        if "--draft-model" in self.args and "--mtp-draft-vocab" in self.args:
+            path = self.args[self.args.index("--mtp-draft-vocab") + 1]
+            self.code_rows = CodeRows(tokenizer, Path(self.cwd) / path)
+
     def choose_drafter(
         self,
         prompt_tail_text: str,
@@ -892,6 +905,7 @@ class WizzaEngineBridge:
         prompt_tail_text: str = "",
         has_tools: bool = False,
         thinking_on: bool = False,
+        meter: PhaseMeter | None = None,
     ) -> Iterator[int]:
         """Stream generated token IDs from wizza-engine.exe (FIFO serialized)."""
         if not self.loaded or self.proc is None or self.proc.poll() is not None:
@@ -922,6 +936,8 @@ class WizzaEngineBridge:
 
                 max_new = max(1, min(int(max_new), max(1, self.max_context - len(prompt_ids) - 8)))
                 keys_str = self._format_sampling_keys(samp)
+                meter = meter or PhaseMeter(thinking_on, -1)
+                keys_str += draft_keys(self, prompt_tail_text, thinking_on, meter.end_id, chosen_draft)
                 ids_csv = ",".join(str(int(t)) for t in prompt_ids)
                 req_line = f"GEN {max_new}{keys_str} {ids_csv}"
 
@@ -950,8 +966,10 @@ class WizzaEngineBridge:
                 finish = "stop"
                 stop_sent = False
 
+                meter.start(t_start, thinking_on)
                 with self._state_lock:
                     self._live.update(
+                        **meter.snapshot(),
                         state="reading",
                         prompt_tokens=len(prompt_ids),
                         prompt_read=0,
@@ -962,7 +980,7 @@ class WizzaEngineBridge:
                         max_tokens=max_new,
                         tok_s=None,
                         prefill_tok_s_mean=None,
-                        phase="answering",
+                        phase="thinking" if thinking_on else "answering",
                     )
 
                 def _parse_done(raw_line: str) -> dict[str, Any]:
@@ -1019,6 +1037,7 @@ class WizzaEngineBridge:
                         if line.startswith("T "):
                             tid = int(line[2:].strip())
                             now = time.perf_counter()
+                            meter.token(tid, now)
                             if t_first is None:
                                 t_first = now
                             gen_cnt += 1
@@ -1026,6 +1045,8 @@ class WizzaEngineBridge:
                             cur_tps = round((gen_cnt - 1) / dt, 2) if gen_cnt > 1 and dt > 0.001 else None
                             with self._state_lock:
                                 self._live.update(
+                                    **meter.snapshot(),
+                                    phase="thinking" if meter.thinking else "answering",
                                     state="generating",
                                     generated=gen_cnt,
                                     elapsed_s=round(now - t_start, 2),
@@ -1136,6 +1157,7 @@ class WizzaEngineBridge:
                         "reused": reused,
                         "prompt_read": max(0, len(prompt_ids) - reused),
                         "prompt_ms": round(p_ms, 1),
+                        **meter.snapshot(),
                         "output_tokens": gen_cnt,
                         "first_engine_token_s": round((t_first - t_start), 3) if t_first else total_s,
                         "decode_tok_s": d_tps,

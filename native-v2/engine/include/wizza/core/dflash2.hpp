@@ -106,7 +106,8 @@ public:
     ///   - a parked lineage (kept in the stash when another conversation took over) agrees: it is swapped in and the window rebuilt from its log;
     ///   - neither: the ring starts over and `*cold` is set (the drafts are poor for the first rounds, never wrong: the verify decides).
     /// `*cold` is also set when some of the window's rows could not be rebuilt (never logged).
-    bool begin_request(const int32_t* ids, int64_t n, int64_t resume, bool* cold);
+    bool begin_request(const int32_t* ids, int64_t n, int64_t resume, bool* cold,
+                       const std::vector<int32_t>* extra_vocab = nullptr);
     /// RING LOG (WIZZA_DF2_RING_LOG=0 turns it off, which restores the pre-log behaviour for A/Bs).  Every context update copies the activation rows the K/V of all
     /// five layers are computed from (the int8 codes and block scales after hidden_norm: 2560 + 320 bytes a position, 2.9 KB, against 40 KB of K/V and 51 KB of taps)
     /// into a host log of the lineage; a rebuild runs the layers' K/V projections, norms, rope and ring writes over the logged rows, with the same kernels, so the
@@ -236,6 +237,7 @@ private:
     const void* full_head_w_ = nullptr;
     int64_t head_row_bytes_ = 0;
     int64_t ctx_base_ = 0;
+    bool ctx_seeded_ = false;
     int64_t ctx_cap_ = 0;
     int64_t ctx_used_ = 0;
     bool ctx_needs_clear_ = false;

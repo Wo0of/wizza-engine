@@ -191,6 +191,19 @@ header{padding:0 6px}.model{gap:5px;padding:7px;font-size:14px}.model>svg{displa
 .context{height:9px;margin-bottom:10px}
 #ctxReuse,.legend #reuseCount:before{background:var(--green)}
 #ctxInput,.legend #newCount:before{background:var(--accent)}
+.phaseReadout:not([hidden]){display:grid;grid-template-columns:repeat(3,minmax(0,1fr));margin-top:18px;gap:12px;font-variant-numeric:tabular-nums}
+.phaseReadout>div{display:flex;flex-direction:column;gap:3px}
+.phaseReadout>div+div{padding-left:clamp(12px,2cqw,24px);border-left:1px solid var(--line)}
+.phaseReadout span,.phaseReadout small{font-size:12px;color:var(--sub)}
+.phaseReadout strong{font:560 clamp(16px,2.2cqw,22px)/1.35 var(--display);color:var(--ink);letter-spacing:-.03em}
+.phaseReadout[data-active=thinking] [data-phase=thinking] strong,
+.phaseReadout[data-active=answering] [data-phase=answering] strong{color:var(--accent)}
+@container (max-width:480px){
+ .phaseReadout:not([hidden]){gap:10px;grid-template-columns:repeat(2,minmax(0,1fr))}
+ .phaseReadout>div:last-child{grid-column:1/-1;flex-direction:row;align-items:baseline;gap:10px;border:0;padding:0}
+ .phaseReadout>div:last-child small{display:none}
+}
+
 #ctxOut,.legend #outCount:before{background:#9081ce}
 .legend{gap:6px 18px;font-size:12px}
 .signals{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));padding:18px 0;gap:16px 0}

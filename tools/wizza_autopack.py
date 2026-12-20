@@ -1,5 +1,5 @@
 """
-WIZZA ENGINE v2.2 — ZERO-CONFIG PURE WIZZA AUTO-PACKER
+WIZZA ENGINE v2.3 — ZERO-CONFIG PURE WIZZA AUTO-PACKER
 ======================================================
 100% self-contained Wizza pack builder for Qwen4-35B-A3B (40L) & Qwen3.8-Flash-Next (48L)
 and any `qwen4exp` GGUF quantization (single-shard or multi-shard, split mid-layer, Hadamard APR).
@@ -11,7 +11,7 @@ Key advantages:
   - Automatic lossless/round-to-nearest-even BF16/F16/F32 dense conversion with NaN/Inf guards.
   - Dynamic expert count detection (256, 512, or pruned models) + zero-copy GGUF expert offsets.
   - Self-contained GGUF tokenizer & Jinja chat template exporter (`pack/tokenizer/`).
-  - Crash-safe atomic publishing (`native_experts.txt` committed last) + source GGUF fingerprint
+  - Per-file atomic index publishing, a checksummed manifest and GGUF source fingerprint
     tracking (`wizza_pack_meta.json`) that automatically invalidates & repacks if the GGUF changes.
 """
 from __future__ import annotations
@@ -25,6 +25,7 @@ import shutil
 import struct
 import sys
 import time
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -296,7 +297,7 @@ class WizzaGgufFile:
                 key = read_str()
                 vtype = struct.unpack("<I", fh.read(4))[0]
                 if vtype == _MV_ARRAY:
-                    keep = (self._load_arrays is None) or (key in self._load_arrays)
+                    keep = (self._load_arrays is None) or (key in self._load_arrays) or key.startswith("prism.hadamard.signs.")
                     val = read_val(vtype, keep)
                     if keep:
                         self.metadata[key] = val
@@ -619,8 +620,69 @@ def compute_source_fingerprint(primary: Path) -> list[dict[str, Any]]:
     return [_fast_file_signature(s) for s in resolve_shards(primary)]
 
 
+def _index_digests(index: bytes, experts: bytes) -> dict[str, str]:
+    return {"index.txt": hashlib.sha256(index).hexdigest(),
+            "native_experts.txt": hashlib.sha256(experts).hexdigest()}
+
+
+def _atomic_bytes(path: Path, data: bytes) -> None:
+    """Do not expose a partially written table or manifest."""
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        tmp = Path(stream.name)
+        try:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        except BaseException:
+            stream.close()
+            tmp.unlink(missing_ok=True)
+            raise
+    try:
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _publish_manifest(path: Path, data: dict[str, Any]) -> None:
+    _atomic_bytes(path, (json.dumps(data, indent=2) + "\n").encode("utf-8"))
+
+
+def _check_tokenizer(out: Path, meta: dict[str, Any]) -> None:
+    tok = out / "tokenizer"
+    tokens = meta["tokenizer.ggml.tokens"]
+    if json.loads((tok / "vocab.json").read_text("utf-8")) != {s: i for i, s in enumerate(tokens)}:
+        raise ValueError("Existing tokenizer vocabulary differs from GGUF")
+    if json.loads((tok / "token_type.json").read_text("utf-8")) != (meta.get("tokenizer.ggml.token_type") or [1] * len(tokens)):
+        raise ValueError("Existing token types differ from GGUF")
+    if (tok / "merges.txt").read_text("utf-8").splitlines() != (meta.get("tokenizer.ggml.merges") or []):
+        raise ValueError("Existing tokenizer merges differ from GGUF")
+    if (tok / "chat_template.jinja").read_text("utf-8") != (meta.get("tokenizer.chat_template") or "").replace("\r\n", "\n"):
+        raise ValueError("Existing chat template differs from GGUF")
+    cfg = json.loads((tok / "tokenizer.json").read_text("utf-8"))
+    if cfg.get("vocab_size") != len(tokens):
+        raise ValueError("Tokenizer size differs from GGUF")
+    for key in ("tokenizer.ggml.eos_token_id", "tokenizer.ggml.bos_token_id", "tokenizer.ggml.padding_token_id"):
+        if key in meta and meta[key] != cfg.get("special_ids", {}).get(key):
+            raise ValueError(f"Tokenizer mismatch for {key}")
+
+
+def _copy_dense_bytes(source: Any, dest: Any, nbytes: int, name: str, verify: bool) -> None:
+    """Stream native float tensors with bounded memory, preserving every byte."""
+    while nbytes:
+        size = min(nbytes, 4 << 20)
+        block = source.read(size)
+        if len(block) != size:
+            raise IOError(f"Short GGUF read for {name}")
+        if verify:
+            if dest.read(size) != block:
+                raise ValueError(f"dense.bin differs from GGUF at {name}")
+        elif dest.write(block) != size:
+            raise IOError(f"Short dense.bin write for {name}")
+        nbytes -= size
+
+
 def pack_is_valid(pack_dir: Path, primary_gguf: Path) -> tuple[bool, str]:
-    """Fast (<2 ms) check whether `pack_dir` is complete and matches `primary_gguf`."""
+    """Check source samples, index digests and pool size. Use --verify-index for a full audit."""
     req = [
         pack_dir / "dense.bin",
         pack_dir / "index.txt",
@@ -638,9 +700,18 @@ def pack_is_valid(pack_dir: Path, primary_gguf: Path) -> tuple[bool, str]:
         try:
             meta = json.loads(meta_p.read_text(encoding="utf-8"))
             cur = compute_source_fingerprint(primary_gguf)
-            if meta.get("schema") == 1 and meta.get("source_shards") == cur:
-                return True, "verified (wizza_pack_meta.json matches)"
-            return False, "source GGUF changed since pack was built"
+            if meta.get("source_shards") != cur:
+                return False, "source GGUF changed since pack was built"
+            if meta.get("schema") not in (1, 2):
+                return False, "unsupported pack manifest"
+            if (meta["schema"] == 2 or "dense_bytes" in meta) and meta.get("dense_bytes") != (pack_dir / "dense.bin").stat().st_size:
+                return False, "dense.bin size mismatch"
+            if meta["schema"] == 2:
+                digests = _index_digests((pack_dir / "index.txt").read_bytes(),
+                                         (pack_dir / "native_experts.txt").read_bytes())
+                if digests != meta.get("index_sha256"):
+                    return False, "native index digest mismatch"
+            return True, "verified (wizza_pack_meta.json matches)"
         except Exception as exc:
             return False, f"meta check failed: {exc}"
 
@@ -812,10 +883,11 @@ def build_wizza_pack(
     compat_bf16: bool = True,
     force: bool = False,
     log: Callable[[str], None] | None = None,
+    index_mode: str | None = None,
 ) -> AutoPackResult:
     """
     Build (or verify reuse of) a 100% pure Wizza HyperCore `pack/` directory for ANY `qwen4exp` GGUF.
-    Atomic & crash-safe: publishes `native_experts.txt` last only after every byte is flushed & verified.
+    Index audits compare offsets and dense bytes before writing any tables.
     """
     def emit(msg: str) -> None:
         if log is not None:
@@ -825,7 +897,10 @@ def build_wizza_pack(
     primary = Path(primary_gguf).resolve()
     out = Path(pack_dir).resolve()
 
-    if not force:
+    if index_mode not in (None, "verify", "upgrade", "repair") or (force and index_mode):
+        raise ValueError("Choose one index action or a full build")
+    audit = index_mode is not None
+    if not force and not audit:
         ok, why = pack_is_valid(out, primary)
         if ok:
             return AutoPackResult(
@@ -842,9 +917,11 @@ def build_wizza_pack(
             )
 
     shards = resolve_shards(primary)
+    primary = shards[0]
+    signature = compute_source_fingerprint(primary)
     emit(f"[wizza-pack] Scanning {len(shards)} GGUF shard(s): {primary.name}")
 
-    # Load full metadata (including tokenizer arrays) from shard 0, lightweight headers from other shards
+    # Load only arrays consumed by this pack format.
     want_arrays = {
         "tokenizer.ggml.tokens",
         "tokenizer.ggml.token_type",
@@ -856,8 +933,8 @@ def build_wizza_pack(
     }
     files: list[WizzaGgufFile] = []
     for idx, sp in enumerate(shards):
-        # Also keep any prism.hadamard.signs.* arrays on shard 0
-        g = WizzaGgufFile(sp, load_arrays=None if idx == 0 else set())
+        # Hadamard sign vectors have dynamic names and are retained by the reader.
+        g = WizzaGgufFile(sp, load_arrays=want_arrays if idx == 0 else set())
         files.append(g)
 
     meta0 = files[0].metadata
@@ -917,14 +994,14 @@ def build_wizza_pack(
 
     emit(f"[wizza-pack] Detected qwen4exp ({n_layers} layers, {n_expert} experts/layer) — packing dense weights & index...")
 
-    out.mkdir(parents=True, exist_ok=True)
+    if not audit:
+        out.mkdir(parents=True, exist_ok=True)
     dense_tmp = out / "dense.bin.tmp"
     index_tmp = out / "index.txt.tmp"
     ne_tmp = out / "native_experts.txt.tmp"
     conv_tmp = out / "conversions.json.tmp"
-    meta_tmp = out / "wizza_pack_meta.json.tmp"
     tok_tmp = out / "tokenizer.tmp"
-    if tok_tmp.exists():
+    if not audit and tok_tmp.exists():
         shutil.rmtree(tok_tmp, ignore_errors=True)
 
     # Open read-only binary handles for all shards (zero mmap buffer-lifetime pitfalls)
@@ -947,7 +1024,7 @@ def build_wizza_pack(
         index_ver = 4 if max_ndims >= 3 else 3
         zeros = b"\x00" * PACK_ALIGN
 
-        with dense_tmp.open("wb") as df:
+        with ((out / "dense.bin").open("rb") if audit else dense_tmp.open("wb")) as df:
             for name in non_expert_names:
                 g, t = where[name]
                 ne0 = t.dims[0] if len(t.dims) >= 1 else 0
@@ -958,22 +1035,32 @@ def build_wizza_pack(
                     fh_in = fhs[g.path]
                     start = g.data_start + t.offset
                     fh_in.seek(start)
-                    buf = fh_in.read(t.nbytes)
-                    if len(buf) != t.nbytes:
-                        raise IOError(f"{g.path.name}: short read on tensor '{t.name}'")
-                    raw = np.frombuffer(buf, dtype=np.uint8)
-                    kind, payload, rec = _convert_dense_tensor(t, raw, compat_bf16=compat_bf16)
-                    if rec is not None:
-                        rec["shard"] = g.path.name
-                        conversions.append(rec)
-                    # Pad to 64-byte alignment
                     pad = (-cur_off) & (PACK_ALIGN - 1)
                     if pad:
-                        df.write(zeros[:pad])
+                        if audit:
+                            df.seek(pad, os.SEEK_CUR)
+                        else:
+                            df.write(zeros[:pad])
                         cur_off += pad
                     src_off = cur_off
-                    nb = len(payload)
-                    df.write(payload)
+                    if t.type_name in FLOAT_TYPES and _target_form(name) in (None, t.type_name):
+                        kind, nb = INDEX_KIND[t.type_name], t.nbytes
+                        _copy_dense_bytes(fh_in, df, nb, name, audit)
+                    else:
+                        buf = fh_in.read(t.nbytes)
+                        if len(buf) != t.nbytes:
+                            raise IOError(f"{g.path.name}: short read on tensor '{t.name}'")
+                        kind, payload, rec = _convert_dense_tensor(
+                            t, np.frombuffer(buf, dtype=np.uint8), compat_bf16=compat_bf16)
+                        if rec is not None:
+                            rec["shard"] = g.path.name
+                            conversions.append(rec)
+                        nb = len(payload)
+                        if audit:
+                            if df.read(nb) != payload:
+                                raise ValueError(f"dense.bin mismatch at {name}")
+                        else:
+                            df.write(payload)
                     cur_off += nb
                     if index_ver >= 4:
                         index_rows.append(f"{name} 0 {kind} {src_off} {nb} {src_off} {nb} {ne0} {ne1} {ne2} 0 0 1 0 0 0 0 0 0 0")
@@ -990,10 +1077,12 @@ def build_wizza_pack(
             # Final align pad so pool size is exact multiple of 64
             end_pad = (-cur_off) & (PACK_ALIGN - 1)
             if end_pad:
-                df.write(zeros[:end_pad])
+                if not audit:
+                    df.write(zeros[:end_pad])
                 cur_off += end_pad
-            df.flush()
-            os.fsync(df.fileno())
+            if not audit:
+                df.flush()
+                os.fsync(df.fileno())
     finally:
         for fh in fhs.values():
             fh.close()
@@ -1008,6 +1097,9 @@ def build_wizza_pack(
         g_g, t_g = roles["gate"]
         g_u, t_u = roles["up"]
         g_d, t_d = roles["down"]
+        if (n_expert <= 0 or len(t_g.dims) != 3 or t_g.dims != t_u.dims or
+                t_d.dims != (t_g.dims[1], t_g.dims[0], n_expert)):
+            raise ValueError(f"Layer {l}: expert gate, up and down shapes disagree")
         if t_g.type_id != t_u.type_id:
             raise ValueError(f"Layer {l}: gate ({t_g.type_name}) and up ({t_u.type_name}) expert types differ")
         gu_type = t_g.type_id
@@ -1048,7 +1140,65 @@ def build_wizza_pack(
         f"# align {PACK_ALIGN} pool {cur_off} tensors {len(index_rows)}\n"
     )
 
-    # Export tokenizer to temp dir, then atomically swap into place
+    meta_payload = {
+        "schema": 2,
+        "tool": "tools/wizza_autopack.py",
+        "wizza_version": "2.3.0",
+        "arch": arch,
+        "n_layers": n_layers,
+        "n_expert": n_expert,
+        "dense_bytes": cur_off,
+        "n_tensors": len(index_rows),
+        "n_converted": len(conversions),
+        "source_shards": signature,
+    }
+    if audit:
+        if (out / "dense.bin").stat().st_size != cur_off:
+            raise ValueError("dense.bin length differs from the generated index")
+        _check_tokenizer(out, meta0)
+        token_map = _build_engram_token_map(meta0)
+        map_path = out / "engram_token_map.bin"
+        if map_path.exists() != (token_map is not None) or (
+                token_map is not None and map_path.read_bytes() != token_map.tobytes()):
+            raise ValueError("Engram token map differs from GGUF")
+        names = ("index.txt", "native_experts.txt")
+        if index_mode == "repair":
+            raw = [(header + "\n".join(rows) + "\n").encode("utf-8")
+                   for header, rows in ((idx_header, index_rows), (ne_header, ne_lines))]
+        else:
+            raw = [(out / name).read_bytes() for name in names]
+            for data, expected, label in zip(raw, (index_rows, ne_lines), names):
+                lines = data.decode("utf-8").splitlines()
+                rows = [line.split() for line in lines if line.strip() and not line.lstrip().startswith("#")]
+                if rows != [line.split() for line in expected]:
+                    raise ValueError(f"{label} does not match GGUF layout")
+            idx = raw[0].decode("utf-8").splitlines()
+            ne = raw[1].decode("utf-8").splitlines()
+            if (len(idx) < 2 or not ne or not idx[0].endswith(" from " + primary.name)
+                    or not re.match(rf"^# (?:strata|wizza) pack index v{index_ver}\b", idx[0])
+                    or idx[1] != idx_header.splitlines()[1]
+                    or ne[0].replace("# strata ", "# wizza ", 1) != ne_header.rstrip()):
+                raise ValueError("Unexpected index version, source name, or layout header")
+        if (out / "hadamard.txt").exists() != (had_text is not None):
+            raise ValueError("Hadamard layout mismatch")
+        if had_text is not None and (out / "hadamard.txt").read_text("utf-8") != had_text:
+            raise ValueError("Hadamard signs mismatch")
+        if compute_source_fingerprint(primary) != signature:
+            raise ValueError("GGUF changed during verification")
+        meta_payload["index_sha256"] = _index_digests(*raw)
+        if index_mode == "repair":
+            for name, data in zip(names, raw):
+                _atomic_bytes(out / name, data)
+        if index_mode != "verify":
+            _publish_manifest(out / "wizza_pack_meta.json", meta_payload)
+        reason = {"verify": "index verified", "upgrade": "index verified and manifest upgraded",
+                  "repair": "native tables regenerated from GGUF"}[index_mode]
+        emit(f"[wizza-pack] {reason}: {len(index_rows)} tensors, {n_layers*n_expert} experts, {cur_off} dense bytes")
+        return AutoPackResult(out, primary, False, n_layers, n_expert, cur_off, len(index_rows),
+                              len(conversions), round(time.perf_counter() - t0, 3), reason)
+
+    if compute_source_fingerprint(primary) != signature:
+        raise ValueError("GGUF changed while building the pack")
     _export_tokenizer(meta0, tok_tmp)
     tok_dst = out / "tokenizer"
     if tok_dst.exists():
@@ -1085,27 +1235,14 @@ def build_wizza_pack(
     }
     conv_tmp.write_text(json.dumps(conv_payload, indent=1) + "\n", encoding="utf-8", newline="\n")
 
-    meta_payload = {
-        "schema": 1,
-        "tool": "tools/wizza_autopack.py",
-        "wizza_version": "2.2.0",
-        "arch": arch,
-        "n_layers": n_layers,
-        "n_expert": n_expert,
-        "dense_bytes": cur_off,
-        "n_tensors": len(index_rows),
-        "n_converted": len(conversions),
-        "source_shards": compute_source_fingerprint(primary),
-    }
-    meta_tmp.write_text(json.dumps(meta_payload, indent=2) + "\n", encoding="utf-8", newline="\n")
     ne_tmp.write_text(ne_header + "\n".join(ne_lines) + "\n", encoding="utf-8", newline="\n")
 
     dense_tmp.replace(out / "dense.bin")
     index_tmp.replace(out / "index.txt")
     conv_tmp.replace(out / "conversions.json")
-    meta_tmp.replace(out / "wizza_pack_meta.json")
-    # Completion marker committed LAST so an interrupted pack is never treated as valid
+    meta_payload["index_sha256"] = _index_digests((out / "index.txt").read_bytes(), ne_tmp.read_bytes())
     ne_tmp.replace(out / "native_experts.txt")
+    _publish_manifest(out / "wizza_pack_meta.json", meta_payload)
 
     elapsed = round(time.perf_counter() - t0, 2)
     emit(
@@ -1137,14 +1274,29 @@ def ensure_wizza_pack(
     """Ensure a valid Wizza HyperCore `pack/` exists for `primary_gguf`, auto-packing if needed."""
     p = Path(primary_gguf).resolve()
     target = Path(pack_dir).resolve() if pack_dir is not None else (p.parent / "pack")
+    if not force and (target / "wizza_pack_meta.json").is_file():
+        ok, reason = pack_is_valid(target, p)
+        if ok:
+            return AutoPackResult(target, p, False, 0, 0, (target / "dense.bin").stat().st_size, 0, 0, 0, reason)
+        if reason in {"missing index.txt", "missing native_experts.txt", "native index digest mismatch"}:
+            # Only reuse a matching source. Never fall back to overwriting weights on audit failure.
+            meta = json.loads((target / "wizza_pack_meta.json").read_text("utf-8"))
+            if meta.get("schema") == 2 and meta.get("source_shards") == compute_source_fingerprint(p):
+                return build_wizza_pack(p, target, index_mode="repair", log=log)
     return build_wizza_pack(p, target, compat_bf16=True, force=force, log=log)
 
 
 def _cli_main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Wizza Engine v2.2 — Pure Zero-Config Auto-Packer for qwen4exp GGUFs")
+    ap = argparse.ArgumentParser(description="Wizza Engine v2.3 — Pure Zero-Config Auto-Packer for qwen4exp GGUFs")
     ap.add_argument("--gguf", required=True, help="Path to primary .gguf (or shard 00001-of-NNNNN)")
     ap.add_argument("--out", default="", help="Output pack directory (default: <gguf-dir>/pack)")
-    ap.add_argument("--force", action="store_true", help="Force rebuild even if existing pack is valid")
+    actions = ap.add_mutually_exclusive_group()
+    actions.add_argument("--force", action="store_true", help="Force rebuild even if existing pack is valid")
+    actions.add_argument("--verify-index", dest="index_mode", action="store_const", const="verify",
+                         help="Read-only GGUF layout and dense payload audit")
+    actions.add_argument("--repair-index", dest="index_mode", action="store_const", const="repair",
+                         help="Regenerate native indexes after checking existing dense bytes and tokenizer")
+    actions.add_argument("--upgrade-index", dest="index_mode", action="store_const", const="upgrade", help="Audit and add index checksums without rewriting weights")
     ap.add_argument("--no-compat-bf16", action="store_true", help="Refuse quantized->BF16 dense conversions")
     ns = ap.parse_args(argv)
 
@@ -1155,9 +1307,10 @@ def _cli_main(argv: list[str] | None = None) -> int:
         out_p,
         compat_bf16=(not ns.no_compat_bf16),
         force=ns.force,
+        index_mode=ns.index_mode,
         log=lambda m: print(m, flush=True),
     )
-    if not res.rebuilt:
+    if not res.rebuilt and not ns.index_mode:
         print(f"[wizza-pack] Already valid ({res.reason}): {res.pack_dir}")
     return 0
 

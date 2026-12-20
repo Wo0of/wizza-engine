@@ -8,13 +8,13 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/siriwiz/wizza-engine/releases/tag/v2.2.0"><img src="https://img.shields.io/badge/release-v2.2.0-BDFF39?style=for-the-badge&amp;logo=github&amp;logoColor=070B07&amp;labelColor=111911" alt="Release v2.2.0"></a>
-  <a href="https://huggingface.co/siriwiz/Qwen4-35B-A3B-Uncensored-Wizza-Pack"><img src="https://img.shields.io/badge/Model%20Pack-Hugging%20Face-FFD21E?style=for-the-badge&amp;logo=huggingface&amp;logoColor=FFD21E&amp;labelColor=111911" alt="Model pack on Hugging Face"></a>
-  <a href="native-v2/build.cmd"><img src="https://img.shields.io/badge/CUDA-sm__75%20%E2%86%92%20sm__121%20%2B%20DGX%20Spark-22C55E?style=for-the-badge&amp;logo=nvidia&amp;logoColor=white&amp;labelColor=111911" alt="CUDA SM 75 to SM 121 and DGX Spark"></a>
+  <a href="https://github.com/siriwiz/wizza-engine/releases/tag/v2.3.0"><img src="https://img.shields.io/badge/Release-v2.3.0-BEFF39?style=for-the-badge&amp;labelColor=141614&amp;logo=github&amp;logoColor=BEFF39" alt="Release v2.3.0"></a>
+  <a href="https://github.com/siriwiz/wizza-engine/releases/download/v2.3.0/wizza-engine-v2.3.0-win64-cuda12.zip"><img src="https://img.shields.io/badge/Windows-CUDA%2012-DEF7A8?style=for-the-badge&amp;labelColor=141614&amp;logo=nvidia&amp;logoColor=DEF7A8" alt="Windows CUDA 12"></a>
+  <a href="https://huggingface.co/siriwiz/Qwen4-35B-A3B-Uncensored-Wizza-Pack"><img src="https://img.shields.io/badge/Models-Hugging%20Face-FFDC66?style=for-the-badge&amp;labelColor=141614&amp;logo=huggingface&amp;logoColor=FFDC66" alt="Models Hugging Face"></a>
   <br>
-  <a href="native-v2/engine/CMakeLists.txt"><img src="https://img.shields.io/badge/Core-C%2B%2B20%20%2B%20AVX--512-38BDF8?style=for-the-badge&amp;logo=cplusplus&amp;logoColor=white&amp;labelColor=111911" alt="C++20 and AVX-512"></a>
-  <a href="server/wizza_server.py"><img src="https://img.shields.io/badge/API-OpenAI%20%2B%20Anthropic-A3E635?style=for-the-badge&amp;labelColor=111911" alt="OpenAI and Anthropic APIs"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-E2E8F0?style=for-the-badge&amp;labelColor=111911" alt="MIT License"></a>
+  <a href="docs/hardware-tuning.md"><img src="https://img.shields.io/badge/AutoTune-Built%20in-BEFF39?style=for-the-badge&amp;labelColor=141614" alt="AutoTune Built in"></a>
+  <a href="server/wizza_server.py"><img src="https://img.shields.io/badge/API-OpenAI%20%2B%20Anthropic-DEF7A8?style=for-the-badge&amp;labelColor=141614" alt="API OpenAI + Anthropic"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-ECEFED?style=for-the-badge&amp;labelColor=141614" alt="License MIT"></a>
 </p>
 
 ## Models
@@ -32,7 +32,7 @@ The Qwen4 setup below requires Windows 10 or 11 (64-bit), an NVIDIA GPU, [Python
 
 **1. Get Wizza**
 
-Extract the [Wizza source ZIP](https://github.com/siriwiz/wizza-engine/archive/refs/tags/v2.2.0.zip). In the folder containing `WIZZA.cmd`, create a folder called `bin` and extract the [Windows runtime](https://github.com/siriwiz/wizza-engine/releases/download/v2.2.0/wizza-engine-v2.2.0-win64-cuda12.zip) into it.
+Extract the [Wizza source ZIP](https://github.com/siriwiz/wizza-engine/archive/refs/tags/v2.3.0.zip). In the folder containing `WIZZA.cmd`, create a folder called `bin` and extract the [Windows runtime](https://github.com/siriwiz/wizza-engine/releases/download/v2.3.0/wizza-engine-v2.3.0-win64-cuda12.zip) into it.
 
 **2. Download [Qwen4 35B](https://huggingface.co/siriwiz/Qwen4-35B-A3B-Uncensored-Wizza-Pack)**
 
@@ -57,7 +57,7 @@ Keep the window open. When the engine is ready, open [localhost:8090](http://127
 With Git, Python 3.10+, CMake, Ninja and the NVIDIA CUDA Toolkit installed, run:
 
 ```bash
-git clone --depth 1 --branch v2.2.0 https://github.com/siriwiz/wizza-engine.git
+git clone --depth 1 --branch v2.3.0 https://github.com/siriwiz/wizza-engine.git
 cd wizza-engine
 python3 -m venv .venv
 source .venv/bin/activate
