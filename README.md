@@ -42,13 +42,13 @@ python -m venv .venv
 .\.venv\Scripts\hf.exe download siriwiz/Qwen4-35B-A3B-Uncensored-Wizza-Pack --local-dir models/qwen4-35b-a3b
 ```
 
-**3. Launch Focus**
+**3. Start Wizza**
 
 ```powershell
-.\WIZZA.cmd focus
+.\WIZZA.cmd
 ```
 
-Keep PowerShell open. When the engine is ready, open [Wizza Studio](http://127.0.0.1:8090/). Choose **High** or **Extra High** in chat for reasoning. For the model's own thinking template, enable **Settings → Sampling → Qwen4 native thinking**.
+In the launcher, choose **Select model**, pick your model and choose a mode if prompted. Select **Start engine** and keep PowerShell open. When the engine is ready, open [Wizza Studio](http://127.0.0.1:8090/). Choose **High** or **Extra High** in chat for reasoning. For the model's own thinking template, enable **Settings → Sampling → Qwen4 native thinking**.
 
 <details>
 <summary>Upgrading from v2.4.0</summary>

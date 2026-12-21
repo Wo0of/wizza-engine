@@ -1,6 +1,6 @@
 # Hardware tuning
 
-Start Qwen4 with `WIZZA.cmd focus`. The server plans memory and CPU resources at each launch. `WIZZA.cmd check` previews the plan. Inspect the autotune section in the server's status output for the selected GPU, reported free VRAM, available RAM, physical cores, workers and calibration status.
+Run `.\WIZZA.cmd`, choose **Select model**, then choose your model and a mode if prompted. Select **Start engine**. The server plans memory and CPU resources at each launch. `WIZZA.cmd check` previews the plan. Inspect the autotune section in the server's status output for the selected GPU, reported free VRAM, available RAM, physical cores, workers and calibration status.
 
 ## Output length
 
