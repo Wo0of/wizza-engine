@@ -7,7 +7,7 @@
 <link rel="stylesheet" href="/wizza-assets/styles.css?v=studio20">
 <link rel="preload" as="font" href="/wizza-assets/inter-latin.woff2" type="font/woff2" crossorigin>
 <script defer src="/wizza-assets/chat-render.js?v=studio18"></script>
-<script defer src="/wizza-assets/app.js?v=studio20"></script>
+<script defer src="/wizza-assets/app.js?v=studio25"></script>
 <script defer src="/wizza-assets/scene.js?v=studio18"></script>
 </head><body>
 <div id="workspace" class="workspace">
@@ -83,7 +83,7 @@
 <textarea id="chatInput" rows="1" aria-label="Message" placeholder="Ask Wizza anything…" autofocus></textarea>
 <div class="controls">
 <button data-settings data-icon="settings" title="Chat settings"></button>
-<select hidden aria-label="Reasoning level" id="selThinking"><option value="off">Direct</option><option value="low">Think · Low</option><option value="high">Think · High</option><option value="xhigh">Think · Extra high</option></select>
+<select hidden aria-label="Reasoning level" id="selThinking"><option value="off">Direct</option><option value="low">Think · Low</option><option value="high">Think · High</option><option value="xhigh">Think · Extra High</option></select>
 <button class="reason" id="reasonButton" data-icon="bolt" aria-haspopup="listbox" aria-controls="reasonMenu" aria-expanded="false"><span id="reasonName">Direct</span><i data-icon="down"></i></button>
 <div class="spacer"></div><span id="liveStreamState" role="status"></span><span id="liveSpeedReadout"></span>
 <button id="btnStopGen" class="hidden" data-icon="stop" title="Stop generation"></button>
@@ -136,7 +136,7 @@
 <div>Last expert cache hit<b><span id="xrHitPct">–</span>%</b><span id="xrSlots"></span> slots · Initial <span id="xrCacheGib"></span> GiB</div>
 </div>
 <h3>Model layers</h3><p id="xrKernelLine"></p><div id="layerMatrixGrid"></div>
-<h3>Engine log <small>Wizza Engine v2.4</small></h3><pre id="xrayLogConsole">Waiting for telemetry…</pre></div></section>
+<h3>Engine log <small>Wizza Engine v2.5</small></h3><pre id="xrayLogConsole">Waiting for telemetry…</pre></div></section>
 <section class="view-pane" id="view-bench"><div class="page">
 <button id="btnRunQuickBench" class="action">Run benchmark</button><h1>Benchmark</h1><p id="benchStatusTag">Test the local engine with two writing prompts and a code task.</p>
 <div id="comparison" hidden>
@@ -175,11 +175,11 @@
 </dialog>
 <dialog id="settings"><div class="dialog-title">Settings<button data-close data-icon="close" title="Close"></button></div>
 <div class="tabs"><button data-tab="gen" class="active">Generation</button><button data-tab="connect">Connection</button></div>
-<div id="gen"><label class="motion-setting">Animate the Wizza logo<input type="checkbox" id="animateLogo"></label><button class="small" id="btnResetSampling">Reset</button><h3>Sampling</h3><p id="samplingInfo" role="status"></p>
+<div id="gen"><label class="motion-setting">Animate the Wizza logo<input type="checkbox" id="animateLogo"></label><button class="small" id="btnResetSampling">Reset</button><h3>Sampling</h3><label class="motion-setting" title="Enable thinking to use the pack template without extra guidance or early loop detection. The answer reserve remains active.">Qwen4 native thinking<input type="checkbox" id="cfgQwenNative"></label><p id="samplingInfo" role="status"></p>
 <label><span class="param">Temperature<output id="valTemp"></output></span><input id="rngTemp" type="range" min="0" max="1.5" step="0.05"></label>
 <label><span class="param">Top P<output id="valTopP"></output></span><input id="rngTopP" type="range" min="0.05" max="1" step="0.05"></label>
 <label><span class="param">Top K<output id="valTopK"></output></span><input id="rngTopK" type="range" min="1" max="64" step="1"></label>
-<div class="sampling-row"><label>Max output tokens<input id="rngMaxTok" type="number" min="1" step="1" placeholder="Model limit"></label><label>Seed<input id="cfgSeed" type="number" min="1" max="4294967294" step="1" placeholder="Random"></label></div>
+<div class="sampling-row"><label>Max output tokens<input id="rngMaxTok" type="number" min="1" step="1" placeholder="Auto · ½ context" title="Leave blank for half the context window. Available space depends on prompt length."></label><label>Seed<input id="cfgSeed" type="number" min="1" max="4294967294" step="1" placeholder="Random"></label></div>
 <h3>System prompt</h3><div id="sysPresets"><button class="chip" data-preset="default">Default</button><button class="chip" data-preset="uncensored">Wizza</button><button class="chip" data-preset="coder">Code</button><button class="chip" data-preset="json">JSON</button></div>
 <textarea id="cfgSystemPrompt" placeholder="No additional instructions" rows="3" aria-label="System prompt"></textarea></div>
 <div id="connect" hidden><button class="small" id="btnResetBaseUrl">Use local</button><h3>OpenAI-compatible API</h3>

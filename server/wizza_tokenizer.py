@@ -240,7 +240,7 @@ class WizzaTokenizer:
                 return ("medium" if supports_medium else "high"), True
             if val == "high":
                 return "high", True
-            if val in ("xhigh", "max"):
+            if val in ("xhigh", "extra_high", "extra-high", "extra high", "max"):
                 return "xhigh", True
         if enable_thinking is True:
             return ("medium" if supports_medium else "high"), True

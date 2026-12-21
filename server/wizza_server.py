@@ -1,5 +1,5 @@
 """
-WIZZA ENGINE v2.4 — STANDALONE HYPERCORE GATEWAY & STUDIO SERVER
+WIZZA ENGINE v2.5 — STANDALONE HYPERCORE GATEWAY & STUDIO SERVER
 ================================================================
 100% Pure Wizza Python Server (stdlib + regex + jinja2).
 Zero dependency on external control packages or AppData runtimes.
@@ -43,7 +43,7 @@ from wizza_autotune import AutoTuneReport, auto_tune_config
 from wizza_console import console_plan, dense_label, draft_label, option, placement
 from wizza_engine import EngineError, WizzaEngineBridge, WizzaLlamaCppBridge, WizzaLogParser, WizzaNvml, WizzaWinSys
 from wizza_router import build_auto_config
-from wizza_phases import PhaseMeter
+from wizza_phases import PhaseMeter, language
 from wizza_tokenizer import StreamUtf8Decoder, WizzaTokenizer, parse_qwen4_tool_calls
 
 WEB_DIR = WIZZA_ROOT / "web"
@@ -459,7 +459,7 @@ def _print_wizza_banner(cfg_path: Path, cfg: dict[str, Any], host: str, port: in
         )
     preset_tag = "MUSE GLIMMER" if is_muse else cfg_path.stem.upper()
     backend = dense_label(cfg).upper() if is_muse else ("GGUF" if is_universal else "HYPERCORE")
-    sub = f"  [ WIZZA ENGINE v2.4 // {backend} // NVIDIA CUDA ]"
+    sub = f"  [ WIZZA ENGINE v2.5 // {backend} // NVIDIA CUDA ]"
     model = cfg.get("model_name") or cfg.get("family") or "Local model"
     fields = [
         ("Preset", preset_tag),
@@ -576,6 +576,12 @@ def run_wizza_benchmark(base_url: str, model: str, mode: str = "quick") -> dict[
 # ---------------------------------------------------------------------------
 # Request Generation Helpers (Sampling Defaults + Loop Recovery + Stops)
 # ---------------------------------------------------------------------------
+# Explicit opt-in only. These are the upstream thinking parameters, not a
+# change to existing Focus defaults or to caller-specified sampling values.
+QWEN4_NATIVE_THINKING = {
+    "temperature": 1.0, "top_p": 0.95, "top_k": 20,
+    "min_p": 0.0, "presence_penalty": 0.0, "repetition_penalty": 1.0,
+}
 QWEN4_SAMPLING_THINKING: dict[str, Any] = {
     "temperature": 0.7,
     "top_p": 0.90,
@@ -630,7 +636,7 @@ def _extract_last_user_text(messages: list[dict[str, Any]]) -> str:
 
 
 def _apply_qwen4_sampling_defaults(
-    sampling: dict[str, Any], thinking_on: bool, *, is_thai: bool = False
+    sampling: dict[str, Any], thinking_on: bool, *, is_thai: bool = False, native: bool = False
 ) -> dict[str, Any]:
     """Fill absent sampling params with Qwen4 defaults while preventing toxic presence_penalty on Thai."""
     out = dict(sampling or {})
@@ -639,19 +645,19 @@ def _apply_qwen4_sampling_defaults(
         if float(out["temperature"]) <= 0.0:
             return out
     if thinking_on:
-        defaults = QWEN4_SAMPLING_THINKING
+        defaults = QWEN4_NATIVE_THINKING if native else QWEN4_SAMPLING_THINKING
     else:
         defaults = QWEN4_SAMPLING_DIRECT_THAI if is_thai else QWEN4_SAMPLING_DIRECT
     for k, v in defaults.items():
         if k not in out or out[k] is None:
             out[k] = v
     # Thai subword tokens repeat heavily; high presence_penalty causes CJK/Viet/ASCII token corruption
-    if is_thai and isinstance(out.get("presence_penalty"), (int, float)) and float(out["presence_penalty"]) > 0.25:
+    if not native and is_thai and isinstance(out.get("presence_penalty"), (int, float)) and float(out["presence_penalty"]) > 0.25:
         out["presence_penalty"] = 0.0
     return out
 
 
-def detect_reasoning_loop(text: str) -> tuple[bool, float, str]:
+def detect_reasoning_loop(text: str, *, high_precision: bool = False) -> tuple[bool, float, str]:
     """Pure-Wizza 4-layer repetitive reasoning detector (fast motif + periodic + n-gram coverage).
 
     Returns (is_loop, coverage_score, rule_name).
@@ -671,8 +677,10 @@ def detect_reasoning_loop(text: str) -> tuple[bool, float, str]:
     if len(tail) == 2048 and any(tail[p:] == tail[:-p] for p in range(1, 65)):
         return True, 1.0, "periodic-tail"
 
-    words = re.findall(r"\w+|[^\w\s]", text.lower())[-30000:]
-    # Layer 2: Fast tail loop detector (last 600 words: 10-word passages seen >= 4 times covering >= 40%)
+    chars, count = (32768, 6000) if high_precision else (240000, 30000)
+    words = re.findall(r"\w+|[^\w\s]", text[-chars:].lower())[-count:]
+    # Repeated formulas, labels and case tables are common in valid derivations.
+    # Require high coverage of the recent tail before closing the thinking phase.
     if len(words) >= 600:
         w10, win_s = 10, 600
         sub = words[-4000:]
@@ -684,10 +692,10 @@ def detect_reasoning_loop(text: str) -> tuple[bool, float, str]:
             if c10[g10[i]] >= 4:
                 cov_s.update(range(i, i + w10))
         ratio_s = len(cov_s) / max(1, len(sub) - off_s)
-        if ratio_s >= 0.40:
+        if ratio_s >= (0.75 if high_precision else 0.40):
             return True, ratio_s, "fast-tail-4x"
 
-    # Layer 3: Broad 2,000-word window detector (12-word passages seen >= 3 times covering >= 25%)
+    # A long loop must dominate the recent 2,000 words, not just one paragraph.
     if len(words) >= 2000:
         w12, win_l = 12, 2000
         g12 = [tuple(words[i : i + w12]) for i in range(len(words) - w12 + 1)]
@@ -698,7 +706,7 @@ def detect_reasoning_loop(text: str) -> tuple[bool, float, str]:
             if c12[g12[i]] >= 3:
                 cov_l.update(range(i, i + w12))
         ratio_l = len(cov_l) / max(1, len(words) - start_l)
-        if ratio_l >= 0.25:
+        if ratio_l >= (0.70 if high_precision else 0.25):
             return True, ratio_l, "window-2k-3x"
 
     return False, 0.0, ""
@@ -723,6 +731,183 @@ def _extract_sampling(body: dict[str, Any]) -> dict[str, Any]:
     if isinstance(body.get("draft"), str) and body["draft"] in ("mtp", "dflash2"):
         samp["draft"] = body["draft"]
     return samp
+
+
+def _output_limit(context: int, requested: Any) -> int:
+    """Default across API adapters. Explicit positive request limits take precedence."""
+    # Some clients serialize a positive integer as a JSON string.
+    if isinstance(requested, str) and requested.strip().isdecimal() and len(requested.strip()) <= 18:
+        requested = int(requested)
+    if isinstance(requested, (int, float)) and not isinstance(requested, bool) and 1 <= requested < float("inf"):
+        return int(requested)
+    return max(1, context // 2)
+
+
+def _thinking_limit(output: int) -> int:
+    # A proportional reserve avoids a fixed reasoning cap on large contexts.
+    # A short turn still needs room for the delimiter and a useful answer.
+    return max(0, output - max(16, (output + 2) // 3))
+
+
+# Additional guidance is opt-in and never overrides a caller's system or tool policy.
+_CODE_REVIEW = (
+    "Solve directly. Keep private analysis brief: a compact algorithm sketch, its invariant, "
+    "one concrete edge case. No draft implementation or repeated deliberation. "
+    "Distinguish which input fields are ignored from which records are counted. "
+    "Check ties numerically when required. Use clear names and simple data structures. "
+    "Once the plan works, immediately write the requested output."
+)
+_STATE_CHANGES = re.compile(
+    r"\b(?:updates?|assigns?|overwrites?|mutations?|increments?|decrements?)\b", re.I
+)
+
+
+def _review_instruction(text: str) -> str:
+    if not _STATE_CHANGES.search(text[:8192]):
+        return _CODE_REVIEW
+    return _CODE_REVIEW + (
+        " For mutable aggregates destructure input records by position and a pure merge returning a fresh value. "
+        "Reuse it in construction, updates and reads. On equal keys combine contributions "
+        "from both sides, including counts, even when choosing one representative. A bulk overwrite must "
+        "recompute every field for the entire affected span, including counts and positions. "
+        "Use mutually exclusive pending actions: either compose a change into an earlier "
+        "replacement or queue it separately, never both. Verify each action applies exactly once."
+    )
+
+
+# Only for explicit requests for unformatted code. Buffer the possible closing
+# fence across token boundaries. Keep embedded literals and avoid buffering a complete answer.
+_NO_MARKDOWN = re.compile(
+    r"\b(?:no|without)\s+(?:(?:explanations?|examples?|imports?|prose|comments?)"
+    r"(?:,\s*|\s+)(?:(?:and|or)\s+)?)*(?:markdown|code fences?)\b", re.I
+)
+_CODE_SUFFIX = re.compile(r"[};][ \t\r\n]{0,24}\n(`{1,3}[ \t\r\n]{0,16})\Z")
+
+
+class _StalledReview:
+    """One bounded detector for exact line cycles during a private code review."""
+
+    def __init__(self):
+        self.lines = collections.deque(maxlen=1024)
+        self.nlines = 0
+        self.line = ""
+        self.previous = ""
+        self.count = 0
+        self.oversize = False
+
+    def feed(self, text: str) -> bool:
+        for part in text.splitlines(keepends=True):
+            if not self.oversize:
+                self.line += part
+                self.oversize = len(self.line) > 1024
+            if not part.endswith("\n"):
+                continue
+            line = self.line.strip()
+            if self.oversize or (line and len(line) < 20):
+                self.previous = ""
+                self.count = 0
+            elif line:
+                self.count = self.count + 1 if line == self.previous else 1
+                self.previous = line
+            if self.oversize:
+                self.lines.clear()
+            elif line:
+                self.lines.append(line)
+                self.nlines += 1
+                if self.nlines % 16 == 0 and self._repeating_block():
+                    return True
+            self.line = ""
+            self.oversize = False
+        return self.count >= 16
+
+    def _repeating_block(self) -> bool:
+        # Check only completed lines. Four identical blocks, never a similarity score.
+        lines = list(self.lines)
+        for size in range(8, len(lines) // 4 + 1):
+            if lines[-1] != lines[-size - 1]:
+                continue
+            block = lines[-size:]
+            if sum(map(len, block)) >= 2048 and lines[-4 * size:] == block * 4:
+                return True
+        return False
+
+
+class _RawCodeTail:
+    """Stream raw code, handling JS/TS wrappers and orphan closing fences."""
+
+    _OPEN = re.compile(r"^\s{0,16}```(?:js|javascript|ts|typescript)[ \t]*\r?\n", re.I)
+    _END = re.compile(r"\n(`{1,3}[ \t\r\n]{0,16})\Z")
+
+    def __init__(self):
+        self.history = ""
+        self.pending = ""
+        self.disabled = False
+        self.start = True
+        self.wrapped = False
+
+    def feed(self, chunk: str) -> str:
+        if self.disabled:
+            return chunk
+        text = self.pending + chunk
+        self.pending = ""
+        if self.start:
+            if len(text) <= 48 and (not text.strip() or (
+                    text.lstrip().startswith("`") and "\n" not in text.lstrip())):
+                self.pending = text
+                return ""
+            self.start = False
+            opening = self._OPEN.match(text)
+            if opening:
+                text = text[opening.end():]
+                self.wrapped = True
+        suffix = self._END if self.wrapped else _CODE_SUFFIX
+        match = suffix.search(self.history + text)
+        if match:
+            self.pending = match[1]
+            text = text[:-len(self.pending)]
+        recent = self.history + text
+        if not self.wrapped and "```" in recent:
+            self.disabled = True
+            text += self.pending
+            self.pending = ""
+        self.history = recent[-48:]
+        return text
+
+    def finish(self) -> str:
+        if not self.start and self.pending.rstrip() == "```":
+            if not self.wrapped:
+                print("[wizza] Omitted unmatched terminal Markdown fence in raw code", flush=True)
+            return ""
+        return self.pending
+
+
+def _review_code(messages, tools, effort):
+    if effort != "xhigh" or tools or not messages or messages[0].get("role") != "user":
+        return False
+    if any(m.get("role") not in ("assistant", "user") for m in messages):
+        return False
+    # Prior code in the conversation is not evidence of a code request now.
+    if messages[-1].get("role") != "user":
+        return False
+    text = messages[-1].get("content")
+    return isinstance(text, str) and bool(language(text[:8192]))
+
+
+def _request_effort(body: dict[str, Any]) -> Any:
+    """Support both flat chat options and the Responses reasoning object."""
+    for options, key in ((body, "reasoning_effort"), (body.get("reasoning"), "effort"),
+                         (body.get("chat_template_kwargs"), "reasoning_effort")):
+        if isinstance(options, dict) and options.get(key) is not None:
+            return options[key]
+    return None
+
+
+def _message_thinking(body: dict[str, Any]) -> bool | None:
+    """Respect explicit Messages thinking switches and standalone effort settings."""
+    opts = body.get("thinking")
+    if isinstance(opts, dict) and opts.get("type") in ("enabled", "disabled"):
+        return opts["type"] == "enabled"
+    return None if _request_effort(body) is not None else False
 
 
 def _parse_stop_list(raw_stop: Any) -> list[str]:
@@ -779,6 +964,12 @@ class _WizzaServerRuntime:
         self.model = str(cfg.get("model_name") or "wizza/qwen4-35b-a3b-uncensored")
         self.aliases = list(cfg.get("aliases") or [])
         self.default_effort = str(cfg.get("effort") or cfg.get("reasoning_effort") or "off")
+        # Flash-Next can share the qwen4exp backend and default family.
+        self.qwen4_profile = self.family == "qwen4" and (
+            cfg.get("arch") == "qwen4exp_q4_lite" or
+            bool(re.search(r"(?:^|/)qwen4(?:$|[-/])", self.model, re.I))
+        )
+        self.xhigh_code_review = cfg.get("xhigh_code_review", False) is True and self.qwen4_profile
         raw_rec = cfg.get("reasoning_loop_recovery", "recover")
         if raw_rec is True:
             self.loop_recovery: str | bool = "recover"
@@ -889,6 +1080,8 @@ class _WizzaServerRuntime:
         tools: list[dict[str, Any]] | None = None,
         reasoning_effort: Any = None,
         enable_thinking: Any = None,
+        requested_thinking_budget: int | None = None,
+        qwen4_native: bool = False,
         stops: list[str] | None = None,
         cancel_ev: threading.Event | None = None,
     ):
@@ -913,13 +1106,49 @@ class _WizzaServerRuntime:
             enable_thinking=enable_thinking,
             default_effort=self.default_effort,
         )
+        effort, _ = WizzaTokenizer._normalize_effort(reasoning_effort, enable_thinking, self.default_effort)
+        # Native thinking uses the pack's chat template without Wizza's
+        # code-review injection, output rewrites, or n-gram early exit.
+        # Preserve the answer reserve, explicit limits, stops and cancellation.
+        qwen4 = getattr(self, "qwen4_profile", False)
+        native = qwen4_native is True and thinking_on and qwen4
+        code_tail = None
+        stalled = None
+        if (not native and getattr(self, "xhigh_code_review", False) and thinking_on and max_tokens >= 512
+                and _review_code(messages, tools, effort)):
+            request_text = _extract_last_user_text(messages)
+            reviewed = self.tok.render_chat_prompt(
+                [{"role": "system", "content": _review_instruction(request_text)}, *messages],
+                tools=tools, reasoning_effort=reasoning_effort, enable_thinking=enable_thinking,
+                default_effort=self.default_effort,
+            )
+            # Never push out user tokens or reduce the available generation budget.
+            if len(reviewed[1]) + max_tokens + 8 <= self.engine.max_context:
+                prompt_text, prompt_ids, thinking_on = reviewed
+                if self.loop_recovery == "recover":
+                    stalled = _StalledReview()
+                if not stops and _NO_MARKDOWN.search(request_text[:8192]):
+                    code_tail = _RawCodeTail()
+                print(f"[wizza] {time.strftime('%H:%M:%S')}  Extra High code review enabled", flush=True)
+        # Account for the native context guard before reserving any reasoning tokens.
+        room = self.engine.max_context - len(prompt_ids) - 8
+        if thinking_on and 0 < min(max_tokens, room) <= 16:
+            prompt_text, prompt_ids, thinking_on = self.tok.render_chat_prompt(
+                messages, tools=tools, reasoning_effort="none", enable_thinking=False,
+                default_effort=self.default_effort,
+            )
+            room = self.engine.max_context - len(prompt_ids) - 8
+        max_tokens = min(max_tokens, room)
         last_user_txt = _extract_last_user_text(messages)
         tail_txt = last_user_txt + "\n" + self.tok.decode(prompt_ids[-512:], skip_special=True)
         # Keep pure last-user text for content-aware drafter routing so English system prompts don't masquerade as code
         drafter_txt = last_user_txt if last_user_txt.strip() else tail_txt
         is_thai_req = _has_thai_text(tail_txt)
-        eff_sampling = _apply_qwen4_sampling_defaults(sampling, thinking_on, is_thai=is_thai_req)
-        if len(prompt_ids) >= self.engine.max_context - 8:
+        native = native and thinking_on
+        eff_sampling = _apply_qwen4_sampling_defaults(
+            sampling, thinking_on, is_thai=is_thai_req, native=native,
+        )
+        if room <= 0:
             raise EngineError(
                 f"This model's maximum context length is {self.engine.max_context} tokens. "
                 f"However, your messages resulted in {len(prompt_ids)} tokens.",
@@ -927,11 +1156,14 @@ class _WizzaServerRuntime:
                 error_type="invalid_request_error",
                 error_code="context_length_exceeded",
             )
-        yield ("meta", {"prompt_tokens": len(prompt_ids), "thinking_on": thinking_on})
+        yield ("meta", {"prompt_tokens": len(prompt_ids), "thinking_on": thinking_on, "max_tokens": max_tokens})
 
         stop_list = list(stops or [])
         eos_ids = self.tok.eos_ids
         think_end_id = self.tok.think_end_id
+        thinking_limit = _thinking_limit(max_tokens) if thinking_on else None
+        if thinking_limit and type(requested_thinking_budget) is int and requested_thinking_budget > 0:
+            thinking_limit = min(thinking_limit, requested_thinking_budget)
         meter = PhaseMeter(thinking_on, think_end_id, eos_ids)
         dec = StreamUtf8Decoder(self.tok)
 
@@ -946,7 +1178,14 @@ class _WizzaServerRuntime:
         answered = False
         recovery_count = 0
         first_reused: int | None = None
-        reasoning_chunks: list[str] = []
+        # Extra High may revisit a solution many times. Do not force a phase
+        # change on repetition. Explicit limits, cancellation and EOS still apply.
+        check_repetition = thinking_on and effort != "xhigh" and not native
+        # Bound scan work on long derivations. Never rebuild the entire transcript.
+        high_precision = qwen4 and effort == "high"
+        reasoning_chunks = None
+        if check_repetition and self.loop_recovery:
+            reasoning_chunks = collections.deque(maxlen=8192) if high_precision else []
         next_loop_check = LOOP_CHECK_EVERY
 
         # Triggers to hold back in pending text buffer so partial tags/stops never leak
@@ -966,6 +1205,7 @@ class _WizzaServerRuntime:
                 break
 
             pass_loop_recover = False
+            resume_ids = []
             loop_cov = 0.0
             loop_why = ""
             pass_stopped_reason = "length"
@@ -981,9 +1221,13 @@ class _WizzaServerRuntime:
                 has_tools=has_tools,
                 thinking_on=in_think,
                 meter=meter,
+                thinking_limit=(thinking_limit - gen_tokens) if in_think and thinking_limit else None,
             )
             try:
                 for tid in gen:
+                    # Older executables can ignore hold. Stop before consuming additional text.
+                    if in_think and thinking_limit and gen_tokens >= thinking_limit:
+                        break
                     if tid in eos_ids:
                         pass_stopped_reason = "stop"
                         break
@@ -997,12 +1241,10 @@ class _WizzaServerRuntime:
 
                     if in_think and tid == think_end_id:
                         if pending:
-                            reasoning_chunks.append(pending)
                             yield ("reasoning", pending)
                             pending = ""
                         flushed = dec.flush()
                         if flushed:
-                            reasoning_chunks.append(flushed)
                             yield ("reasoning", flushed)
                         in_think = False
                         triggers = list(stop_list) + (["<tool_call>"] if has_tools else [])
@@ -1021,7 +1263,6 @@ class _WizzaServerRuntime:
                             meter.thinking = False
                             before, after = pending.split("</think>", 1)
                             if before:
-                                reasoning_chunks.append(before)
                                 yield ("reasoning", before)
                             in_think = False
                             triggers = list(stop_list) + (["<tool_call>"] if has_tools else [])
@@ -1033,11 +1274,26 @@ class _WizzaServerRuntime:
                             emit = pending[: len(pending) - hold] if hold else pending
                             pending = pending[len(pending) - hold :] if hold else ""
                             if emit:
-                                reasoning_chunks.append(emit)
+                                if reasoning_chunks is not None:
+                                    reasoning_chunks.append(emit)
                                 yield ("reasoning", emit)
 
+                            # Keep Extra High in the thinking phase. One exact-line stall
+                            # may resume with a short cue, using the original total budget.
+                            if (stalled is not None and stalled.feed(emit)
+                                    and not pending and not dec.has_pending()
+                                    and reasoning_tokens >= 1024 and thinking_limit):
+                                stalled = None
+                                cue = self.tok.encode(
+                                    "\n\nThat point is settled. Continue with the next distinct step.\n",
+                                    allow_special=False,
+                                )
+                                if cue and gen_tokens + len(cue) + 128 < thinking_limit:
+                                    resume_ids = cue
+                                    break
+
                             # Guard 1: Single-token runaway inside <think>
-                            if run_len >= REPEAT_TOKEN_STOP_THINK and not pending and not dec.has_pending():
+                            if check_repetition and run_len >= REPEAT_TOKEN_STOP_THINK and not pending and not dec.has_pending():
                                 if self.loop_recovery == "recover" and not recovery_count and not answered:
                                     pass_loop_recover = True
                                     loop_cov = 1.0
@@ -1053,7 +1309,7 @@ class _WizzaServerRuntime:
 
                             # Guard 2: Multi-passage repetitive reasoning loop detector
                             if (
-                                self.loop_recovery
+                                reasoning_chunks is not None
                                 and not recovery_count
                                 and not answered
                                 and reasoning_tokens >= next_loop_check
@@ -1061,7 +1317,9 @@ class _WizzaServerRuntime:
                                 and not dec.has_pending()
                             ):
                                 next_loop_check = reasoning_tokens + LOOP_CHECK_EVERY
-                                is_loop, cov_val, why_val = detect_reasoning_loop("".join(reasoning_chunks))
+                                is_loop, cov_val, why_val = detect_reasoning_loop(
+                                    "".join(reasoning_chunks), high_precision=high_precision,
+                                )
                                 if is_loop:
                                     if self.loop_recovery == "recover":
                                         pass_loop_recover = True
@@ -1120,6 +1378,8 @@ class _WizzaServerRuntime:
                     hold = _holdback_len(pending, triggers) if triggers else 0
                     emit = pending[: len(pending) - hold] if hold else pending
                     pending = pending[len(pending) - hold :] if hold else ""
+                    if emit and code_tail is not None:
+                        emit = code_tail.feed(emit)
                     if emit:
                         if emit.strip():
                             answered = True
@@ -1143,11 +1403,24 @@ class _WizzaServerRuntime:
             if cancel_ev is not None and cancel_ev.is_set():
                 break
 
+            if resume_ids:
+                # Account for the server-inserted cue, but do not expose it as model output.
+                generated_ids.extend(resume_ids)
+                gen_tokens += len(resume_ids)
+                reasoning_tokens += len(resume_ids)
+                cur_prompt_ids = list(prompt_ids) + generated_ids
+                print("[wizza] REVIEW resumed after repeated identical lines", flush=True)
+                continue
+
             # Seamless Qwen4 / Qwen3.8 recovery: close </think> cleanly and continue answer/tool_call on the warm KV cache
             should_close_continue = False
             close_suffix_ids: list[int] = []
             recover_msg = ""
-            if pass_loop_recover and not recovery_count:
+            if in_think and thinking_limit and gen_tokens >= thinking_limit and not recovery_count:
+                should_close_continue = True
+                close_suffix_ids = self.tok.encode("\n</think>\n\n", allow_special=True)
+                recover_msg = f"answer reserve reached at {gen_tokens} tokens — closing </think> & continuing"
+            elif pass_loop_recover and not recovery_count:
                 should_close_continue = True
                 close_suffix_ids = self.tok.encode("\n</think>\n\n", allow_special=True)
                 recover_msg = (
@@ -1179,7 +1452,6 @@ class _WizzaServerRuntime:
                     pending += flushed
                 if pending:
                     if in_think:
-                        reasoning_chunks.append(pending)
                         yield ("reasoning", pending)
                     elif pending.strip():
                         answered = True
@@ -1197,6 +1469,8 @@ class _WizzaServerRuntime:
                     if close_suffix_ids:
                         generated_ids.extend(close_suffix_ids)
                         gen_tokens += len(close_suffix_ids)
+                        # Forced delimiters are hidden, never report them as visible output.
+                        reasoning_tokens += len(close_suffix_ids)
                     cur_prompt_ids = list(prompt_ids) + generated_ids
                     continue
                 finish_reason = "length"
@@ -1218,6 +1492,8 @@ class _WizzaServerRuntime:
             else:
                 pending += tail_piece
 
+        if not in_think and code_tail is not None:
+            pending = code_tail.feed(pending) + code_tail.finish()
         if pending:
             if in_think:
                 yield ("reasoning", pending)
@@ -1460,7 +1736,7 @@ class WizzaHTTPHandler(BaseHTTPRequestHandler):
             disp_host = "127.0.0.1" if rt.host in ("0.0.0.0", "::", "") else rt.host
             self._send_json(200, {
                 "status": "online" if rt.engine.loaded else "loading",
-                "engine": str(rt.cfg.get("engine_brand") or "WIZZA ENGINE v2.4 — HYPERCORE"),
+                "engine": str(rt.cfg.get("engine_brand") or "WIZZA ENGINE v2.5 — HYPERCORE"),
                 "model": rt.model,
                 "aliases": list(rt.aliases),
                 "max_context": rt.engine.max_context,
@@ -1589,12 +1865,11 @@ class WizzaHTTPHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": {"message": "`messages` must be a non-empty list", "type": "invalid_request_error"}})
             return
         raw_max = body.get("max_completion_tokens") if body.get("max_completion_tokens") is not None else body.get("max_tokens")
-        max_tokens = int(raw_max) if (isinstance(raw_max, (int, float)) and not isinstance(raw_max, bool) and int(raw_max) > 0) else rt.engine.max_context
+        max_tokens = _output_limit(rt.engine.max_context, raw_max)
         stream = bool(body.get("stream", False))
         include_usage = bool((body.get("stream_options") or {}).get("include_usage", True))
         ctk = body.get("chat_template_kwargs") if isinstance(body.get("chat_template_kwargs"), dict) else {}
-        reasoning_obj = body.get("reasoning") if isinstance(body.get("reasoning"), dict) else {}
-        reasoning_effort = body.get("reasoning_effort", reasoning_obj.get("effort", ctk.get("reasoning_effort")))
+        reasoning_effort = _request_effort(body)
         enable_thinking = body.get("enable_thinking", ctk.get("enable_thinking"))
         tools = body.get("tools") if isinstance(body.get("tools"), list) else None
         stops = _parse_stop_list(body.get("stop"))
@@ -1612,6 +1887,7 @@ class WizzaHTTPHandler(BaseHTTPRequestHandler):
                 tools=tools,
                 reasoning_effort=reasoning_effort,
                 enable_thinking=enable_thinking,
+                qwen4_native=body.get("qwen4_native") is True,
                 stops=stops,
                 cancel_ev=cancel_ev,
             )
@@ -1770,7 +2046,7 @@ class WizzaHTTPHandler(BaseHTTPRequestHandler):
             prompt = prompt[0] if prompt else ""
         chat_body = dict(body)
         chat_body["messages"] = [{"role": "user", "content": str(prompt)}]
-        max_tokens = int(body.get("max_tokens") or 512)
+        max_tokens = _output_limit(rt.engine.max_context, body.get("max_tokens"))
         stream = bool(body.get("stream", False))
         stops = _parse_stop_list(body.get("stop"))
         sampling = _extract_sampling(body)
@@ -1784,7 +2060,8 @@ class WizzaHTTPHandler(BaseHTTPRequestHandler):
                 chat_body["messages"],
                 max_tokens=max_tokens,
                 sampling=sampling,
-                reasoning_effort=body.get("reasoning_effort", "none"),
+                reasoning_effort=_request_effort(body) or "none",
+                qwen4_native=body.get("qwen4_native") is True,
                 stops=stops,
                 cancel_ev=cancel_ev,
             )
@@ -1860,13 +2137,17 @@ class WizzaHTTPHandler(BaseHTTPRequestHandler):
                     msgs.append({"role": item.get("role", "user"), "content": item.get("content", "")})
                 else:
                     msgs.append({"role": "user", "content": str(item)})
-        max_tokens = int(body.get("max_output_tokens") or 2048)
+        max_tokens = _output_limit(rt.engine.max_context, body.get("max_output_tokens"))
         sampling = _extract_sampling(body)
         model_id = str(body.get("model") or rt.model)
         rid = f"resp_wizza_{uuid.uuid4().hex[:12]}"
         text_parts: list[str] = []
         done_meta: dict[str, Any] = {}
-        for kind, val in rt.generate_chat_stream(msgs, max_tokens=max_tokens, sampling=sampling, reasoning_effort=body.get("reasoning_effort")):
+        for kind, val in rt.generate_chat_stream(
+            msgs, max_tokens=max_tokens, sampling=sampling, reasoning_effort=_request_effort(body),
+            enable_thinking=body.get("enable_thinking"),
+            qwen4_native=body.get("qwen4_native") is True,
+        ):
             if kind == "content":
                 text_parts.append(val)
             elif kind == "done":
@@ -1958,8 +2239,8 @@ class WizzaHTTPHandler(BaseHTTPRequestHandler):
             ]
 
         thinking_cfg = body.get("thinking")
-        enable_thinking = True if isinstance(thinking_cfg, dict) and thinking_cfg.get("type") == "enabled" else False
-        max_tokens = int(body.get("max_tokens") or 2048)
+        enable_thinking = _message_thinking(body)
+        max_tokens = _output_limit(rt.engine.max_context, body.get("max_tokens"))
         stream = bool(body.get("stream", False))
         stops = _parse_stop_list(body.get("stop_sequences"))
         sampling = _extract_sampling(body)
@@ -1977,6 +2258,9 @@ class WizzaHTTPHandler(BaseHTTPRequestHandler):
                 sampling=sampling,
                 tools=oai_tools,
                 enable_thinking=enable_thinking,
+                reasoning_effort=_request_effort(body),
+                requested_thinking_budget=thinking_cfg.get("budget_tokens") if enable_thinking and isinstance(thinking_cfg, dict) else None,
+                qwen4_native=body.get("qwen4_native") is True,
                 stops=stops,
                 cancel_ev=cancel_ev,
             )
@@ -2198,7 +2482,7 @@ def _print_online(rt, cfg, tune_report, disp_host, port, use_color):
 
 def main(argv: list[str] | None = None) -> int:
     use_color = _install_wizza_console()
-    ap = argparse.ArgumentParser(description="Wizza Engine v2.4 — Standalone HyperCore Gateway")
+    ap = argparse.ArgumentParser(description="Wizza Engine v2.5 — Standalone HyperCore Gateway")
     ap.add_argument("--config", default=str(WIZZA_ROOT / "config" / "wizza-qwen4-hyper.json"))
     ap.add_argument("--model", default=None, help="Auto-route any model name, folder in models/, or .gguf path")
     ap.add_argument("--mode", default="focus", choices=["focus", "hyper", "turbo", "lossless"], help="HyperCore tuning mode when auto-routing qwen4exp")

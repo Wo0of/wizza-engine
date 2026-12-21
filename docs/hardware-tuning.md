@@ -2,6 +2,28 @@
 
 Start Qwen4 with `WIZZA.cmd focus`. The server plans memory and CPU resources at each launch. `WIZZA.cmd check` previews the plan. Inspect the autotune section in the server's status output for the selected GPU, reported free VRAM, available RAM, physical cores, workers and calibration status.
 
+## Output length
+
+Leave **Max output tokens** empty in Studio to use half the context window on a local server. At 262,144 tokens this gives up to 131,072 tokens for thinking and the visible answer together. The remaining context after the prompt can reduce that limit. A positive explicit limit takes priority. Streaming and non-streaming requests reserve room for the answer.
+
+## Qwen4 native thinking
+
+In local Studio, choose High or Extra High, then enable **Settings → Sampling → Qwen4 native thinking**. The switch is off by default. Native thinking uses the pack's own chat template. It omits the extra code review instruction, review-specific formatting and repetition heuristics. It retains the selected effort, caller messages, tools, stop sequences, context guard, answer reserve and empty-answer recovery. DFlash2 remains available. The switch does not load different model weights.
+
+Local API clients can opt in for a single request by sending `"qwen4_native": true` with `"reasoning_effort": "high"` or `"xhigh"`. Use explicit sampling values to isolate the effect of the guard. With Auto, native thinking uses temperature 1.0, top-p 0.95 and top-k 20 from the [Qwen4 model card](https://huggingface.co/Qwen/Qwen4-35B-A3B). Existing manual controls still take priority. The standard Wizza thinking preset stays at temperature 0.7 and top-p 0.9. The same seed can produce different answers across draft modes. Test actual tasks and compare time to the first visible answer alongside decode rate.
+
+Native thinking lets the model revisit a solution until the normal answer reserve. Long calculations can take several minutes. Use Stop to end a request. In standard Qwen4 High mode the detector uses a bounded recent window and requires stronger repetition evidence before ending reasoning. Extra High continues to skip the general repetition scanner.
+
+## Extra High code review
+
+Qwen4 Focus enables `xhigh_code_review` for Extra High programming requests. The server asks for one compact correctness check against a simple reference. For prompts mentioning updates or mutations in English, it also asks the model to check derived fields and deferred operations. The advice is a soft target. It does not enforce a shorter thinking budget, change sampling or execute generated code.
+
+With reasoning recovery enabled, a stalled Extra High code review can resume once without closing the thinking phase. After 1,024 reasoning tokens, the server checks for 16 consecutive identical nonblank lines of at least 20 characters or four identical blocks of 8–256 lines and at least 2,048 characters each. It adds a short continuation cue only when there is enough room and reuses the existing token budget. The cue counts toward usage. This check ignores tool calls, custom system prompts and visible answers. The log records a resume without logging the repeated lines.
+
+When the latest request explicitly excludes Markdown and no custom stop sequences are provided, a streaming filter handles a lone closing fence on a separate line after a closing brace or semicolon. It also unwraps a leading JavaScript or TypeScript code block and its final fence. It retains embedded string literals. It buffers a possible opening label and trailing delimiter, never the entire answer. Completion usage still counts all generated tokens. The native time to first answer records the start of the answer phase, before network delivery.
+
+The server uses the latest user message to identify programming tasks. It leaves system, developer and tool conversations alone. The hint is skipped when the output budget is under 512 tokens or adding it would shrink that budget. It can increase reasoning time. To keep the original prompt on every turn, set `xhigh_code_review` to `false` in `config/wizza-qwen4-focus.json` and restart the server.
+
 ## Optional local calibration
 
 Close the inference server and other GPU-heavy applications. Run `WIZZA.cmd calibrate` once for a native single-GPU Qwen4 Focus setup. Linux users can run `python server/wizza_calibration.py`. The command launches one process per candidate and uses three built-in English prompts. Chat history stays untouched. Expect several model loads.

@@ -19,6 +19,7 @@ if exist "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.9\bin" set "PAT
 
 set "WIZZA_PY="
 if exist "%WIZZA_DIR%\python\python.exe" set "WIZZA_PY=%WIZZA_DIR%\python\python.exe"
+if not defined WIZZA_PY if exist "%WIZZA_DIR%\.venv\Scripts\python.exe" set "WIZZA_PY=%WIZZA_DIR%\.venv\Scripts\python.exe"
 if not defined WIZZA_PY if exist "%LOCALAPPDATA%\Programs\Python\Python313\python.exe" set "WIZZA_PY=%LOCALAPPDATA%\Programs\Python\Python313\python.exe"
 if not defined WIZZA_PY if exist "%LOCALAPPDATA%\Programs\Python\Python312\python.exe" set "WIZZA_PY=%LOCALAPPDATA%\Programs\Python\Python312\python.exe"
 if not defined WIZZA_PY if exist "%LOCALAPPDATA%\Programs\Python\Python311\python.exe" set "WIZZA_PY=%LOCALAPPDATA%\Programs\Python\Python311\python.exe"

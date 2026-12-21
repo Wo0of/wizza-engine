@@ -1,5 +1,5 @@
 """
-WIZZA ENGINE v2.4 — NATIVE PROCESS BRIDGE, NVML TELEMETRY & LOG PARSER
+WIZZA ENGINE v2.5 — NATIVE PROCESS BRIDGE, NVML TELEMETRY & LOG PARSER
 ======================================================================
 100% pure Wizza implementation using Python stdlib + ctypes (nvml.dll / kernel32.dll).
 Zero dependency on external control packages.
@@ -551,6 +551,7 @@ class WizzaEngineBridge:
         self.lib_dirs: list[str] = list(cfg.get("lib_dirs") or [])
         self.auto_lang_drafter = self.env_cfg.get("WIZZA_DRAFT_AUTO_LANG") == "1"
         self.phase_supported = False
+        self.hold_supported = False
         self.code_rows = None
 
         self.proc: subprocess.Popen[str] | None = None
@@ -738,6 +739,7 @@ class WizzaEngineBridge:
                     parts = line.split()
                     if len(parts) >= 2 and parts[1].isdigit():
                         self.max_context = int(parts[1])
+                    self.hold_supported = "hold" in parts
                     self.phase_supported = "df2phase" in parts and "--draft-model" in self.args
                     self.loaded = True
                     self.gen_id += 1
@@ -908,6 +910,7 @@ class WizzaEngineBridge:
         has_tools: bool = False,
         thinking_on: bool = False,
         meter: PhaseMeter | None = None,
+        thinking_limit: int | None = None,
     ) -> Iterator[int]:
         """Stream generated token IDs from wizza-engine.exe (FIFO serialized)."""
         if not self.loaded or self.proc is None or self.proc.poll() is not None:
@@ -940,6 +943,10 @@ class WizzaEngineBridge:
                 keys_str = self._format_sampling_keys(samp)
                 meter = meter or PhaseMeter(thinking_on, -1)
                 keys_str += draft_keys(self, prompt_tail_text, thinking_on, meter.end_id, chosen_draft)
+                if thinking_on and thinking_limit and self.hold_supported and meter.end_id >= 0:
+                    # The native verifier bounds its commit at the hold, even within a draft window.
+                    # Reaching </think> normally cancels the hold without another prefill.
+                    keys_str += f" hold={thinking_limit}:{meter.end_id}"
                 ids_csv = ",".join(str(int(t)) for t in prompt_ids)
                 req_line = f"GEN {max_new}{keys_str} {ids_csv}"
 

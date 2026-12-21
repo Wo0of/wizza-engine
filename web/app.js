@@ -23,10 +23,25 @@
     ["rngTopP", "valTopP", "topP", "top_p"],
     ["rngTopK", "valTopK", "topK", "top_k"],
   ];
-  const automatic = {temp:null, topP:null, topK:null, maxTokens:"", seed:""};
+  const automatic = {temp:null, topP:null, topK:null, maxTokens:"", seed:"", qwen4Native:false};
+  function canUseNative(settings, local) {
+    return local && /(?:^|\/)qwen4(?:$|[-/])/i.test(state.telemetry?.model || settings.model || "");
+  }
+  const nativeThinking = (settings, local) =>
+    settings.qwen4Native && settings.thinking !== "off" && canUseNative(settings, local);
+
+  function syncNativeControl() {
+    const settings = state.settings;
+    const available = canUseNative(settings, isLocalWizzaBase(settings.baseUrl));
+    const input = $("cfgQwenNative");
+    input.closest("label").style.display = available ? "" : "none";
+    input.disabled = !available || settings.thinking === "off";
+    input.checked = !!settings.qwen4Native;
+  }
   function samplingValues(settings, local) {
     const positions = settings.thinking === "off"
-      ? {temp:0.7, topP:0.85, topK:20} : {temp:0.7, topP:0.9, topK:20};
+      ? {temp:0.7, topP:0.85, topK:20} : nativeThinking(settings, local)
+      ? {temp:1, topP:0.95, topK:20} : {temp:0.7, topP:0.9, topK:20};
     // Preserve the previous explicit defaults for generic OpenAI endpoints.
     const external = !local && !isOllama(settings.baseUrl);
     const fallback = external ? (settings.thinking === "off"
@@ -47,6 +62,7 @@
     for (const {param, value, disabled} of samplingValues(settings, local)) {
       if (!disabled && value != null) body[param] = Number(value);
     }
+    if (nativeThinking(settings, local)) body.qwen4_native = true;
     if (Number(maxTokens)>0) body.max_tokens = Number(maxTokens);
     if (Number(seed)>0) body.seed = Number(seed);
     return body;
@@ -1334,6 +1350,18 @@
     }
     rows.forEach((r,i) => Object.assign(r,timings[i]));
   }
+  function updateOutputHint() {
+    const local = isLocalWizzaBase(state.settings.baseUrl);
+    const limit = state.telemetry?.max_context;
+    const input = $("rngMaxTok");
+    input.placeholder = local
+      ? (limit > 0 ? "Auto · " + Math.floor(limit / 2).toLocaleString("en-US") : "Auto · ½ context")
+      : "Provider default";
+    input.title = local
+      ? "Leave blank for half the context window. Available space depends on prompt length."
+      : "Leave blank to use the provider default.";
+  }
+
   async function fetchTelemetry() {
     try {
       const resp = await fetch("/api/wizza/telemetry" + (["xray","bench"].includes(state.activeView) ? "" : "?compact=1"), { cache: "no-store", signal: AbortSignal.timeout(4500) });
@@ -1345,14 +1373,17 @@
       }
       const modelChanged = data.model && state.telemetry?.model !== data.model;
       state.telemetry = data;
+      updateOutputHint();
       if (modelChanged && isLocalWizzaBase(state.settings.baseUrl)) {
         const id = state.settings.model;
         if (!id || id === WIZZA_ID || id === "wizza/qwen38-flashnext-iq2-xs") state.settings.model = data.model;
+        syncNativeControl();
         refreshEndpointUiAndSnippets();
       } else applyTelemetryToUi(data);
       return data;
     } catch (_) {
       state.telemetry=null;
+      updateOutputHint();
       paintMonitor(null);
       const badge = $("statusBadge");
       const txt = $("statusText");
@@ -1739,7 +1770,7 @@
     }
     const lines = [
       `# ${sess.title}`,
-      `> Exported from **Wizza Engine v2.4 (HyperCore)** • Model: \`${state.settings.model}\` • Endpoint: \`${normalizeBaseUrl(state.settings.baseUrl)}\``,
+      `> Exported from **Wizza Engine v2.5 (HyperCore)** • Model: \`${state.settings.model}\` • Endpoint: \`${normalizeBaseUrl(state.settings.baseUrl)}\``,
       "",
     ];
     sess.messages.forEach((m) => {
@@ -1812,10 +1843,13 @@
         $(output).toggleAttribute("data-muted", disabled || value == null);
       }
       $("rngMaxTok").value = state.settings.maxTokens;
+      updateOutputHint();
       $("cfgSeed").value = state.settings.seed;
+      syncNativeControl();
       $("samplingInfo").textContent = state.settings.temp === 0
         ? "Greedy decoding · Top P and Top K are off."
-        : local ? "Auto uses the model’s defaults. Changes apply to your next message."
+        : nativeThinking(state.settings, local) ? "Qwen4 template · No review prompt or early loop cutoff. Auto uses 1.0 / 0.95 / 20. Manual settings take priority."
+        : local ? "Auto uses the engine preset. Changes apply to your next message."
         : "Top K is only available on local Wizza. Other controls depend on the provider.";
       $("selThinking").value = state.settings.thinking;
       $("reasonName").textContent = $("selThinking").selectedOptions[0]?.label.replace("Think · ","") || "Direct";
@@ -1856,7 +1890,7 @@
     $("cfgModel")?.addEventListener("input", (e) => {
       state.settings.model = e.target.value;
       saveSoon();
-      refreshEndpointUiAndSnippets();
+      syncSettingsToDom();
     });
 
     for (const [id, , field] of samplingFields) {
@@ -1877,6 +1911,12 @@
     $("selThinking").addEventListener("change", (e) => {
       const s = state.settings;
       s.thinking = e.target.value;
+      saveSoon();
+      syncSettingsToDom();
+    });
+
+    $("cfgQwenNative").addEventListener("change", ({target}) => {
+      state.settings.qwen4Native = target.checked;
       saveSoon();
       syncSettingsToDom();
     });

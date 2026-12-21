@@ -1,5 +1,5 @@
 {
-  "engine_brand": "WIZZA ENGINE v2.4 — HYPERCORE FOCUS (EXACT INDEXED DFLASH2)",
+  "engine_brand": "WIZZA ENGINE v2.5 — HYPERCORE FOCUS (EXACT INDEXED DFLASH2)",
   "exe": "bin/wizza-engine.exe",
   "auto_tune": true,
   "lib_dirs": [
@@ -28,6 +28,7 @@
   "tokenizer": "models/qwen4-35b-a3b/pack/tokenizer",
   "log": "logs/wizza-hypercore.log",
   "reasoning_effort": "none",
+  "xhigh_code_review": true,
   "drafting": "dflash2",
   "cors_origins": [
     "*"

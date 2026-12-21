@@ -8,8 +8,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/siriwiz/wizza-engine/releases/tag/v2.4.0"><img src="https://img.shields.io/badge/Release-v2.4.0-BEFF39?style=for-the-badge&amp;labelColor=141614&amp;logo=github&amp;logoColor=BEFF39" alt="Release v2.4.0"></a>
-  <a href="https://github.com/siriwiz/wizza-engine/releases/download/v2.4.0/wizza-engine-v2.4.0-win64-cuda12.zip"><img src="https://img.shields.io/badge/Windows-CUDA%2012-DEF7A8?style=for-the-badge&amp;labelColor=141614&amp;logo=nvidia&amp;logoColor=DEF7A8" alt="Windows CUDA 12"></a>
+  <a href="https://github.com/siriwiz/wizza-engine/releases/tag/v2.5.0"><img src="https://img.shields.io/badge/Release-v2.5.0-BEFF39?style=for-the-badge&amp;labelColor=141614&amp;logo=github&amp;logoColor=BEFF39" alt="Release v2.5.0"></a>
+  <a href="https://github.com/siriwiz/wizza-engine/releases/download/v2.5.0/wizza-engine-v2.5.0-windows-x64.zip"><img src="https://img.shields.io/badge/Windows-CUDA%2012-DEF7A8?style=for-the-badge&amp;labelColor=141614&amp;logo=nvidia&amp;logoColor=DEF7A8" alt="Windows CUDA 12"></a>
   <a href="https://huggingface.co/siriwiz/Qwen4-35B-A3B-Uncensored-Wizza-Pack"><img src="https://img.shields.io/badge/Models-Hugging%20Face-FFDC66?style=for-the-badge&amp;labelColor=141614&amp;logo=huggingface&amp;logoColor=FFDC66" alt="Models Hugging Face"></a>
   <br>
   <a href="docs/hardware-tuning.md"><img src="https://img.shields.io/badge/AutoTune-Built%20in-BEFF39?style=for-the-badge&amp;labelColor=141614" alt="AutoTune Built in"></a>
@@ -28,33 +28,39 @@
 
 ## Installation
 
-The Qwen4 setup below requires Windows 10 or 11 (64-bit), an NVIDIA GPU with a current driver, [Python 3.10+](https://www.python.org/downloads/windows/) and 45 GB of free space.
+The Qwen4 setup below requires Windows 10 or 11 (64-bit), an NVIDIA GPU with a current driver, [Python 3.10+](https://www.python.org/downloads/windows/) and 50 GB of free space.
 
-**1. Get Wizza**
+**1. Download [Wizza for Windows](https://github.com/siriwiz/wizza-engine/releases/download/v2.5.0/wizza-engine-v2.5.0-windows-x64.zip)**
 
-Extract the [Wizza source ZIP](https://github.com/siriwiz/wizza-engine/archive/refs/tags/v2.4.0.zip). In the folder containing `WIZZA.cmd`, create a folder called `bin` and extract the [Windows runtime](https://github.com/siriwiz/wizza-engine/releases/download/v2.4.0/wizza-engine-v2.4.0-win64-cuda12.zip) into it.
+Extract the ZIP and open PowerShell in the folder containing `WIZZA.cmd`. The CUDA runtime is included in `bin`.
 
-**2. Download [Qwen4 35B](https://huggingface.co/siriwiz/Qwen4-35B-A3B-Uncensored-Wizza-Pack)**
-
-Open PowerShell in the folder containing `WIZZA.cmd` and run these commands once.
+**2. Install dependencies and download [Qwen4 35B](https://huggingface.co/siriwiz/Qwen4-35B-A3B-Uncensored-Wizza-Pack)**
 
 ```powershell
-python -m pip install -U huggingface_hub jinja2 regex
-hf download siriwiz/Qwen4-35B-A3B-Uncensored-Wizza-Pack --local-dir models/qwen4-35b-a3b
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -U huggingface_hub jinja2 regex numpy
+.\.venv\Scripts\hf.exe download siriwiz/Qwen4-35B-A3B-Uncensored-Wizza-Pack --local-dir models/qwen4-35b-a3b
 ```
 
-**3. Start Wizza**
+**3. Launch Focus**
 
 ```powershell
 .\WIZZA.cmd focus
 ```
 
-Keep the window open. When the engine is ready, open [localhost:8090](http://127.0.0.1:8090/) to start chatting.
+Keep PowerShell open. When the engine is ready, open [Wizza Studio](http://127.0.0.1:8090/). Choose **High** or **Extra High** in chat for reasoning. For the model's own thinking template, enable **Settings → Sampling → Qwen4 native thinking**.
+
+<details>
+<summary>Upgrading from v2.4.0</summary>
+
+Extract the [v2.5.0 source ZIP](https://github.com/siriwiz/wizza-engine/archive/refs/tags/v2.5.0.zip) into a new folder. Reuse your existing `bin` and `models` folders and Python dependencies. Keep a copy of any custom settings. Start with the new config files to get the updated defaults.
+
+</details>
 
 <details>
 <summary>Muse Glimmer on Windows</summary>
 
-Use both downloads from step 1. Place the Muse GGUF in `models/muse-glimmer-1.5-30b/`. Wizza selects a [CUDA worker](docs/universal-dense.md) for your hardware. The Windows package targets GeForce RTX 20, 30, 40 and 50 series. Memory requirements depend on the model and context size.
+Use the Windows ZIP and the first two commands in step 2. Place the Muse GGUF in `models/muse-glimmer-1.5-30b/`. Wizza selects a [CUDA worker](docs/universal-dense.md) for your hardware. The Windows package targets GeForce RTX 20, 30, 40 and 50 series. Memory requirements depend on the model and context size.
 
 | Window | PowerShell |
 | --- | --- |
@@ -70,14 +76,14 @@ Fast can use Q8 KV to save GPU memory. Answers may differ.
 <details>
 <summary>Linux installation</summary>
 
-With Git, Python 3.10+, CMake, Ninja and the NVIDIA CUDA Toolkit installed, run:
+With Git, Python 3.10+, CMake, Ninja and the NVIDIA CUDA Toolkit installed, run the following commands.
 
 ```bash
-git clone --depth 1 --branch v2.4.0 https://github.com/siriwiz/wizza-engine.git
+git clone --depth 1 --branch v2.5.0 https://github.com/siriwiz/wizza-engine.git
 cd wizza-engine
 python3 -m venv .venv
 source .venv/bin/activate
-python -m pip install -U huggingface_hub jinja2 regex
+python -m pip install -U huggingface_hub jinja2 regex numpy
 hf download siriwiz/Qwen4-35B-A3B-Uncensored-Wizza-Pack --local-dir models/qwen4-35b-a3b
 CUDA_ARCHS=native bash native-v2/build-dgx-spark.sh q4_lite
 python server/wizza_server.py --config config/wizza-qwen4-focus.json
