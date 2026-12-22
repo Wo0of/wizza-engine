@@ -103,6 +103,43 @@ def apply_choice(cfg, choice, flash):
         cfg['env']['WIZZA_DF2_ADAPTIVE'] = str(int(choice[1]))
 
 
+def _import_qwen4_measurement(cfg, hw, gpu, root, path):
+    """Carry a measured profile through the one-time helper move, never across models."""
+    prefix = "models/_shared/qwen4-35b-a3b/"
+    old = copy.deepcopy(cfg)
+    checks = []
+    for flag in ("--draft-model", "--expert-profile", "--mtp-draft-vocab"):
+        if flag not in old["args"]:
+            return
+        i = old["args"].index(flag) + 1
+        value = old["args"][i]
+        if not value.startswith(prefix):
+            return
+        name = value[len(prefix):]
+        if name not in ("dflash2/dflash2-q4.pack", "expert-profile.bin", "draft_vocab.bin"):
+            return
+        if name == "draft_vocab.bin":
+            name = "mtp-wizza-iq4nl/" + name
+        old["args"][i] = "models/qwen4-35b-a3b/" + name
+        checks.append((root / old["args"][i], root / value))
+    before = cache_file(old, hw, gpu, root)
+    if not before.is_file() or before.stat().st_size > 65536:
+        return
+    data = json.loads(before.read_bytes())
+    if (data["key"] != before.stem or data["schema"] != SCHEMA or data.get("profile") != "focus"
+            or not data.get("trials") or type(data["workers"]) is not int
+            or type(data["adaptive"]) is not bool):
+        return
+    def digest(p):
+        h = hashlib.sha256()
+        with p.open("rb") as file:
+            for block in iter(lambda: file.read(4 << 20), b""):
+                h.update(block)
+        return h.digest()
+    if all(digest(a) == digest(b) for a, b in checks) and not path.exists():
+        save_result(path, (data["workers"], data["adaptive"]), data["trials"])
+
+
 def apply_calibration(cfg, hw, gpu, root, changes, warnings, *, flash=False):
     if os.getenv('WIZZA_CALIBRATION') == '0':
         return 'disabled'
@@ -110,6 +147,21 @@ def apply_calibration(cfg, hw, gpu, root, changes, warnings, *, flash=False):
     if not eligible:
         return 'unavailable'
     path = cache_file(cfg, hw, gpu, root)
+    if not flash and not path.exists():
+        # Prefer a measurement at the current cache size. Otherwise retain
+        # the existing CPU worker plan for this exact model and device.
+        # A new calibration writes to the current size's own fingerprint.
+        previous = cfg
+        if cfg.get("_elastic_margin") and "--vram-reserve-mib" in cfg["args"]:
+            previous = copy.deepcopy(cfg)
+            args = previous["args"]
+            args[args.index("--vram-reserve-mib") + 1] = "768"
+            path = cache_file(previous, hw, gpu, root)
+        try:
+            if not path.is_file():
+                _import_qwen4_measurement(previous, hw, gpu, root, path)
+        except (OSError, IndexError, KeyError, ValueError, TypeError, AttributeError):
+            warnings.append("Prior calibration unavailable. Using hardware plan.")
     if not path.is_file():
         if flash:
             if __package__:

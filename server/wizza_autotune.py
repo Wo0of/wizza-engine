@@ -102,6 +102,7 @@ class HardwareProfile:
     cuda_source: str = "system"
 
     physical_cores: int = 0
+    l3_cores: int = 0
 
     def device(self, index: int) -> GpuDeviceInfo | None:
         return next((g for g in self.gpus if g.index == index), None)
@@ -299,6 +300,36 @@ def _probe_ram() -> tuple[float, float]:
     return 32.0, 16.0
 
 
+def _l3_cores() -> int:
+    """Cores sharing the first L3 on a uniform Windows multi-cache CPU."""
+    if sys.platform != "win32" or ctypes.sizeof(ctypes.c_size_t) != 8:
+        return 0
+    lib = ctypes.WinDLL("kernel32", use_last_error=True)
+    if lib.GetActiveProcessorGroupCount() != 1:
+        return 0
+    affinity, system = ctypes.c_size_t(), ctypes.c_size_t()
+    if not lib.GetProcessAffinityMask(ctypes.c_void_p(-1), ctypes.byref(affinity), ctypes.byref(system)):
+        return 0
+    if affinity.value != system.value:
+        return 0
+    # SYSTEM_LOGICAL_PROCESSOR_INFORMATION (Win64): mask, relation, 4 bytes padding, 16-byte union.
+    size = ctypes.c_ulong()
+    query = lib.GetLogicalProcessorInformation
+    query(None, ctypes.byref(size))
+    if not size.value or size.value % 32:
+        return 0
+    buf = ctypes.create_string_buffer(size.value)
+    if not query(buf, ctypes.byref(size)):
+        return 0
+    rows = list(struct.iter_unpack("<QI4x16s", buf.raw[:size.value]))
+    cores = [mask for mask, rel, _ in rows if rel == 0]
+    caches = [mask for mask, rel, data in rows if rel == 2 and data[0] == 3]
+    widths = {sum(bool(core & cache) for core in cores) for cache in caches}
+    if len(caches) < 2 or len(widths) != 1 or len(cores) != len(caches) * min(widths):
+        return 0
+    return min(widths)
+
+
 def _available_cores(logical: int) -> tuple[int, int]:
     """Count distinct cores in the process affinity. Unknown topology returns zero."""
     try:
@@ -481,6 +512,7 @@ def probe_hardware(wizza_root: Path, configured_lib_dirs: list[str] | None = Non
         cpu_brand=cpu_brand,
         logical_cores=logical,
         physical_cores=physical,
+        l3_cores=_l3_cores(),
         is_hybrid_intel=is_hybrid,
         cuda_lib_dirs=cuda_dirs,
         cuda_source=cuda_src,
@@ -624,6 +656,7 @@ class GgufModelSpec:
     name: str = ""
     file_type: int = -1
     block_count: int = 0
+    nextn_predict_layers: int = 0
     expert_count: int = 0
     expert_used: int = 0
     context_length: int = 32768
@@ -784,6 +817,7 @@ def _scan_shard_tensors(
                     k.endswith(suf)
                     for suf in (
                         ".block_count",
+                        ".nextn_predict_layers",
                         ".expert_count",
                         ".expert_used_count",
                         ".context_length",
@@ -894,6 +928,10 @@ def inspect_gguf_spec(path: Path) -> GgufModelSpec:
         if not 0 <= spec.block_count <= 65536:
             spec.block_count = 0
             raise ValueError("Invalid GGUF block count")
+        if (arch == "qwen4exp" and spec.block_count == 41
+                and kv_wanted.get("qwen4exp.nextn_predict_layers") == 1
+                and any(name == "blk.40.nextn.eh_proj.weight" for name, _, _ in all_tensors)):
+            spec.nextn_predict_layers = 1
         spec.expert_count = int(kv_wanted.get(f"{arch}.expert_count") or 0)
         spec.expert_used = int(kv_wanted.get(f"{arch}.expert_used_count") or 0)
         spec.context_length = int(kv_wanted.get(f"{arch}.context_length") or 32768)
@@ -1181,6 +1219,57 @@ def _auto_tune_universal_gguf(
             changes.append(f"Muse: fixed {requested:,} token context, one slot")
 
     is_spark_uma = bool(primary and (primary.is_dgx_spark or (primary.is_uma and primary.vram_total_gib >= 48.0)))
+    nemo_draft = os.environ.get("WIZZA_NEMO_DFLASH2", "")
+    if cfg.get("family") == "nemochonk" and nemo_draft in ("1", "hybrid"):
+        hybrid = nemo_draft == "hybrid"
+        # This local build exposes the five post-block readouts for TensorFold.
+        # The generic --moe-cache-fit probe cannot size an unpaired DFlash context.
+        exe = Path("bin/nemo-dflash2-sm89/wizza-gguf.exe")
+        if not enabled:
+            raise ValueError("Nemo DFlash2 requires VRAM auto-tuning. Enable WIZZA_AUTOTUNE or use WIZZA.cmd nemo.")
+        if not primary or primary.cc != 89 or len(hw.gpus) != 1:
+            raise ValueError("Nemo DFlash2 requires the single SM89 build. Use WIZZA.cmd nemo for standard mode.")
+        if (not model_path or not model_path.is_file() or model_spec.arch != "nemochonk"
+                or (model_spec.block_count, model_spec.embedding_length, model_spec.expert_count) != (40, 3072, 512)
+                or model_path.stat().st_size != 28946523744):
+            raise ValueError("Nemo DFlash2 is tuned for the installed AtomicChat IQ2_XXS target only.")
+        draft = model_path.parent / "dflash2-tensorfold" / "dflash-NemoChonk-q4_0.gguf"
+        if (not draft.is_file() or draft.stat().st_size != 606126080
+                or not (wizza_root / exe).is_file() or not (wizza_root / exe.parent / "llama.dll").is_file()):
+            raise ValueError("Nemo DFlash2 native runtime or local draft missing. Use WIZZA.cmd nemo.")
+        # MiB for 128K KV, non-experts, CUDA scratch, draft buffers and desktop reserve.
+        cache = min(2560, (primary.vram_free_mib - 8240) // 64 * 64)
+        if cache < 1024:
+            raise ValueError("Nemo DFlash2 needs at least 9264 MiB free VRAM. Close GPU apps or use WIZZA.cmd nemo.")
+        for flag in ("--moe-cache-fit", "--spec-ngram-mod-n-match", "--spec-ngram-mod-n-min",
+                     "--spec-ngram-mod-n-max", "--model-draft", "--spec-draft-model"):
+            _set_arg(args, flag, None)
+        for flag, value in {
+            "-c": 131072, "-np": 1, "-b": 128, "-ub": 128, "-ctk": "q8_0", "-ctv": "q8_0",
+            "-cmoe": "", "--moe-cache-mib": cache, "--moe-cache-cpu-share": 0, "-fit": "off",
+            "--spec-type": "ngram-mod,draft-dflash2" if hybrid else "draft-dflash2",
+            "-md": str(draft), "--spec-draft-n-max": 7 if hybrid else 4,
+            "--spec-draft-n-ubatch": 128, "--spec-draft-sampling": "greedy",
+        }.items():
+            _set_arg(args, flag, str(value))
+        if hybrid:
+            args.extend(["--spec-ngram-mod-n-match", "16", "--spec-ngram-mod-n-min", "5",
+                         "--spec-ngram-mod-n-max", "7"])
+        args.extend(["--spec-draft-n-min", "1", "--spec-draft-ngl", "99",
+                     "--spec-draft-p-min", "0.70" if hybrid else "0.60"])
+        env["WIZZA_NC_TAP"] = "norm"
+        env["WIZZA_NC_GATE"] = "1"
+        label = "TensorFold DFlash2 Q4_0 " + ("(7) + N-Gram 16" if hybrid else "(4)")
+        cfg.update(exe=exe.as_posix(), env=env, args=args, max_context=131072, drafter_label=label)
+        changes.append(f"Nemo DFlash2: {cache} MiB expert cache, 128K Q8 KV, target verification")
+        warnings.append("Experimental: speed depends on draft acceptance. WIZZA.cmd nemo restores the standard profile.")
+        return cfg, AutoTuneReport(
+            enabled=True, preset_kind="nemochonk", vram_tier=f"{round(primary.vram_total_gib)}GB",
+            ram_tier=f"{int(hw.ram_total_gib)}GB-RAM", arch_tier=primary.arch_label,
+            primary_gpu_index=primary.index, multi_gpu_indices=[], cuda_source=hw.cuda_source,
+            kv_mode="q8_0", max_context=131072, prefill_chunk="ub=128", prefill_ring="DFlash2",
+            drafter_label=label, gdn_tc_label="FlashAttention", ple_io="none", conv_cache_mib=0,
+            changes=changes, warnings=warnings, hardware=hw)
     if not enabled or primary is None:
         if enabled and primary is None:
             warnings.append("NVML unavailable — keeping static Universal GGUF config defaults")
@@ -1908,6 +1997,7 @@ def auto_tune_config(
         )
         return cfg, rep
 
+    original_args = args.copy()
     # Measure real HyperCore native/pack/PLE file footprint so heavier quants (e.g. Q8_0) & multi-GPU scale accurately
     meas_vram_need, meas_ram_need = _measure_hypercore_sizes(args, wizza_root)
     hc_vram_need = hc_vram_need_gib if hc_vram_need_gib is not None else meas_vram_need
@@ -2441,9 +2531,36 @@ def auto_tune_config(
         _set_arg(args, "--host-core", "last")
         _set_arg(args, "--pool-workers", str(pool_w))
 
+    # VRAM tiers may disable MTP, but cannot invent a DFlash2 pack on a bare install.
+    no_df2 = not is_flashnext and "--draft-model" not in original_args
+    if no_df2:
+        for flag in ("--draft", "--draft-fallback", "--mtp", "--mtp-q4", "--spec", "--draft-cap", "--draft-conf"):
+            _set_arg(args, flag, _get_arg(original_args, flag))
+        env.pop("WIZZA_DRAFT_AUTO_LANG", None)
     cfg["args"] = args
     cfg["env"] = env
 
+    # The elastic KV allocator yields cache slots as the context grows.
+    # On a lightly occupied 12 GiB desktop GPU the native allocator also
+    # budgets the draft head and post-cache buffers separately. Keep the
+    # standard desktop margin for busy or unknown devices and static KV.
+    if (preset == "focus" and not is_flashnext and not peers and not no_df2
+            and not primary.is_uma and 11.5 <= primary.vram_total_gib < 12.5 and primary.cc >= 89
+            and primary.vram_free_mib >= primary.vram_total_mib * (.76 if primary.cc == 89 else .86)
+            and "--kv-grow" in args and _get_arg(args, "--expert-cache") == "auto"
+            and _get_arg(args, "--vram-reserve-mib") == "768"
+            and "models/_shared/qwen4-35b-a3b/" in str(_get_arg(args, "--draft-model")).replace(chr(92), "/")):
+        # The native allocator checks actual free VRAM after populating the
+        # cache and shrinks it if needed. Preserve its 330 MiB auxiliary
+        # budget plus at least 512 MiB. Step gently under desktop contention
+        # on 12 GiB Ada instead of losing 256 MiB at a single cutoff.
+        free_ratio = primary.vram_free_mib / primary.vram_total_mib
+        steps = sum(free_ratio < threshold for threshold in (.78, .80, .82))
+        margin = 512 + 64 * steps
+        cfg["_elastic_margin"] = True
+        _set_arg(args, "--vram-reserve-mib", str(margin))
+        changes.append(f"Elastic KV: {margin} MiB desktop margin plus native draft and post-cache reserves "
+                       f"({primary.vram_free_mib} MiB free before launch)")
     calibration = "not applicable"
     if ((preset == "focus" or is_flashnext) and not peers and primary.cc in ARCH_FAMILIES
             and primary.cc >= 75 and _get_arg(args, "--draft") == "dflash2"):
@@ -2453,7 +2570,14 @@ def auto_tune_config(
             from wizza_calibration import apply_calibration
         calibration = (apply_calibration(cfg, hw, primary, wizza_root, changes, warnings, flash=is_flashnext)
                        if use_calibration else "bypassed")
-    if preset == "focus":
+    if (calibration == "hardware plan" and not is_flashnext and not peers and preset == "focus"
+            and "AMD" in hw.cpu_brand.upper() and 6 <= hw.l3_cores < pool_w):
+        # Avoid spanning a second CCD for a handful of cache misses. A measured plan takes precedence.
+        _set_arg(args, "--pool-workers", str(hw.l3_cores))
+        changes.append(f"MoE workers limited to one shared L3 domain ({hw.l3_cores} cores)")
+    if no_df2:
+        drafter_label = "Native MTP" if "--mtp" in args else "Native target only"
+    elif preset == "focus":
         drafter_label = "DFlash2 Indexed Focus (Exact Router)"
     elif env.get("WIZZA_DRAFT_AUTO_LANG") == "1":
         drafter_label = "Hybrid MTP+DFlash2 Indexed"
@@ -2533,7 +2657,7 @@ def _cli_main(argv: list[str] | None = None) -> int:
     import json
 
     root = Path(__file__).resolve().parents[1]
-    ap = argparse.ArgumentParser(description="Wizza Engine v2.5 — Smart Auto-Hardware Tuner Diagnostic")
+    ap = argparse.ArgumentParser(description="Wizza Engine v2.5.1 — Smart Auto-Hardware Tuner Diagnostic")
     ap.add_argument("--config", default=str(root / "config" / "wizza-qwen4-turbo.json"))
     ap.add_argument("--json", action="store_true", help="Print structured JSON report")
     ap.add_argument("--summary", action="store_true", help="Print compact 2-line hardware summary for CMD menu")

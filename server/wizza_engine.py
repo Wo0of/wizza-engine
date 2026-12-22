@@ -1,5 +1,5 @@
 """
-WIZZA ENGINE v2.5 — NATIVE PROCESS BRIDGE, NVML TELEMETRY & LOG PARSER
+WIZZA ENGINE v2.5.1 — NATIVE PROCESS BRIDGE, NVML TELEMETRY & LOG PARSER
 ======================================================================
 100% pure Wizza implementation using Python stdlib + ctypes (nvml.dll / kernel32.dll).
 Zero dependency on external control packages.
@@ -532,6 +532,16 @@ class WizzaEngineBridge:
             if os.path.isfile(alt):
                 self.exe = alt
         raw_args = list(cfg.get("args") or [])
+        # The launcher already verified and staged these files. Keep AutoPack,
+        # NumPy and per-session profiling out of a normal inference process.
+        # Support standalone server configs from older installs on first use.
+        helpers = [v for v in raw_args if "_shared/qwen4-35b-a3b/" in str(v).replace(chr(92), "/")]
+        if helpers and any(not (root / v).is_file() for v in helpers):
+            tools = str(root / "tools")
+            if tools not in sys.path:
+                sys.path.insert(0, tools)
+            from wizza_qwen4 import shared_assets
+            shared_assets(root, bootstrap=True)
         resolved_args: list[str] = []
         i = 0
         while i < len(raw_args):
@@ -640,7 +650,7 @@ class WizzaEngineBridge:
                     detail = s.split("loaded ", 1)[1].strip()
                     say("mtp", f"[wizza] boot 2/6  HyperMTP draft layer ready: {detail}")
                 elif "PLE on" in s:
-                    say("ple", "[wizza] boot 2/6  Q5_1 PLE mmap attached + loading 17.8 GiB expert arena ...")
+                    say("ple", "[wizza] boot 2/6  " + s.split("generate:", 1)[-1].strip())
                 elif "chunked large pages" in s:
                     info = s.split("expert arena:", 1)[-1].strip()
                     say("lp", f"[wizza] boot 3/6  2MB Large Pages active: {info}")
@@ -1222,7 +1232,7 @@ class WizzaLlamaCppBridge:
         self._prefill_hist: collections.deque[float] = collections.deque(maxlen=40)
         self._recent_logs: collections.deque[str] = collections.deque(maxlen=64)
         self._recent_requests: collections.deque[dict[str, Any]] = collections.deque(maxlen=24)
-        self._moe_cache_mib = 0
+        self._moe_cache_mib = self._arg_int("--moe-cache-mib", 0)
         self._moe_compute_cache_mib = 0
         self._kv_mib = 0
         self._requests_total = 0
@@ -1650,6 +1660,9 @@ class WizzaLlamaCppBridge:
                 "recent_requests": list(self._recent_requests),
                 "recent_logs": list(self._recent_logs),
             }
+            if self.cfg.get("family") == "nemochonk" and any("draft-dflash2" in v.split(",") for v in self.args):
+                result.update(mtp_format=result["drafter"], mtp_vram_mib=0,
+                              mtp_draft_vocab=262144, mtp_head_mib=0.0)
             if self._muse:
                 result.update(expert_slots_total=0, expert_slots_active=0, expert_cache_gib=0.0,
                               mtp_format="", mtp_vram_mib=0, mtp_draft_vocab=0, mtp_head_mib=0.0,

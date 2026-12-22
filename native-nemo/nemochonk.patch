@@ -1,0 +1,22 @@
+--- a/src/models/nemochonk.cpp
++++ b/src/models/nemochonk.cpp
+@@ -251,6 +251,19 @@
+                         LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
+             }
+             write(l.hc_ffn_mix, l.hc_ffn_write, cur);
++        }
++        // TensorFold block_readout taps use post-block indices (block_id + 1).
++        // No change to residual streams, logits, expert routing or target normalization.
++        if ((size_t) (il + 1) < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il+1]) {
++            ggml_tensor * sum = build_lora_mm(model.hc_head_read, streams);
++            ggml_tensor * tap = ggml_reshape_2d(ctx0, sum, n_embd, n_tokens);
++            const char * mode = std::getenv("WIZZA_NC_TAP");
++            if (mode && mode[0]=='n') {
++                tap = build_norm(tap, model.output_norm, nullptr, LLM_NORM_RMS, il);
++            }
++            res->t_layer_inp[il+1] = tap;
++            cb(tap, "layer_inp", il+1);
++            ggml_build_forward_expand(gf, tap);
+         }
+         cb(streams, "l_out", il);
+     }

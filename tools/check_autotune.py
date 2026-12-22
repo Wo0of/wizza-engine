@@ -64,6 +64,16 @@ class Planner(unittest.TestCase):
         os.environ['WIZZA_CALIBRATION'] = '0'
         self.assertEqual(self.plan(hw)[0], initial)
 
+    def test_focus_l3_worker_limit(self):
+        hw = hardware(card())
+        hw.cpu_brand = 'AMD Ryzen'
+        hw.l3_cores = 6
+        cfg, plan = self.plan(hw)
+        self.assertEqual(plan.pool_workers, 6)
+        self.assertEqual(tune._get_arg(cfg['args'], '--pool-workers'), '6')
+        hw.l3_cores = 0
+        self.assertGreaterEqual(self.plan(hw)[1].pool_workers, 6)
+
     def test_matrix(self):
         count = 0
         for profile in sorted((ROOT/'config').glob('wizza-qwen*.json')):
@@ -128,6 +138,34 @@ class Planner(unittest.TestCase):
         self.assertFalse(self.plan(hardware())[1].enabled)
         os.environ['WIZZA_AUTOTUNE']='0'
         self.assertEqual(self.plan(hardware(card()))[0],self.cfg)
+
+    def test_ada_elastic_steps(self):
+        for free, expected in [(8,768),(9.2,704),(9.4,640),(9.7,576),(10,512),(11,512)]:
+            cfg, _ = self.plan(hardware(card(89,12,free)))
+            self.assertEqual(tune._get_arg(cfg["args"], "--vram-reserve-mib"), str(expected))
+        for cc in (75,86,120):
+            cfg, _ = self.plan(hardware(card(cc,12,10)))
+            self.assertEqual(tune._get_arg(cfg["args"], "--vram-reserve-mib"), "768")
+
+    def test_elastic_cache_and_cpu_calibration(self):
+        def reserve(cfg):
+            return tune._get_arg(cfg['args'], '--vram-reserve-mib')
+        hw = hardware(card())
+        cfg, _ = self.plan(hw)
+        self.assertEqual(reserve(cfg), '512')
+        busy, _ = self.plan(hardware(card(free=8)))
+        self.assertEqual(reserve(busy), '768')
+        old = copy.deepcopy(cfg)
+        tune._set_arg(old['args'], '--vram-reserve-mib', '768')
+        old_key = bench.cache_file(old, hw, hw.primary_gpu, self.root)
+        bench.save_result(old_key, (6, False), [])
+        self.assertEqual(self.plan(hw)[1].pool_workers, 6)
+        key = bench.cache_file(cfg, hw, hw.primary_gpu, self.root)
+        self.assertNotEqual(old_key, key)
+        bench.save_result(key, (4, False), [])
+        self.assertEqual(self.plan(hw)[1].pool_workers, 4)
+        # The busy plan also changes context, avoiding reuse of an unrelated measurement.
+        self.assertEqual(self.plan(hardware(card(free=8)))[1].calibration, 'hardware plan')
 
     def test_cache_and_rejection(self):
         hw=hardware(card())

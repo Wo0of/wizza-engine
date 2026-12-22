@@ -86,8 +86,15 @@ class LauncherTests(unittest.TestCase):
         models = app._library()
         self.assertEqual(len(models), 2)
         self.assertNotEqual(models[0].key, models[1].key)
-        with patch.object(router, "ensure_wizza_pack", side_effect=lambda gp, dest, **kw:
-                          SimpleNamespace(pack_dir=dest, rebuilt=True, elapsed_s=0)):
+        # The launcher fixture uses empty files. Stub the GGUF and CUDA readers only.
+        def mock_pack(gp, dest, **kw):
+            (dest / "tokenizer").mkdir(parents=True)
+            (dest / "tokenizer/tokenizer.json").write_text('{"vocab_size":248320,"pre":"qwen4"}')
+            return SimpleNamespace(pack_dir=dest, rebuilt=True, elapsed_s=0)
+        with (patch.object(router, "ensure_wizza_pack", side_effect=mock_pack),
+              patch.object(router.q4, "prepare_ple", return_value=second),
+              patch.object(router.q4, "prepare_mtp", return_value=None),
+              patch.object(router.q4, "expert_support", return_value="")):
             launch, screen = self.run_keys("a", "2", "", "")
         self.assertIn("Q5_K_M", screen)
         cfg = json.loads(launch.call_args.args[0].read_text(encoding="utf8"))

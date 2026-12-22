@@ -1376,7 +1376,12 @@
       updateOutputHint();
       if (modelChanged && isLocalWizzaBase(state.settings.baseUrl)) {
         const id = state.settings.model;
-        if (!id || id === WIZZA_ID || id === "wizza/qwen38-flashnext-iq2-xs") state.settings.model = data.model;
+        // Follow the local engine across restarts, preserving custom API aliases.
+        if (id !== data.model && (!id || /^wizza\//i.test(id))) {
+          state.settings.model = data.model;
+          if ($("cfgModel")) $("cfgModel").value = data.model;
+          saveState();
+        }
         syncNativeControl();
         refreshEndpointUiAndSnippets();
       } else applyTelemetryToUi(data);
@@ -1770,7 +1775,7 @@
     }
     const lines = [
       `# ${sess.title}`,
-      `> Exported from **Wizza Engine v2.5 (HyperCore)** • Model: \`${state.settings.model}\` • Endpoint: \`${normalizeBaseUrl(state.settings.baseUrl)}\``,
+      `> Exported from **Wizza Engine v2.5.1 (HyperCore)** • Model: \`${state.settings.model}\` • Endpoint: \`${normalizeBaseUrl(state.settings.baseUrl)}\``,
       "",
     ];
     sess.messages.forEach((m) => {
@@ -1877,7 +1882,7 @@
     $("btnResetBaseUrl")?.addEventListener("click", () => {
       state.settings.baseUrl = DEFAULT_LOCAL_BASE;
       state.settings.apiKey = "";
-      state.settings.model = "wizza/qwen4-35b-a3b-uncensored";
+      state.settings.model = state.telemetry?.model || WIZZA_ID;
       saveSoon();
       syncSettingsToDom();
       showToast("ROUTED TO LOCAL WIZZA HYPERCORE");

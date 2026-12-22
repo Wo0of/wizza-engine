@@ -1,5 +1,5 @@
 """
-WIZZA ENGINE v2.5 — ZERO-CONFIG PURE WIZZA AUTO-PACKER
+WIZZA ENGINE v2.5.1 — ZERO-CONFIG PURE WIZZA AUTO-PACKER
 ======================================================
 100% self-contained Wizza pack builder for Qwen4-35B-A3B (40L) & Qwen3.8-Flash-Next (48L)
 and any `qwen4exp` GGUF quantization (single-shard or multi-shard, split mid-layer, Hadamard APR).
@@ -702,6 +702,17 @@ def pack_is_valid(pack_dir: Path, primary_gguf: Path) -> tuple[bool, str]:
             cur = compute_source_fingerprint(primary_gguf)
             if meta.get("source_shards") != cur:
                 return False, "source GGUF changed since pack was built"
+            if meta.get("projection_bytes") and meta.get("projection_version") != 2:
+                return False, "projection layout changed"
+            if meta.get("projection_bytes") and (pack_dir / "native_projections.bin").stat().st_size != meta["projection_bytes"]:
+                return False, "native projection size mismatch"
+            if meta.get("arch") == "qwen4exp" and meta.get("n_layers") == 40 and b".attn_qkv_gate.weight" in (pack_dir / "index.txt").read_bytes():
+                return False, "fused projections need splitting"
+            if meta.get("arch") == "qwen4exp" and meta.get("n_layers") == 41:
+                head = WizzaGgufFile(primary_gguf, load_arrays=set())
+                if (head.metadata.get("qwen4exp.nextn_predict_layers") == 1 and
+                        any(t.name == "blk.40.nextn.eh_proj.weight" for t in head.tensors)):
+                    return False, "pack includes a separate NextN head"
             if meta.get("schema") not in (1, 2):
                 return False, "unsupported pack manifest"
             if (meta["schema"] == 2 or "dense_bytes" in meta) and meta.get("dense_bytes") != (pack_dir / "dense.bin").stat().st_size:
@@ -876,6 +887,79 @@ class AutoPackResult:
     reason: str
 
 
+def _split_qwen4_projections(where):
+    """Expose contiguous row ranges, retaining the source quant and absolute byte layout."""
+    layout = {
+        'attn_qkv_gate': (2048, 'attn_qkv', 8192, 'attn_gate', 4096),
+        'ssm_beta_alpha': (2048, 'ssm_beta', 32, 'ssm_alpha', 32),
+        'hc_attn_down_inject': (8192, 'hc_attn_down', 256, 'hc_attn_inject', 4),
+        'hc_ffn_down_inject': (8192, 'hc_ffn_down', 256, 'hc_ffn_inject', 4),
+    }
+    changed = False
+    for name in sorted(list(where)):
+        m = re.fullmatch(r'(blk\.\d+\.)(\w+)\.weight', name)
+        if not m or m[2] not in layout:
+            continue
+        g, src = where.pop(name)
+        width, a, na, b, nb = layout[m[2]]
+        if src.dims != (width, na + nb):
+            raise ValueError(f"Unexpected Qwen4 projection {name}: {src.dims}")
+        offset = src.offset
+        for part, rows in ((a, na), (b, nb)):
+            key = m[1] + part + '.weight'
+            if key in where:
+                raise ValueError(f"Duplicate Qwen4 projection {key}")
+            t = GgufTensor(key, (width, rows), src.type_id, offset)
+            where[key] = g, t
+            changed = True
+            offset += t.nbytes
+        if offset != src.offset + src.nbytes:
+            raise ValueError(f"Invalid row alignment for {name}")
+    return changed
+
+
+def _native_projections(views, path, audit, meta, layers):
+    """A trunk-only --native-dense-gguf supplies split names to existing CUDA binaries."""
+    def string(s):
+        data = s.encode()
+        return struct.pack('<Q', len(data)) + data
+
+    geometry = {k: v for k, v in meta.items() if k.startswith('qwen4exp.') and type(v) is int and v >= 0}
+    geometry.pop('qwen4exp.nextn_predict_layers', None)
+    geometry['qwen4exp.block_count'] = layers
+    header = bytearray(struct.pack('<4sIQQ', b'GGUF', 3, len(views), 1 + len(geometry)))
+    header += string('general.architecture') + struct.pack('<I', 8) + string('qwen4exp')
+    for key, val in geometry.items():
+        header += string(key) + struct.pack('<IQ', 10, val)
+    size = 0
+    for _, t in views:
+        header += string(t.name) + struct.pack('<IQQIQ', 2, *t.dims, t.type_id, size)
+        size += (t.nbytes + 31) & ~31
+    header += bytes(-len(header) % 32)
+    with path.open('rb' if audit else 'wb') as out:
+        def emit(data):
+            if audit:
+                if out.read(len(data)) != data:
+                    raise ValueError(f"Native projection mismatch in {path.name}")
+            else:
+                out.write(data)
+        emit(header)
+        for g, t in views:
+            with g.path.open('rb') as source:
+                source.seek(g.data_start + t.offset)
+                remaining = t.nbytes
+                while remaining:
+                    buf = source.read(min(remaining, 4 << 20))
+                    if not buf:
+                        raise EOFError(t.name)
+                    emit(buf)
+                    remaining -= len(buf)
+            emit(bytes(-t.nbytes % 32))
+        if audit and out.read(1):
+            raise ValueError(f"Trailing data in {path.name}")
+    return len(header) + size
+
+
 def build_wizza_pack(
     primary_gguf: Path,
     pack_dir: Path,
@@ -962,7 +1046,20 @@ def build_wizza_pack(
                 raise ValueError(f"{g.path.name}: duplicate tensor '{t.name}'")
             where[t.name] = (g, t)
 
+    # AtomicChat split Qwen4 can include a separate NextN head at index 40.
+    # Keep original file offsets for the trunk and leave all source bytes intact.
+    has_nextn = (meta0.get("qwen4exp.block_count") == 41
+            and meta0.get("qwen4exp.nextn_predict_layers") == 1
+            and "blk.40.nextn.eh_proj.weight" in where)
+    if has_nextn:
+        where = {n: ref for n, ref in where.items() if not n.startswith("blk.40.")}
+        emit("[wizza-pack] Detected 40 target layers + 1 NextN head. Indexing the target only.")
+
     # Discover all routed MoE expert layers dynamically (works for 40L/256E, 48L/512E, or pruned!)
+    split = False
+    if has_nextn or meta0.get("qwen4exp.block_count") == 40:
+        split = _split_qwen4_projections(where)
+    needs_projections = has_nextn or split
     experts_by_layer: dict[int, dict[str, tuple[WizzaGgufFile, GgufTensor]]] = {}
     for name, (g, t) in where.items():
         m = EXPERT_TENSOR_RE.match(name)
@@ -1143,7 +1240,7 @@ def build_wizza_pack(
     meta_payload = {
         "schema": 2,
         "tool": "tools/wizza_autopack.py",
-        "wizza_version": "2.5.0",
+        "wizza_version": "2.5.1",
         "arch": arch,
         "n_layers": n_layers,
         "n_expert": n_expert,
@@ -1152,6 +1249,13 @@ def build_wizza_pack(
         "n_converted": len(conversions),
         "source_shards": signature,
     }
+    if needs_projections:
+        # The CUDA loader enumerates every eligible matrix in its dense input, including
+        # any NextN tail. Supply only trunk matrices. Experts stay in the source GGUF.
+        views = [where[n] for n in non_expert_names if n.startswith("blk.") and len(where[n][1].dims) == 2]
+        meta_payload["projection_version"] = 2
+        path = out / ("native_projections.bin" if audit else "native_projections.bin.tmp")
+        meta_payload["projection_bytes"] = _native_projections(views, path, audit, meta0, n_layers)
     if audit:
         if (out / "dense.bin").stat().st_size != cur_off:
             raise ValueError("dense.bin length differs from the generated index")
@@ -1237,6 +1341,8 @@ def build_wizza_pack(
 
     ne_tmp.write_text(ne_header + "\n".join(ne_lines) + "\n", encoding="utf-8", newline="\n")
 
+    if needs_projections:
+        (out / "native_projections.bin.tmp").replace(out / "native_projections.bin")
     dense_tmp.replace(out / "dense.bin")
     index_tmp.replace(out / "index.txt")
     conv_tmp.replace(out / "conversions.json")
@@ -1287,7 +1393,7 @@ def ensure_wizza_pack(
 
 
 def _cli_main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Wizza Engine v2.5 — Pure Zero-Config Auto-Packer for qwen4exp GGUFs")
+    ap = argparse.ArgumentParser(description="Wizza Engine v2.5.1 — Pure Zero-Config Auto-Packer for qwen4exp GGUFs")
     ap.add_argument("--gguf", required=True, help="Path to primary .gguf (or shard 00001-of-NNNNN)")
     ap.add_argument("--out", default="", help="Output pack directory (default: <gguf-dir>/pack)")
     actions = ap.add_mutually_exclusive_group()

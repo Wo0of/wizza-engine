@@ -1,0 +1,55 @@
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1695,6 +1695,11 @@
+     // Wizza: short windows fit the four-column quantized matrix-vector kernel.
+     // Try a larger block only after the target accepts consecutive complete drafts.
+     struct window_state {
++        // Per request: count verified token positions, including empty proposals.
++        // Keep ingesting target features even when a draft round is skipped.
++        int probe_at = -1;
++        int rounds = 0;
++        int sleep_until = -1;
+         int width = 3;
+         int full = 0;
+         int cooldown = 0;
+@@ -1707,6 +1712,7 @@
+         int long_rounds = 0;
+     };
+     std::vector<window_state> windows;
++    bool nc_gate = false;
+     bool adaptive = false;
+     bool trace = false;
+ 
+@@ -1767,6 +1773,9 @@
+             /* .dev_features     = */ true,
+             /* .nextn_masked     = */ false,
+         });
++        const char * nc = getenv("WIZZA_NC_GATE");
++        nc_gate = nc && !strcmp(nc, "1") && n_seq == 1 && !this->params.probabilistic;
++        if (nc_gate) LOG_INF("wizza: Nemo DFlash2 yield gate enabled\n");
+         const char * enabled = getenv("WIZZA_MUSE_ADAPT");
+         adaptive = enabled && !strcmp(enabled, "1") && n_seq == 1 &&
+                    this->params.n_max > 3 && this->params.n_min <= 3;
+@@ -1807,6 +1816,22 @@
+             const int32_t n = (int32_t) dp.pos0;
+ 
+             auto & w = windows[seq_id];
++            if (nc_gate) {
++                if (n < w.sleep_until) {
++                    continue;
++                }
++                if (w.rounds >= 10) {
++                    // Expert transfers dominate on 12 GiB cards below ~2 accepted per round.
++                    const int gain = n - w.probe_at;
++                    w.rounds = 0;
++                    if (gain < 28) {
++                        w.sleep_until = n + 96;
++                        if (trace) LOG_INF("wizza: draft resting for 96 positions (%d tokens in 10 probes)\n", gain);
++                        continue;
++                    }
++                }
++                if (w.rounds++ == 0) w.probe_at = n;
++            }
+             const int32_t n_draft = adaptive ? w.width : params.n_max;
+             if (adaptive) {
+                 w.started = ggml_time_us();

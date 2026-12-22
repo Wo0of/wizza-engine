@@ -1,5 +1,5 @@
 {
-  "engine_brand": "WIZZA ENGINE v2.5 — HYPERCORE",
+  "engine_brand": "WIZZA ENGINE v2.5.1 — HYPERCORE",
   "exe": "bin/wizza-engine.exe",
   "auto_tune": true,
   "lib_dirs": [
@@ -104,7 +104,7 @@
     "--ple-io",
     "mmap",
     "--expert-profile",
-    "models/qwen4-35b-a3b/expert-profile.bin",
+    "models/_shared/qwen4-35b-a3b/expert-profile.bin",
     "--expert-cache",
     "auto",
     "--mtp",
@@ -112,7 +112,7 @@
     "--mtp-q4",
     "all",
     "--mtp-draft-vocab",
-    "models/qwen4-35b-a3b/mtp-wizza-iq4nl/draft_vocab.bin",
+    "models/_shared/qwen4-35b-a3b/draft_vocab.bin",
     "--spec-min-p",
     "0.5",
     "--lookup-chain",
@@ -135,7 +135,7 @@
     "--draft",
     "auto",
     "--draft-model",
-    "models/qwen4-35b-a3b/dflash2/dflash2-q4.pack",
+    "models/_shared/qwen4-35b-a3b/dflash2/dflash2-q4.pack",
     "--draft-tap",
     "block-input",
     "--spec",
