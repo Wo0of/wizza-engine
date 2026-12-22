@@ -37,6 +37,7 @@
     input.closest("label").style.display = available ? "" : "none";
     input.disabled = !available || settings.thinking === "off";
     input.checked = !!settings.qwen4Native;
+    $("nativeHint").textContent = input.disabled ? "Select a reasoning level above to enable this." : "Use the model’s own reasoning template.";
   }
   function samplingValues(settings, local) {
     const positions = settings.thinking === "off"
@@ -75,7 +76,6 @@
     isStreaming: false,
     abortCtrl: null,
     telemetry: null,
-    benchmarkRunning: false,
     settings: {
       baseUrl: DEFAULT_LOCAL_BASE,
       apiKey: "",
@@ -302,7 +302,12 @@
     $("apiAliasesList").textContent = ids.join("  ·  ");
   }
 
+  function effortMark(i) {
+    if (i < 1) return icon("bolt");
+    return '<span class="signal">'+[1,2,3].map(k=>'<b class="'+(k>i?"dim":"")+'"></b>').join("")+"</span>";
+  }
   function initPickers(sync) {
+    const effortMenu = $("effortMenu");
     const modes=$("reasonMenu"), models=$("modelsMenu"), select=$("selThinking");
     const rows=$("modelRows"), filter=$("filterModels");
     let anchor, available=[], listed=[], online=false, note="", revision=0;
@@ -312,7 +317,7 @@
       const below=innerHeight-box.bottom-18, above=box.top-18;
       const up=above>below && below<menu.scrollHeight+10;
       menu.style.maxHeight=Math.max(100, up ? above : below)+"px";
-      menu.style.left=Math.max(10, Math.min(menu===panel ? box.right-menu.offsetWidth : box.left,innerWidth-menu.offsetWidth-10))+"px";
+      menu.style.left=Math.max(10, Math.min((menu===panel || menu===effortMenu) ? box.right-menu.offsetWidth : box.left,innerWidth-menu.offsetWidth-10))+"px";
       menu.style.top=up ? "auto" : box.bottom+8+"px";
       menu.style.bottom=up ? innerHeight-box.top+8+"px" : "auto";
     }
@@ -330,7 +335,7 @@
       void pollTelemetry();
     };
     $("openPerformance").onclick=()=>{panel.hidePopover();switchView("xray");};
-    for (const menu of [modes,models,panel]) {
+    for (const menu of [modes,effortMenu,models,panel]) {
       menu.addEventListener("beforetoggle",e=>{
         if(e.newState==="closed"){
           document.querySelectorAll('[aria-controls="'+menu.id+'"]').forEach(b=>b.setAttribute("aria-expanded","false"));
@@ -345,7 +350,7 @@
         const index=options.indexOf(e.target);
         if (e.key==="Escape") {
           e.preventDefault();e.stopPropagation();menu.hidePopover();anchor.focus();
-        } else if (e.key==="Tab" && menu===modes) {
+        } else if (e.key==="Tab" && (menu===modes || menu===effortMenu)) {
           menu.hidePopover();anchor.focus();
         } else if ((index>=0 || e.target===filter) && options.length) {
           if (e.target===filter && e.key==="Enter") return options[0].click();
@@ -363,21 +368,28 @@
       return b;
     }
 
-    function reasoning(){
+    function reasoning(button){
+      const modes = $(button.getAttribute("aria-controls"));
+      if (modes.matches(":popover-open")) return modes.hidePopover();
       modes.querySelectorAll("button").forEach(b=>b.remove());
       Array.from(select.options).forEach((o,i)=>{
-        const mark=i ? '<span class="signal">'+[1,2,3].map(k=>'<b class="'+(k>i?"dim":"")+'"></b>').join("")+"</span>" : icon("bolt");
+        const mark=effortMark(i);
         modes.append(row(o.label.replace("Think · ",""),"",mark,o.selected,()=>{
           select.value=o.value;
           select.dispatchEvent(new Event("change",{bubbles:true}));
-          modes.hidePopover();$("reasonButton").focus();
+          modes.hidePopover();button.focus();
         }));
       });
-      open(modes,$("reasonButton"));
+      open(modes,button);
       modes.querySelector('[aria-selected="true"]')?.focus({preventScroll:true});
     }
-    $("reasonButton").onclick=reasoning;
-    $("reasonButton").onkeydown=e=>{if(e.key==="ArrowDown"||e.key==="ArrowUp"){e.preventDefault();reasoning();}};
+    for (const button of [$("reasonButton"), $("cfgEffort")]) {
+      button.onclick=()=>reasoning(button);
+      button.onkeydown=e=>{
+        if(e.key==="ArrowDown"||e.key==="ArrowUp"){e.preventDefault();reasoning(button);}
+      };
+    }
+    $("settings").addEventListener("close",()=>effortMenu.hidePopover());
     function choose(item) {
       if(state.isStreaming) return showToast("Stop generation before switching models");
       const s=state.settings, change=normalizeBaseUrl(s.baseUrl)!==item.base;
@@ -505,7 +517,12 @@
   function openSettings(connection) {
     $("gen").hidden = connection;
     $("connect").hidden = !connection;
-    document.querySelectorAll("[data-tab]").forEach(b => b.classList.toggle("active", !$(b.dataset.tab).hidden));
+    document.querySelectorAll("[data-tab]").forEach(b => {
+      const active = !$(b.dataset.tab).hidden;
+      b.classList.toggle("active", active);
+      b.setAttribute("aria-pressed", String(active));
+    });
+    $("settingsBody").scrollTop = 0;
     if (!$("settings").open) $("settings").showModal();
   }
   function initStudio() {
@@ -746,7 +763,6 @@
   // ---------------- Streaming OpenAI /v1 Inference ----------------
   async function sendPrompt(overrideText = null) {
     if (state.isStreaming) return;
-    if (state.benchmarkRunning) return showToast("Wait for the benchmark to finish");
     const input = $("chatInput");
     const text = (overrideText !== null ? overrideText : input?.value || "").trim();
     if (!text) return;
@@ -788,7 +804,7 @@
   }
 
   async function regenerateLast() {
-    if (state.isStreaming || state.benchmarkRunning) return;
+    if (state.isStreaming) return;
     const sess = getActiveSession();
     if (!sess || sess.messages.length < 2) return;
     const last = sess.messages[sess.messages.length - 1];
@@ -1364,7 +1380,7 @@
 
   async function fetchTelemetry() {
     try {
-      const resp = await fetch("/api/wizza/telemetry" + (["xray","bench"].includes(state.activeView) ? "" : "?compact=1"), { cache: "no-store", signal: AbortSignal.timeout(4500) });
+      const resp = await fetch("/api/wizza/telemetry" + (state.activeView === "xray" ? "" : "?compact=1"), { cache: "no-store", signal: AbortSignal.timeout(4500) });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const data = await resp.json();
       if (state.activeView === "xray") {
@@ -1416,17 +1432,15 @@
     }
 
     // Right Telemetry Rail
-    const vramUsed = gpu.vram_used_mib || 0;
-    const vramTot = gpu.vram_total_mib || 12282;
-    const vramPct = (vramUsed / Math.max(1, vramTot)) * 100;
+    const vramUsed = gpu.vram_used_mib;
+    const vramTot = gpu.vram_total_mib;
+    const hasVram = gpu.available && vramTot > 0 && Number.isFinite(vramUsed);
+    const vramPct = hasVram ? (vramUsed / vramTot) * 100 : 0;
     $("gpuName").textContent = (gpu.name || "Local GPU").replace(/NVIDIA GeForce /i, "");
     $("gpuTemp").textContent = gpu.temp_c ? gpu.temp_c + "°C" : "";
-    $("gpuMemory").textContent = (vramUsed/1024).toFixed(1) + " / " + (vramTot/1024).toFixed(1) + " GiB";
+    $("gpuMemory").textContent = hasVram ? (vramUsed/1024).toFixed(1) + " / " + (vramTot/1024).toFixed(1) + " GiB" : "Unavailable";
     updateSegmentedBar("gpuFill", vramPct);
-    if (state.activeView === "bench" && !state.benchmarkRunning && data.latest_benchmark?.timestamp !== state.benchStamp) {
-      renderBenchmarkComparison(data.latest_benchmark);
-    }
-    if ($("hudVramText")) $("hudVramText").textContent = `${Math.round(vramUsed)} / ${Math.round(vramTot)} MiB`;
+    if ($("hudVramText")) $("hudVramText").textContent = hasVram ? `${Math.round(vramUsed)} / ${Math.round(vramTot)} MiB` : "Unavailable";
     updateSegmentedBar("barVram", vramPct, 92);
 
     const gpuUtil = gpu.util_pct || 0;
@@ -1477,17 +1491,6 @@
 
   }
 
-  function renderBenchmarkComparison(report) {
-    if (!report?.runs?.length) return;
-    state.benchStamp = report.timestamp;
-    const max = Math.max(...report.runs.map(r => r.decode_tok_s), 1);
-    $("benchComparisonBars").innerHTML = report.runs.map((r, i) =>
-      `<div class="b-row"><div class="b-head"><span>${escapeHtml(r.suite)}</span><strong>${Number(r.decode_tok_s).toFixed(2)} tok/s</strong></div>
-      <div class="b-track"><div class="b-fill" style="width:${100*r.decode_tok_s/max}%"></div></div></div>`
-    ).join("");
-    renderBenchmarkTable(report);
-  }
-
   // Reuse the actual column names when rows stack on a small screen.
   function labelRows(root) {
     root.querySelectorAll("table").forEach(table => {
@@ -1498,102 +1501,6 @@
         });
       });
     });
-  }
-
-  function renderBenchmarkTable(report) {
-    const tblWrap = $("benchRunsTable");
-    if (!tblWrap || !report) return;
-    if ($("benchTimestamp")) $("benchTimestamp").textContent = report.timestamp || "VERIFIED";
-
-    const arithBadge = report.arithmetic_391_verified
-      ? `<span style="color:var(--lime-core)">Passed</span>`
-      : `<span style="color:#e34a35">Failed</span>`;
-
-    const rowsHtml = (report.runs || [])
-      .map(
-        (r) =>
-          `<tr>` +
-          `<td><strong>${escapeHtml(r.suite || "Run")}</strong></td>` +
-          `<td>${r.prompt_tokens || 0}</td>` +
-          `<td>${r.completion_tokens || 0}</td>` +
-          `<td>${r.ttft_ms} ms</td>` +
-          `<td style="color:var(--lime-core);font-weight:700">${Number(r.decode_tok_s).toFixed(2)} tok/s</td>` +
-          `</tr>`
-      )
-      .join("");
-
-    tblWrap.innerHTML =
-      `<div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-bottom:10px;font-family:var(--font-mono);font-size:11px;">` +
-      `<span>Arithmetic ${arithBadge}</span>` +
-      `<span>Best TTFT <strong style="color:var(--lime-core)">${report.best_ttft_ms} ms</strong> • ` +
-      `Median writing <strong style="color:var(--lime-core)">${report.median_prose_tok_s} tok/s</strong> • ` +
-      `Peak <strong style="color:var(--lime-core)">${report.peak_tok_s} tok/s</strong></span>` +
-      `</div>` +
-      `<table style="width:100%;border-collapse:collapse;font-family:var(--font-mono);font-size:11.5px;">` +
-      `<thead><tr style="border-bottom:1px solid var(--border-crisp);color:var(--lime-core);text-align:left;">` +
-      `<th style="padding:7px">Task</th>` +
-      `<th style="padding:7px">Input</th>` +
-      `<th style="padding:7px">Output</th>` +
-      `<th style="padding:7px">TTFT</th>` +
-      `<th style="padding:7px">Decode</th>` +
-      `</tr></thead>` +
-      `<tbody>${rowsHtml}</tbody></table>`;
-    labelRows(tblWrap);
-  }
-
-  async function showComparison() {
-    try {
-      const response = await fetch("/wizza-assets/comparison.json");
-      if (!response.ok) return;
-      const rows = await response.json();
-      $("compareBody").innerHTML = rows.map(row =>
-        '<tr><td>' + escapeHtml(row.profile) + '</td><td>' + Number(row.median_tps).toFixed(2) +
-        ' tok/s</td><td>' + Number(row.ttft_ms).toFixed(2) + ' ms</td><td>' +
-        Number(row.wall_s).toFixed(3) + ' s</td></tr>'
-      ).join("");
-      labelRows($("comparison"));
-      $("comparison").hidden = false;
-    } catch { /* The live test is available without the local report. */ }
-  }
-
-  async function runLiveBenchmark() {
-    if (state.benchmarkRunning || state.isStreaming) return showToast("Finish the current request first");
-    state.benchmarkRunning = true;
-    const btn = $("btnRunQuickBench");
-    const tag = $("benchStatusTag");
-    if (btn) {
-      btn.setAttribute("disabled", "true");
-      btn.textContent = "Running…";
-    }
-    if (tag) tag.textContent = "Testing local generation…";
-
-
-    try {
-      const resp = await fetch("/api/wizza/benchmark", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ mode: "quick" }),
-      });
-      const res = await resp.json();
-      if (!resp.ok || !res.ok) {
-        throw new Error(res.error || `HTTP ${resp.status}`);
-      }
-      renderBenchmarkComparison(res.benchmark, res.benchmark.baselines, state.telemetry?.hypercore);
-
-      if (tag) tag.textContent = `Peak ${res.benchmark.peak_tok_s} tok/s`;
-      showToast(`BENCHMARK COMPLETE: ${res.benchmark.peak_tok_s} tok/s PEAK`);
-      await pollTelemetry();
-    } catch (err) {
-      if (tag) tag.textContent = "ERROR";
-      showToast(`Benchmark error: ${err.message}`);
-    } finally {
-      state.benchmarkRunning = false;
-
-      if (btn) {
-        btn.removeAttribute("disabled");
-        btn.textContent = "Run benchmark";
-      }
-    }
   }
 
   // ---------------- OpenAI Base URL & Developer Snippets ----------------
@@ -1743,10 +1650,9 @@
     const changed = state.activeView !== viewName;
     state.activeView = viewName;
     if (narrow.matches) sidebar(true);
-    if (viewName === "bench" && $("comparison").hidden) void showComparison();
     $("modelStateButton").hidden=viewName!=="chat";
     if(viewName!=="chat")$("chatModelState").hidePopover();
-    if (viewName === "xray" || viewName === "bench" || viewName === "chat") void pollTelemetry();
+    if (viewName === "xray" || viewName === "chat") void pollTelemetry();
     if (viewName === "api") refreshEndpointUiAndSnippets();
     $("options").hidden = viewName !== "chat";
     document.querySelectorAll(".nav-tab").forEach((btn) => {
@@ -1775,7 +1681,7 @@
     }
     const lines = [
       `# ${sess.title}`,
-      `> Exported from **Wizza Engine v2.5.2 (HyperCore)** • Model: \`${state.settings.model}\` • Endpoint: \`${normalizeBaseUrl(state.settings.baseUrl)}\``,
+      `> Exported from **Wizza Engine v2.5.3 (HyperCore)** • Model: \`${state.settings.model}\` • Endpoint: \`${normalizeBaseUrl(state.settings.baseUrl)}\``,
       "",
     ];
     sess.messages.forEach((m) => {
@@ -1840,6 +1746,7 @@
       for (const {id,output,key,value,disabled,position} of samplingValues(state.settings, local)) {
         const input = $(id);
         input.value = position;
+        input.style.setProperty("--fill", (input.valueAsNumber - input.min) * 100 / (input.max - input.min) + "%");
         input.disabled = disabled;
         input.toggleAttribute("data-auto", value == null);
         const label = disabled ? "Off" : value == null ? "Auto" : Number(value).toFixed(key === "topK" ? 0 : 2);
@@ -1853,11 +1760,14 @@
       syncNativeControl();
       $("samplingInfo").textContent = state.settings.temp === 0
         ? "Greedy decoding · Top P and Top K are off."
-        : nativeThinking(state.settings, local) ? "Qwen4 template · No review prompt or early loop cutoff. Auto uses 1.0 / 0.95 / 20. Manual settings take priority."
-        : local ? "Auto uses the engine preset. Changes apply to your next message."
+        : nativeThinking(state.settings, local) ? "Auto uses 1.0 temperature, 0.95 top P and 20 top K."
+        : local ? "Auto follows the engine preset for each parameter."
         : "Top K is only available on local Wizza. Other controls depend on the provider.";
       $("selThinking").value = state.settings.thinking;
       $("reasonName").textContent = $("selThinking").selectedOptions[0]?.label.replace("Think · ","") || "Direct";
+      $("effortLabel").textContent = $("reasonName").textContent;
+      $("effortMark").innerHTML = effortMark($("selThinking").selectedIndex);
+      $("cfgEffort").setAttribute("aria-label", "Reasoning level, " + $("reasonName").textContent);
       if ($("valThink")) $("valThink").textContent = String(state.settings.thinking).toUpperCase();
       if ($("cfgSystemPrompt")) $("cfgSystemPrompt").value = state.settings.systemPrompt;
       document.querySelectorAll("#sysPresets .chip").forEach((c) => {
@@ -1907,6 +1817,20 @@
       });
     }
     for (const [id,field] of [["rngMaxTok","maxTokens"],["cfgSeed","seed"]]) {
+      const input = $(id);
+      for (const button of input.parentElement.querySelectorAll("[data-step]")) {
+        button.onclick = () => {
+          const step = Number(button.dataset.step);
+          const context = isLocalWizzaBase(state.settings.baseUrl) && state.telemetry?.max_context;
+          const auto = field === "maxTokens" && context ? Math.floor(context / 2) : 0;
+          const current = input.valueAsNumber;
+          const next = (Number.isFinite(current) ? current : auto) + step;
+          if (input.max && next > Number(input.max)) return;
+          input.value = next < Number(input.min) ? "" : String(next);
+          input.dispatchEvent(new Event("input", {bubbles:true}));
+          input.dispatchEvent(new Event("change", {bubbles:true}));
+        };
+      }
       $(id).addEventListener("input", ({target}) => {
         state.settings[field] = target.validity.valid && Number.isSafeInteger(target.valueAsNumber) ? target.valueAsNumber : "";
         saveSoon();
@@ -2018,11 +1942,10 @@
       }
     });
 
-    // X-Ray & Benchmark & API actions
+    // X-Ray & API actions
     $("btnRefreshXray")?.addEventListener("click", async () => {
       showToast(await pollTelemetry() ? "Updated" : "Engine offline");
     });
-    $("btnRunQuickBench")?.addEventListener("click", runLiveBenchmark);
     $("btnTestOpenAiPing")?.addEventListener("click", testOpenAiEndpointPing);
 
     // Copy buttons in API Hub

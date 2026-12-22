@@ -8,8 +8,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/siriwiz/wizza-engine/releases/tag/v2.5.2"><img src="https://img.shields.io/badge/Release-v2.5.2-BEFF39?style=for-the-badge&amp;labelColor=141614&amp;logo=github&amp;logoColor=BEFF39" alt="Release v2.5.2"></a>
-  <a href="https://github.com/siriwiz/wizza-engine/releases/download/v2.5.2/wizza-engine-v2.5.2-windows-x64.7z"><img src="https://img.shields.io/badge/Windows-CUDA%2012-DEF7A8?style=for-the-badge&amp;labelColor=141614&amp;logo=nvidia&amp;logoColor=DEF7A8" alt="Windows CUDA 12"></a>
+  <a href="https://github.com/siriwiz/wizza-engine/releases/tag/v2.5.3"><img src="https://img.shields.io/badge/Release-v2.5.3-BEFF39?style=for-the-badge&amp;labelColor=141614&amp;logo=github&amp;logoColor=BEFF39" alt="Release v2.5.3"></a>
+  <a href="https://github.com/siriwiz/wizza-engine/releases/download/v2.5.3/wizza-engine-v2.5.3-windows-x64.7z"><img src="https://img.shields.io/badge/Windows-CUDA%2012-DEF7A8?style=for-the-badge&amp;labelColor=141614&amp;logo=nvidia&amp;logoColor=DEF7A8" alt="Windows CUDA 12"></a>
   <a href="https://huggingface.co/siriwiz/Qwen4-35B-A3B-Uncensored-Wizza-Pack"><img src="https://img.shields.io/badge/Models-Hugging%20Face-FFDC66?style=for-the-badge&amp;labelColor=141614&amp;logo=huggingface&amp;logoColor=FFDC66" alt="Models Hugging Face"></a>
   <br>
   <a href="docs/hardware-tuning.md"><img src="https://img.shields.io/badge/AutoTune-Built%20in-BEFF39?style=for-the-badge&amp;labelColor=141614" alt="AutoTune Built in"></a>
@@ -30,7 +30,7 @@
 
 The Qwen4 setup below requires Windows 10 or 11 (64-bit), an NVIDIA GPU with a current driver, [Python 3.10+](https://www.python.org/downloads/windows/) and 50 GB of free space.
 
-**1. Download [Wizza for Windows](https://github.com/siriwiz/wizza-engine/releases/download/v2.5.2/wizza-engine-v2.5.2-windows-x64.7z)**
+**1. Download [Wizza for Windows](https://github.com/siriwiz/wizza-engine/releases/download/v2.5.3/wizza-engine-v2.5.3-windows-x64.7z)**
 
 Extract the archive with [7-Zip](https://www.7-zip.org/) and open PowerShell in the folder containing `WIZZA.cmd`. The Windows download includes CUDA and separate offline DFlash2 helpers for Qwen4 and Flash Next.
 
@@ -50,7 +50,9 @@ If you downloaded a GGUF manually, place it in its own folder inside [models/](m
 .\WIZZA.cmd
 ```
 
-In the launcher, choose **Select model**, pick your model and choose a mode if prompted. Select **Start engine** and keep PowerShell open. When the engine is ready, open [Wizza Studio](http://127.0.0.1:8090/). Choose **High** or **Extra High** in chat for reasoning. For the model's own thinking template, enable **Settings → Sampling → Qwen4 native thinking**.
+In the launcher, choose **Select model**, pick your model and choose a mode if prompted. Select **Start engine** and keep PowerShell open. When the engine is ready, open [Wizza Studio](http://127.0.0.1:8090/). Choose **High** or **Extra High** in chat for reasoning. For the model's own thinking template, enable **Settings → Generation → Qwen4 native thinking**.
+
+Double-click **MONITOR.cmd** to open the dashboard in a maximized window with a draggable title bar. You can also open a second terminal and run `.\WIZZA.cmd monitor` for live performance, or select **3 · Performance** while a model is running. Scroll with the mouse wheel, arrows or Page Up/Down. Home and End jump to the top and bottom. Space pauses the display, W opens Studio and Q returns without stopping inference. Use `.\WIZZA.cmd monitor --once` for a snapshot. The host expert allocation and GPU cache can contain the same weights. CPU share describes routing on the last decode.
 
 <details>
 <summary>Already have Qwen4 GGUF files?</summary>
@@ -103,7 +105,7 @@ Fast can use Q8 KV to save GPU memory. Answers may differ.
 With Git, Python 3.10+, CMake, Ninja and the NVIDIA CUDA Toolkit installed, run the following commands.
 
 ```bash
-git clone --depth 1 --branch v2.5.2 https://github.com/siriwiz/wizza-engine.git
+git clone --depth 1 --branch v2.5.3 https://github.com/siriwiz/wizza-engine.git
 cd wizza-engine
 python3 -m venv .venv
 source .venv/bin/activate

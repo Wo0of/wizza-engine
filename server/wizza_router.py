@@ -1,5 +1,5 @@
 """
-WIZZA ENGINE v2.5.2 — UNIFIED MODEL AUTO-ROUTER & ZERO-CONFIG AUTO-PACKER
+WIZZA ENGINE v2.5.3 — UNIFIED MODEL AUTO-ROUTER & ZERO-CONFIG AUTO-PACKER
 =======================================================================
 Drop ANY `.gguf` model into `models/` (or pass any external path via
 `WIZZA.cmd run <path>` / `WIZZA.cmd <path>` / `wizza_server.py --model <path>`).
@@ -555,7 +555,7 @@ def build_auto_config(
                 flash_cfg.update(model_name="wizza/" + chosen.key,
                                  aliases=[chosen.key, chosen.title, "gpt-4o", "claude-3-7-sonnet-latest"],
                                  log=f"logs/wizza-{chosen.key}.log",
-                                 engine_brand="WIZZA ENGINE v2.5.2 — QWEN3.8 FLASH NEXT")
+                                 engine_brand="WIZZA ENGINE v2.5.3 — QWEN3.8 FLASH NEXT")
             return flash_cfg, flash_template, "Flash Next DFlash2 Q4 (verified)" + pack_note
         except q4.Unsupported as exc:
             print(f"[wizza] {exc}. Using Universal GGUF with original weights.", flush=True)
@@ -693,7 +693,7 @@ def build_auto_config(
         ])
         tok_dir = chosen.pack_dir / "tokenizer"
         cfg = {
-            "engine_brand": f"WIZZA ENGINE v2.5.2 — HYPERCORE ({chosen.title})",
+            "engine_brand": f"WIZZA ENGINE v2.5.3 — HYPERCORE ({chosen.title})",
             "exe": exe_rel,
             "auto_tune": True,
             "lib_dirs": ["bin"],
@@ -813,7 +813,7 @@ def build_auto_config(
     u_args.append("--no-ui")
 
     cfg = {
-        "engine_brand": f"WIZZA ENGINE v2.5.2 — UNIVERSAL ({chosen.title})",
+        "engine_brand": f"WIZZA ENGINE v2.5.3 — UNIVERSAL ({chosen.title})",
         "engine_kind": "llamacpp",
         "family": chosen.arch,
         "drafter_label": drafter_lbl,

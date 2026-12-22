@@ -1,5 +1,5 @@
 """
-WIZZA ENGINE v2.5.2 — NATIVE PROCESS BRIDGE, NVML TELEMETRY & LOG PARSER
+WIZZA ENGINE v2.5.3 — NATIVE PROCESS BRIDGE, NVML TELEMETRY & LOG PARSER
 ======================================================================
 100% pure Wizza implementation using Python stdlib + ctypes (nvml.dll / kernel32.dll).
 Zero dependency on external control packages.
@@ -90,7 +90,7 @@ class WizzaWinSys:
 
 
 class WizzaNvml:
-    """Zero-dependency NVIDIA NVML telemetry reader via ctypes (nvml.dll)."""
+    """Read NVIDIA telemetry from the driver on Windows and Linux."""
 
     class _MemInfo(ctypes.Structure):
         _fields_ = [("total", ctypes.c_ulonglong), ("free", ctypes.c_ulonglong), ("used", ctypes.c_ulonglong)]
@@ -105,13 +105,13 @@ class WizzaNvml:
         self._arch: str = "NVIDIA CUDA"
         self._ok = False
         try:
-            candidates = [
+            candidates = ["libnvidia-ml.so.1"] if sys.platform.startswith("linux") else [
                 r"C:\Windows\System32\nvml.dll",
                 r"C:\Program Files\NVIDIA Corporation\NVSMI\nvml.dll",
                 "nvml.dll",
             ]
             for path in candidates:
-                if path == "nvml.dll" or os.path.isfile(path):
+                if path in ("nvml.dll", "libnvidia-ml.so.1") or os.path.isfile(path):
                     try:
                         self._lib = ctypes.CDLL(path)
                         break
@@ -218,10 +218,12 @@ class WizzaLogParser:
         r"(?:; (\d+) more read by the GPU over PCIe.*? \(([\d.]+)% of all (\d+) routed\))?"
     )
     RE_SUFFIX = re.compile(r"suffix drafts: (\d+) windows, (\d+) of (\d+) drafts accepted")
+    RE_ARENA = re.compile(r"^wizza generate: loaded ([\d.]+) GiB at ")
+    RE_PROFILE = re.compile(r"(\d+) ranked pairs, built for \d+ slots")
     RE_CACHE = re.compile(r"expert cache (\d+) slots, ([\d.]+) GiB of VRAM")
     RE_KV_INIT = re.compile(r"elastic K/V: (\d+) of (\d+) cells in VRAM \(([\d.]+) of ([\d.]+) GiB\)")
     RE_KV_GROW = re.compile(r"K/V grown to (\d+) cells \(([\d.]+) GiB\).*?\((\d+) of (\d+) slots hold experts\)")
-    RE_KV_TRIM = re.compile(r"K/V trimmed to (\d+) cells")
+    RE_KV_TRIM = re.compile(r"K/V trimmed to (\d+) cells(?:; (\d+) slots back to the expert cache)?")
     RE_PCIE = re.compile(r"PCIe probe: ([\d.]+) GB/s host->device")
     RE_MTP = re.compile(r"wizza mtp: draft layer loaded \(([^)]+)\), (\d+) MiB of VRAM")
     RE_MTP_Q4 = re.compile(r"draft head over (\d+) tokens as Q4_0 \(([\d.]+) MiB read per step, was ([\d.]+)\)")
@@ -389,9 +391,19 @@ class WizzaLogParser:
             s["suffix_windows"], s["suffix_accepted"], s["suffix_offered"] = int(m.group(1)), int(m.group(2)), int(m.group(3))
             return
 
+        m = self.RE_ARENA.search(stripped)
+        if m:
+            s["expert_host_gib"] = float(m.group(1))
+            return
+
+        m = self.RE_PROFILE.search(stripped)
+        if m:
+            s["expert_slots_total"] = int(m.group(1))
+            return
+
         m = self.RE_CACHE.search(stripped)
         if m:
-            s["expert_slots_active"] = int(m.group(1))
+            s["expert_slots_active"] = s["expert_cache_capacity"] = int(m.group(1))
             s["expert_cache_gib"] = float(m.group(2))
             return
 
@@ -403,6 +415,7 @@ class WizzaLogParser:
 
         m = self.RE_KV_GROW.search(stripped)
         if m:
+            s["expert_cache_capacity"] = int(m.group(4))
             s["kv_cells_active"], s["kv_gib"], s["expert_slots_active"] = int(m.group(1)), float(m.group(2)), int(m.group(3))
             if self.live_mirror:
                 print(
@@ -415,6 +428,9 @@ class WizzaLogParser:
         m = self.RE_KV_TRIM.search(stripped)
         if m:
             s["kv_cells_active"] = int(m.group(1))
+            if m.group(2) and s.get("expert_cache_capacity"):
+                s["expert_slots_active"] = min(s["expert_cache_capacity"],
+                                              s["expert_slots_active"] + int(m.group(2)))
             if self.live_mirror:
                 print(f"[wizza] {time.strftime('%H:%M:%S')}  KV      trimmed to {int(m.group(1)):,} cells", flush=True)
             return
@@ -1225,6 +1241,7 @@ class WizzaLlamaCppBridge:
         self._prefill_hist: collections.deque[float] = collections.deque(maxlen=40)
         self._recent_logs: collections.deque[str] = collections.deque(maxlen=64)
         self._recent_requests: collections.deque[dict[str, Any]] = collections.deque(maxlen=24)
+        self._host_expert_mib = None
         self._moe_cache_mib = self._arg_int("--moe-cache-mib", 0)
         self._moe_compute_cache_mib = 0
         self._kv_mib = 0
@@ -1327,6 +1344,8 @@ class WizzaLlamaCppBridge:
             m_he = re_host_exp.search(line)
             if m_he:
                 host_exp_mib = int(m_he.group(1))
+                with self._state_lock:
+                    self._host_expert_mib = host_exp_mib
             m_sh = re_share.search(line)
             if m_sh:
                 try:
@@ -1641,6 +1660,7 @@ class WizzaLlamaCppBridge:
                 "kv_cells_max": self.max_context,
                 "kv_gib": kv_gib,
                 "kv_max_gib": kv_gib,
+                "expert_host_gib": self._host_expert_mib / 1024 if self._host_expert_mib is not None else None,
                 "expert_slots_total": 28,
                 "expert_slots_active": 28 if self._moe_cache_mib > 0 else 0,
                 "expert_cache_gib": cache_gib,

@@ -226,7 +226,7 @@ def _serve(cmd: list[str], env: dict) -> int:
 
 def _run_config(cfg_path: Path, label: str, color: bool,
                 extra_args: list[str] | None = None, extra_env: dict[str, str] | None = None) -> int:
-    _set_title(f"WIZZA ENGINE v2.5.2 - {label} LIVE CONSOLE (http://127.0.0.1:8090/)")
+    _set_title(f"WIZZA ENGINE v2.5.3 - {label} LIVE CONSOLE (http://127.0.0.1:8090/)")
     env = dict(os.environ)
     env["WIZZA_COLOR"] = "1" if color else "0"
     env["PYTHONUTF8"] = "1"
@@ -254,7 +254,7 @@ def _launch_auto(target: str, color: bool, mode: str = "focus") -> int:
     if cfg.get("family") != "muse-glimmer":
         print(f"\n{_grad('[wizza]', bold=True, color=color)} {_c(route_msg, (165, 255, 115), True, color)}", flush=True)
     _stop_if_running(label, color)
-    _set_title(f"WIZZA ENGINE v2.5.2 - {label} (AUTO-ROUTER)")
+    _set_title(f"WIZZA ENGINE v2.5.3 - {label} (AUTO-ROUTER)")
     env = dict(os.environ)
     env["WIZZA_COLOR"] = "1" if color else "0"
     env["PYTHONUTF8"] = "1"
@@ -673,7 +673,7 @@ def _interactive(color: bool, ansi_ok: bool = False) -> int:
         rows = [("1", action, "")]
         if model:
             rows.append(("2", "Select model", ""))
-        rows.extend([("3", "Performance", ""), ("4", "Advanced", "")])
+        rows.extend([("3", "Performance", "Live monitor" if running else ""), ("4", "Advanced", "")])
         if model and _qwen(model):
             rows.append(("m", "Change mode", ""))
         can_draft = (
@@ -704,7 +704,11 @@ def _interactive(color: bool, ansi_ok: bool = False) -> int:
                 _save_choice(new, selected)
                 model, mode = new, selected
             elif choice == "3":
-                _show_performance(ui)
+                if running:
+                    from wizza_monitor import monitor
+                    monitor(ui)
+                else:
+                    _show_performance(ui)
             elif choice in ("m", "4"):
                 selected = (_choose_mode(ui, model, mode, status) if choice == "m"
                             else _advanced(ui, model, mode, status))
@@ -857,6 +861,15 @@ def _main(argv: list[str] | None = None) -> int:
         if cmd in ("check", "autotune", "hw", "info"):
             _print_all_presets_check(color)
             return 0
+        if cmd == "monitor":
+            from wizza_monitor import monitor
+            if rest not in ([], ["--once"]):
+                print("Usage: WIZZA.cmd monitor [--once]")
+                return 2
+            ui = Console(color)
+            ui.vt = ui.tty and (ansi_ok or ui.color)
+            monitor(ui, once=bool(rest))
+            return 0
         if cmd == "status":
             _print_status(color)
             return 0
@@ -866,7 +879,7 @@ def _main(argv: list[str] | None = None) -> int:
             webbrowser.open("http://127.0.0.1:8090/")
             return 0
         if cmd in ("-h", "--help", "help"):
-            print("Usage: WIZZA.cmd [focus|turbo|hyper|lossless|flashnext|nemo [dflash2 [hybrid]]|mistral5|muse [32k|64k|256k [fast]] [adaptive|dense|fixed|stock|check]|models|run <path-or-name> [focus|lossless|turbo|hyper]|pack <gguf>|check|calibrate [--adaptive]|status|studio|stop]")
+            print("Usage: WIZZA.cmd [focus|turbo|hyper|lossless|flashnext|nemo [dflash2 [hybrid]]|mistral5|muse [32k|64k|256k [fast]] [adaptive|dense|fixed|stock|check]|models|run <path-or-name> [focus|lossless|turbo|hyper]|pack <gguf>|check|calibrate [--adaptive]|status|monitor [--once]|studio|stop]")
             return 0
         # Direct drop-in: `WIZZA.cmd path\to\model.gguf`
         if Path(args[0]).exists():

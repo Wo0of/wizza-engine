@@ -4,10 +4,10 @@
 <title>Wizza Engine</title>
 <script>try{if(localStorage.getItem("wizza_theme")==="light")document.documentElement.classList.remove("dark")}catch{}</script>
 <link rel="icon" href="/wizza-assets/wizza.svg">
-<link rel="stylesheet" href="/wizza-assets/styles.css?v=studio20">
+<link rel="stylesheet" href="/wizza-assets/styles.css?v=settings252">
 <link rel="preload" as="font" href="/wizza-assets/inter-latin.woff2" type="font/woff2" crossorigin>
 <script defer src="/wizza-assets/chat-render.js?v=studio18"></script>
-<script defer src="/wizza-assets/app.js?v=studio251"></script>
+<script defer src="/wizza-assets/app.js?v=settings252"></script>
 <script defer src="/wizza-assets/scene.js?v=studio18"></script>
 </head><body>
 <div id="workspace" class="workspace">
@@ -23,7 +23,6 @@
 <nav aria-label="Workspace"><div class="cap">Workspace</div>
 <button class="nav-tab active" data-view="chat" data-icon="chat">Chat</button>
 <button class="nav-tab" data-view="xray" data-icon="pulse">Performance</button>
-<button class="nav-tab" data-view="bench" data-icon="chart">Benchmark</button>
 <button class="nav-tab" data-view="api" data-icon="api">API access</button>
 </nav>
 <div class="cap" data-icon="recent">Recent chats</div>
@@ -136,20 +135,7 @@
 <div>Last expert cache hit<b><span id="xrHitPct">–</span>%</b><span id="xrSlots"></span> slots · Initial <span id="xrCacheGib"></span> GiB</div>
 </div>
 <h3>Model layers</h3><p id="xrKernelLine"></p><div id="layerMatrixGrid"></div>
-<h3>Engine log <small>Wizza Engine v2.5.2</small></h3><pre id="xrayLogConsole">Waiting for telemetry…</pre></div></section>
-<section class="view-pane" id="view-bench"><div class="page">
-<button id="btnRunQuickBench" class="action">Run benchmark</button><h1>Benchmark</h1><p id="benchStatusTag">Test the local engine with two writing prompts and a code task.</p>
-<div id="comparison" hidden>
-<h3>HyperCore v2.0 Benchmarks <small>18 Dec 2026 · RTX 4070 SUPER</small></h3>
-<div class="compare-table"><table><thead><tr><th>Profile</th><th>Decode</th><th>First token</th><th>Avg. suite time</th></tr></thead><tbody id="compareBody"></tbody></table></div>
-<p>5-task multilingual + code suite (256 tokens/task, RTX 4070 SUPER 12 GB + Ryzen 9 7900 Zen4 AVX-512) with identical unmodified target model weights.</p>
-<h3>Real-world task velocity <small>Wizza HyperCore v2.0 · Adaptive Hybrid Auto-Drafter</small></h3>
-<div class="compare-table recorded"><table><thead><tr><th>Task</th><th>Throughput</th><th>Engine Path</th><th>Accuracy</th></tr></thead><tbody><tr><td>16K Long-Context Prefill</td><td>5,332 tok/s (3.08 s)</td><td>Single-Chunk + GDN-TC</td><td>100% Needle Recall</td></tr><tr><td>Strict JSON Generation</td><td>369.4 tok/s</td><td>DFlash2 Q4</td><td>100% Valid Schema</td></tr><tr><td>Multi-step Word Math</td><td>307.8 tok/s</td><td>DFlash2 Q4</td><td>Exact (18:10)</td></tr><tr><td>Python Algorithm + Unit Tests</td><td>283.2 tok/s</td><td>DFlash2 Q4</td><td>5/5 Tests Passed</td></tr><tr><td>Multilingual &amp; Non-Latin Chat</td><td>102–124 tok/s</td><td>HyperMTP Auto</td><td>100% Fluent</td></tr></tbody></table></div>
-<p>Adaptive script-aware routing automatically dispatches multilingual &amp; non-Latin prompts to HyperMTP and Code/JSON/Math/Latin workloads to DFlash2 Q4 with exact rejection sampling.</p>
-</div>
-<h3>Latest local test</h3><div id="benchComparisonBars"></div>
-<h3>Requests <small id="benchTimestamp"></small></h3><div id="benchRunsTable">No measurements yet</div>
-</div></section>
+<h3>Engine log <small>Wizza Engine v2.5.3</small></h3><pre id="xrayLogConsole">Waiting for telemetry…</pre></div></section>
 <section class="view-pane" id="view-api"><div class="page"><button id="btnTestOpenAiPing" class="action">Test connection</button><h1>API access</h1><p>OpenAI-compatible endpoint · <span id="endpointModeTag"></span></p>
 <div class="box"><h3>Base URL</h3><button id="btnCopyBaseUrl" class="small">Copy</button><code id="apiBaseUrlText"></code>
 <h3>Model ID</h3><button data-copy-target="apiModelIdText" class="small">Copy</button><code id="apiModelIdText"></code>
@@ -173,18 +159,41 @@
 <div class="param">System memory<output id="hudRamText">—</output></div><div class="track"><i id="barRam"></i></div>
 <div class="param">Context allocation<output id="hudKvText">—</output></div><div class="track"><i id="barKv"></i></div>
 </dialog>
-<dialog id="settings"><div class="dialog-title">Settings<button data-close data-icon="close" title="Close"></button></div>
-<div class="tabs"><button data-tab="gen" class="active">Generation</button><button data-tab="connect">Connection</button></div>
-<div id="gen"><label class="motion-setting">Animate the Wizza logo<input type="checkbox" id="animateLogo"></label><button class="small" id="btnResetSampling">Reset</button><h3>Sampling</h3><label class="motion-setting" title="Enable thinking to use the pack template without extra guidance or early loop detection. The answer reserve remains active.">Qwen4 native thinking<input type="checkbox" id="cfgQwenNative"></label><p id="samplingInfo" role="status"></p>
+<dialog id="settings" aria-labelledby="settingsTitle">
+<div class="dialog-title"><span id="settingsTitle">Settings</span><button data-close data-icon="close" title="Close settings"></button></div>
+<div class="tabs" role="group" aria-label="Settings section">
+<button data-tab="gen" class="active" data-icon="settings" aria-controls="gen">Generation</button>
+<button data-tab="connect" data-icon="api" aria-controls="connect">Connection</button>
+</div>
+<div popover class="picker" id="effortMenu" role="listbox" aria-label="Reasoning level"></div>
+<div id="settingsBody">
+<div id="gen">
+<div class="setting-head"><h3>Reasoning</h3><button id="cfgEffort" aria-label="Reasoning level" aria-haspopup="listbox" aria-controls="effortMenu" aria-expanded="false"><i id="effortMark"></i><span id="effortLabel"></span><i data-icon="down"></i></button></div>
+<label class="motion-setting"><span>Qwen4 native thinking<small id="nativeHint"></small></span><input type="checkbox" id="cfgQwenNative" role="switch"></label>
+<div class="setting-head divided"><h3>Sampling</h3><button id="btnResetSampling" title="Reset sampling to automatic values">Reset</button></div>
+<p id="samplingInfo" role="status"></p>
 <label><span class="param">Temperature<output id="valTemp"></output></span><input id="rngTemp" type="range" min="0" max="1.5" step="0.05"></label>
 <label><span class="param">Top P<output id="valTopP"></output></span><input id="rngTopP" type="range" min="0.05" max="1" step="0.05"></label>
 <label><span class="param">Top K<output id="valTopK"></output></span><input id="rngTopK" type="range" min="1" max="64" step="1"></label>
-<div class="sampling-row"><label>Max output tokens<input id="rngMaxTok" type="number" min="1" step="1" placeholder="Auto · ½ context" title="Leave blank for half the context window. Available space depends on prompt length."></label><label>Seed<input id="cfgSeed" type="number" min="1" max="4294967294" step="1" placeholder="Random"></label></div>
-<h3>System prompt</h3><div id="sysPresets"><button class="chip" data-preset="default">Default</button><button class="chip" data-preset="uncensored">Wizza</button><button class="chip" data-preset="coder">Code</button><button class="chip" data-preset="json">JSON</button></div>
-<textarea id="cfgSystemPrompt" placeholder="No additional instructions" rows="3" aria-label="System prompt"></textarea></div>
-<div id="connect" hidden><button class="small" id="btnResetBaseUrl">Use local</button><h3>OpenAI-compatible API</h3>
-<label>Base URL<input type="url" id="cfgBaseUrl"></label><label>Model ID<input id="cfgModel"></label><label>API key<input id="cfgApiKey" type="password" autocomplete="off" placeholder="Optional for local use"></label><p>Settings and chats are saved in this browser. An external endpoint receives the conversation when you send a message.</p></div>
-<button data-close class="done">Done</button></dialog>
+<div class="sampling-row"><div><label for="rngMaxTok">Max output tokens</label>
+<div class="stepper"><input id="rngMaxTok" type="number" min="1" step="1" placeholder="Auto · ½ context" title="Leave blank for half the context window. Available space depends on prompt length.">
+<button type="button" data-step="-1" aria-label="Decrease max output tokens"></button>
+<button type="button" data-step="1" aria-label="Increase max output tokens"></button></div></div><div><label for="cfgSeed">Seed</label>
+<div class="stepper"><input id="cfgSeed" type="number" min="1" max="4294967294" step="1" placeholder="Random">
+<button type="button" data-step="-1" aria-label="Decrease seed"></button>
+<button type="button" data-step="1" aria-label="Increase seed"></button></div></div></div>
+<div class="setting-head divided prompt-head"><h3>System prompt</h3><div id="sysPresets"><button class="chip" data-preset="default">Default</button><button class="chip" data-preset="uncensored">Wizza</button><button class="chip" data-preset="coder">Code</button><button class="chip" data-preset="json">JSON</button></div>
+</div>
+<textarea id="cfgSystemPrompt" placeholder="No additional instructions" rows="3" aria-label="System prompt"></textarea>
+</div>
+<div id="connect" hidden>
+<div class="setting-head"><h3>OpenAI-compatible API</h3><button id="btnResetBaseUrl">Use local</button></div>
+<label>Base URL<input type="url" id="cfgBaseUrl" spellcheck="false" autocomplete="off"></label>
+<label>Model ID<input id="cfgModel" spellcheck="false" autocomplete="off"></label>
+<label>API key<input id="cfgApiKey" type="password" autocomplete="off" placeholder="Optional for local use"></label>
+<p>Settings and chats are saved in this browser. When you send a message, the selected endpoint receives your conversation.</p>
+</div></div>
+<div class="settings-foot"><label class="motion-setting">Animate logo<input type="checkbox" id="animateLogo" role="switch"></label><button data-close class="done">Done</button></div></dialog>
 <div id="toastContainer" role="status"></div>
 <div popover class="picker" id="reasonMenu" role="listbox" aria-label="Reasoning level">
 <div class="picker-cap">Effort</div>
