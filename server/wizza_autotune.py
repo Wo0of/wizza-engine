@@ -25,7 +25,9 @@ ARCH_FAMILIES: dict[int, str] = {
     89: "Ada Lovelace",
     90: "Hopper",
     100: "Blackwell Datacenter",
+    101: "Blackwell",
     103: "Blackwell Ultra",
+    110: "Blackwell",
     120: "Blackwell",
     121: "Blackwell GB10 (DGX Spark)",
 }
@@ -2000,6 +2002,13 @@ def auto_tune_config(
     original_args = args.copy()
     # Measure real HyperCore native/pack/PLE file footprint so heavier quants (e.g. Q8_0) & multi-GPU scale accurately
     meas_vram_need, meas_ram_need = _measure_hypercore_sizes(args, wizza_root)
+    layout = cfg.get("_flash_layout")
+    if layout and "flashnext" in str(cfg.get("exe", "")).lower():
+        dense = _resolve_model_path(_get_arg(args, "--pack"), wizza_root)
+        if dense and (dense / "dense.bin").is_file():
+            weights = (layout["expert_bytes"] + (dense / "dense.bin").stat().st_size) / (1024**3)
+            meas_vram_need = round(weights + 3, 2)
+            meas_ram_need = round(weights + layout["ple_bytes"] / (1024**3), 2)
     hc_vram_need = hc_vram_need_gib if hc_vram_need_gib is not None else meas_vram_need
     hc_ram_need = hc_ram_need_gib if hc_ram_need_gib is not None else meas_ram_need
 
@@ -2016,6 +2025,13 @@ def auto_tune_config(
             result, manual = auto_tune_config(cfg, wizza_root, cfg_path, hw)
             manual.warnings.extend(warnings)
             return result, manual
+    binary_name = str(cfg.get("exe", "")).lower()
+    legacy_codes = {"flashnext-maxwell": (50, 52, 53),
+                    "flashnext-legacy": (60, 61, 62, 70, 72)}.get(Path(binary_name).parent.name)
+    if legacy_codes:
+        devices = [g for g in devices if g.cc in legacy_codes]
+        if not devices:
+            raise ValueError("No visible GPU compatible with the selected Flash Next legacy executable")
     primary, peers = _pick_primary_gpu(devices, int(pref_gpu) if pref_gpu is not None else None)
     assert primary is not None
     cfg["gpu"] = primary.index
@@ -2045,7 +2061,8 @@ def auto_tune_config(
     else:
         peers = []
 
-    if primary.cc < 75:
+    legacy_flash = bool(legacy_codes)
+    if primary.cc < 75 and not legacy_flash:
         warnings.append(f"GPU {primary.name} (sm_{primary.cc}) is older than Turing (sm_75); binary targets sm_75-sm_121")
 
     # 2. GPU Architecture Kernel Profile (sm_75 / sm_80 / sm_86 / sm_87 / sm_89 / sm_90 / sm_100 / sm_120 / sm_121 DGX Spark)
@@ -2109,7 +2126,7 @@ def auto_tune_config(
         env.pop("WIZZA_L2_PF", None)  # #6431: L2_PF regressed sm_120 decode by 8-12%
         _apply_gdn_tc_policy()
         changes.append("Blackwell sm_120 (RTX 50 / PRO): QFUSE=1 + NVFP4 w4a4 + L2_PF=off (avoids #6431 regression)")
-    elif cc in (100, 103):
+    elif cc in (100, 103) or (cc in (101, 110) and "flashnext" in str(cfg.get("exe", "")).lower()):
         # NVIDIA Blackwell Datacenter (B100 / B200 / GB200: sm_100 / sm_103)
         arch_tier = f"Blackwell Datacenter (sm_{cc})"
         env["WIZZA_SM100_PERF"] = "1"
@@ -2194,7 +2211,14 @@ def auto_tune_config(
         for k in ("WIZZA_QFUSE", "WIZZA_L2_PF", "WIZZA_GDN_TC", "WIZZA_GDN_TC_NP",
                   "WIZZA_PF_FUSED", "WIZZA_PF_FUSED_KQ", "WIZZA_KDOWN", "WIZZA_DF2_GEMM_TC"):
             env.pop(k, None)
-        warnings.append("No validated architecture profile. Native CUDA support is required.")
+        if legacy_flash:
+            family = {5:"Maxwell", 6:"Pascal", 7:"Volta"}[cc//10]
+            arch_tier = f"{family} (sm_{cc}, legacy)"
+            for key in ("WIZZA_DF2_EARLY_LAUNCH", "WIZZA_SELECT_TWO_PASS", "WIZZA_VERIFY_ASYNC_LAUNCH"):
+                env.pop(key, None)
+            changes.append("Legacy CUDA runtime with conservative draft scheduling")
+        else:
+            warnings.append("No validated architecture profile. Native CUDA support is required.")
 
     # 3. VRAM & UMA Tier Allocation (DGX Spark UMA / 6-8GB / 10-14GB / 16-20GB / 24-28GB / 32GB+ / 64GB+)
     is_flashnext = (
@@ -2218,6 +2242,16 @@ def auto_tune_config(
     env.pop("WIZZA_PREFILL_STREAM_MIN", None)
     env.pop("WIZZA_BRANCH", None)
 
+    if is_flashnext and is_spark_uma:
+        # PLE is handled separately. Reserve unified memory for the host
+        # before deciding whether to declare full expert residency.
+        budget = max(0.0, min(v_gib - 12, primary.vram_free_gib
+                               if primary.vram_free_mib > 0 else v_gib - 12))
+        if hc_vram_need <= .1 or budget < hc_vram_need:
+            is_spark_uma = False
+            env["WIZZA_UMA_RESERVE_GIB"] = "12"
+            v_gib = max(0.0, budget)
+            warnings.append("Unified memory is below the full Flash Next estimate. Planning a smaller cache.")
     if v_gib < 10.5 and not is_spark_uma:
         # A large fixed resident KV allocation can exhaust an already busy card.
         _set_arg(args, "--kv-resident", None)
@@ -2240,7 +2274,7 @@ def auto_tune_config(
         _set_arg(args, "--pcie-frac", "0")
         env["WIZZA_VERIFY_DEVICE_HITS"] = "1"
         changes.append(
-            f"DGX Spark UMA ({v_gib:.0f} GiB unified): 100% GPU-resident MoE, unbiased exact router, 32K KV resident, 12 GiB OS reserve"
+            f"UMA ({v_gib:.0f} GiB unified): estimated full expert residency, 32K KV resident, 12 GiB OS reserve"
         )
     elif v_gib < 10.5:
         # 6-8 GB GPU (RTX 2060/2070/2080 8GB, 3060 Ti, 3070, 4060, 4060 Ti 8GB, 5060 8GB)
@@ -2280,7 +2314,7 @@ def auto_tune_config(
             _set_arg(args, "--prefill", "auto:16384")
             env["WIZZA_PREFILL_LEND_PCT"] = "90"
             env.pop("WIZZA_PREFILL_RING", None)
-            # 48L Flash-Next needs parallel PCIe + CPU (never choke PCIe with --pcie-frac 0)
+            # Default PCIe sharing. A measured or topology-specific schedule can override it.
             _set_arg(args, "--pcie-frac", None)
             env.pop("WIZZA_VERIFY_DEVICE_HITS", None)
         else:
@@ -2522,7 +2556,7 @@ def auto_tune_config(
 
     # 5. CPU Topology Affinity & Focus Worker Pinning (eliminates OS scheduling jitter on CPU MoE misses)
     if hw.is_hybrid_intel:
-        _set_arg(args, "--pool-affinity", "auto")
+        _set_arg(args, "--pool-affinity", _get_arg(original_args, "--pool-affinity", "auto"))
         changes.append(f"Hybrid Intel CPU ({hw.cpu_brand}) -> --pool-affinity auto (P-cores prioritized)")
     phys_c = hw.physical_cores or (hw.logical_cores // 2 if hw.logical_cores >= 8 else hw.logical_cores)
     phys_c = max(1, min(phys_c, hw.logical_cores) - 1)  # reserve one host core
@@ -2575,6 +2609,16 @@ def auto_tune_config(
         # Avoid spanning a second CCD for a handful of cache misses. A measured plan takes precedence.
         _set_arg(args, "--pool-workers", str(hw.l3_cores))
         changes.append(f"MoE workers limited to one shared L3 domain ({hw.l3_cores} cores)")
+    if (use_calibration and is_flashnext and cfg.get("_flash_assets")
+            and calibration in ("hardware plan", "unavailable", "not applicable")
+            and os.getenv("WIZZA_CALIBRATION") != "0" and (primary.cc in ARCH_FAMILIES or legacy_flash)):
+        if __package__:
+            from .wizza_calibration import schedule_flash
+        else:
+            from wizza_calibration import schedule_flash
+        if schedule_flash(cfg, raw_cfg, hw, primary, budget_gib=v_gib, ram_gib=r_gib,
+                          peers=peers, changes=changes):
+            calibration = "hardware plan"
     if no_df2:
         drafter_label = "Native MTP" if "--mtp" in args else "Native target only"
     elif preset == "focus":
@@ -2583,6 +2627,9 @@ def auto_tune_config(
         drafter_label = "Hybrid MTP+DFlash2 Indexed"
     else:
         drafter_label = "DFlash2 Indexed"
+    if is_flashnext and _get_arg(args, "--draft") == "dflash2":
+        drafter_label = ("Flash Next DFlash2 Q4 · spec " + str(_get_arg(args, "--spec", "auto"))
+                         + (" · lookup" if "--lookup-chain" in args else ""))
     gdn_tc_label = (
         f"GDN-TC NP={env.get('WIZZA_GDN_TC_NP', '3')}"
         if env.get("WIZZA_GDN_TC") == "1"
@@ -2657,7 +2704,7 @@ def _cli_main(argv: list[str] | None = None) -> int:
     import json
 
     root = Path(__file__).resolve().parents[1]
-    ap = argparse.ArgumentParser(description="Wizza Engine v2.5.1 — Smart Auto-Hardware Tuner Diagnostic")
+    ap = argparse.ArgumentParser(description="Wizza Engine v2.5.2 — Smart Auto-Hardware Tuner Diagnostic")
     ap.add_argument("--config", default=str(root / "config" / "wizza-qwen4-turbo.json"))
     ap.add_argument("--json", action="store_true", help="Print structured JSON report")
     ap.add_argument("--summary", action="store_true", help="Print compact 2-line hardware summary for CMD menu")

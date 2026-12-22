@@ -1,5 +1,5 @@
 """
-WIZZA ENGINE v2.5.1 — NATIVE PROCESS BRIDGE, NVML TELEMETRY & LOG PARSER
+WIZZA ENGINE v2.5.2 — NATIVE PROCESS BRIDGE, NVML TELEMETRY & LOG PARSER
 ======================================================================
 100% pure Wizza implementation using Python stdlib + ctypes (nvml.dll / kernel32.dll).
 Zero dependency on external control packages.
@@ -902,13 +902,6 @@ class WizzaEngineBridge:
             view["sampled_at"] = time.time()
             return view
 
-    def note_reasoning_recovery(self) -> None:
-        with self._state_lock:
-            if self._requests_hist:
-                self._requests_hist[0]["reasoning_recoveries"] = (
-                    int(self._requests_hist[0].get("reasoning_recoveries") or 0) + 1
-                )
-
     def generate(
         self,
         prompt_ids: list[int],
@@ -1184,7 +1177,7 @@ class WizzaEngineBridge:
                         "reasoning_recoveries": 0,
                     }
                     with self._state_lock:
-                        self._requests_hist.appendleft(rec)
+                        meter.finish_pass(rec, d_ms, time.perf_counter(), self._requests_hist)
                         self._live.update(state="idle", phase=None, tok_s=None)
         finally:
             pass

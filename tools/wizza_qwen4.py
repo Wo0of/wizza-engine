@@ -424,7 +424,15 @@ def prepare_mtp(primary, folder):
 def _supports(exe, modified, types):
     import subprocess
     arg = ','.join(map(str, types))
-    result = subprocess.run([str(exe), '--expert-support', arg], cwd=exe.parent,
+    # Pre-Turing Flash Next binaries use the CUDA libraries in the main bin
+    # directory. The capability probe runs before the server sets lib_dirs.
+    env = None
+    if exe.parent.name in ("flashnext-maxwell", "flashnext-legacy") and exe.parent.parent.name == "bin":
+        env = os.environ.copy()
+        paths = ("PATH",) if os.name == "nt" else ("PATH", "LD_LIBRARY_PATH")
+        for key in paths:
+            env[key] = os.pathsep.join(filter(None, (str(exe.parent.parent.resolve()), env.get(key))))
+    result = subprocess.run([str(exe), '--expert-support', arg], cwd=exe.parent, env=env,
                             capture_output=True, timeout=15,
                             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     if result.returncode == 3 and result.stdout.strip() == b'unsupported':

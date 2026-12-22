@@ -114,6 +114,7 @@ class PhaseMeter:
         self.eos = set(eos)
         self.started = None
         self.first_answer = None
+        self.record = None
         self.count = [0, 0]
         self.first = [None, None]
         self.last = [None, None]
@@ -136,6 +137,28 @@ class PhaseMeter:
                 self.first_answer = round(now - self.started, 3)
         self.last[index] = now
         self.count[index] += 1
+
+    def finish_pass(self, rec, decode_ms, now, history):
+        """Publish one row per API request, even if the engine resumed after a hold."""
+        prev = self.record
+        rec["decode_ms"] = decode_ms
+        if prev is not None:
+            # A different request may have run between passes. Never merge by queue position.
+            for i, existing in enumerate(history):
+                if existing is prev:
+                    del history[i]
+                    break
+            for key in ("prompt_total", "prompt_tokens", "prompt_read", "reused",
+                        "prompt_ms", "first_engine_token_s"):
+                rec[key] = prev[key]
+            rec["output_tokens"] += prev["output_tokens"]
+            rec["decode_ms"] += prev["decode_ms"]
+            rec["duration_s"] = round(now - self.started, 3)
+            rec["reasoning_recoveries"] = prev["reasoning_recoveries"] + 1
+            if rec["decode_ms"] > 0:
+                rec["decode_tok_s"] = round(1000 * rec["output_tokens"] / rec["decode_ms"], 2)
+        self.record = rec
+        history.appendleft(rec)
 
     def rate(self, i):
         if self.count[i] < 2:

@@ -33,8 +33,24 @@ def cache_file(cfg, hw, gpu, root):
     if os.name != 'nt' and not exe.is_file():
         exe = exe.with_suffix('')
     args = cfg['args']
-    files = [stamp(exe)] + [stamp(root / args[args.index(k)+1]) for k in
+    def weight_stamp(flag):
+        value = args[args.index(flag) + 1]
+        current = stamp(root / value)
+        if flag in ('--draft-model', '--expert-profile', '--mtp-draft-vocab'):
+            assets = cfg.get('_flash_assets')
+            spec = assets.get(value) if isinstance(assets, dict) else None
+            if isinstance(spec, list) and len(spec) == 3 and current[1:] == spec[:2]:
+                return [current[0], spec[0], spec[2]]
+        return current
+
+    files = [stamp(exe)] + [weight_stamp(k) for k in
             ('--native', '--ple-gguf', '--draft-model', '--expert-profile', '--mtp-draft-vocab') if k in args]
+    # Fingerprint any middle shards too. The first and PLE files are already included.
+    if cfg.get("_flash_layout"):
+        known = {str((root / args[args.index(k)+1]).resolve()) for k in ("--native","--ple-gguf") if k in args}
+        for path in cfg["_flash_layout"]["shards"]:
+            if str((root / path).resolve()) not in known:
+                files.append(stamp(root / path))
     ident = [SCHEMA, os.name, gpu.index, gpu.name, gpu.cc, gpu.vram_total_mib, gpu.pcie_gen,
              gpu.pcie_width, hw.cpu_brand, hw.logical_cores, hw.physical_cores, round(hw.ram_total_gib),
              cfg.get('model_name'), args, cfg['env'], files]
@@ -71,8 +87,8 @@ def valid_flash_record(saved, path):
 
 
 
-FLASH_ARGS = ('--pool-workers', '6', '--host-core', 'last', '--pcie-frac', '0',
-              '--lookup-chain', '4', '--lookup-max-t', '16', '--lookup-sizes', '12,16')
+FLASH_LOOKUP = ('--lookup-chain', '4', '--lookup-max-t', '16', '--lookup-sizes', '12,16')
+FLASH_ARGS = ('--pool-workers', '6', '--host-core', 'last', '--pcie-frac', '0', *FLASH_LOOKUP)
 FLASH_ENV = dict(WIZZA_VERIFY_DEVICE_HITS='1', WIZZA_FUSED_PICK='1', WIZZA_MERGE_TAIL='1',
                  WIZZA_PLE_HOT_CACHE='1', WIZZA_DF2_LOOKUP_SKIP='8', WIZZA_SPEC_PROB='1',
                  WIZZA_COPY='1')
@@ -86,6 +102,56 @@ def flash_eligible(cfg, hw):
                     for k, v in [('--spec', '4'), ('--draft-cap', '8'), ('--draft', 'dflash2')])
             and not set(FLASH_ARGS[::2]).intersection(args)
             and not any(k in cfg['env'] or k in os.environ for k in FLASH_ENV))
+
+
+def schedule_flash(cfg, raw, hw, gpu, *, budget_gib, ram_gib, peers, changes):
+    """Pick a launch plan for an unmeasured, verified Flash Next bundle.
+
+    Never import another machine's calibration or change router/precision/sampling.
+    The native allocator and PCIe controller still measure available resources.
+    """
+    args, env = cfg["args"], cfg["env"]
+    source = raw.get("args", [])
+    switches = FLASH_ARGS[::2]
+    if (set(source).intersection(switches)
+            or any(k in os.environ or k in raw.get("env", {}) for k in FLASH_ENV)
+            or any(k in os.environ for k in ("WIZZA_HOST_CORE", "WIZZA_POOL_WORKERS", "WIZZA_PCIE_FRAC"))
+            or not all(k in args and args[args.index(k)+1:args.index(k)+2] == [v]
+                       for k,v in (("--draft","dflash2"),("--spec","4"),("--draft-cap","8")))):
+        return False
+    physical = max(1, min(hw.logical_cores, hw.physical_cores or max(1, hw.logical_cores // 2)))
+    available = max(1, physical - 1)
+    local = (hw.l3_cores if "AMD" in hw.cpu_brand.upper() and 4 <= hw.l3_cores <= physical
+             else physical)
+    compact = (budget_gib < 10.5 or ram_gib < 24 or gpu.cc < 80
+               or (0 <= gpu.vram_free_mib < 8192 and not gpu.is_uma))
+    resident = "--pcie-frac" in args and args[args.index("--pcie-frac")+1] == "0"
+    workers = min(available, local, 12 if gpu.is_uma else 8)
+    if "--pool-workers" not in args and not hw.is_hybrid_intel and physical >= 3:
+        args.extend(("--pool-workers", str(workers), "--host-core", "last"))
+    if (hw.is_hybrid_intel and "--pool-affinity" in args and "--pool-affinity" not in source
+            and "--resident-experts" not in args and not compact and not peers and not resident):
+        args[args.index("--pool-affinity")+1] = "measure"
+        changes.append("Flash Next will time hybrid CPU affinity on the loaded experts")
+    # Keep the native resident/peer schedule and preserve hybrid CPU affinity.
+    wide = gpu.pcie_gen >= 5 and gpu.pcie_width >= 16
+    if not compact and not peers and (available >= 4 or resident):
+        args[args.index("--spec")+1] = "8"
+        for k, v in FLASH_ENV.items():
+            if k != "WIZZA_VERIFY_DEVICE_HITS":
+                env.setdefault(k, v)
+        # Avoid cross-CCD worker traffic on a split AMD L3. On wider PCIe,
+        # smaller CPUs or hybrid CPUs let the native timing probe divide misses.
+        if (not resident and not gpu.is_uma and not wide and not hw.is_hybrid_intel
+                and local < physical and workers >= 6 and "--pcie-frac" not in args):
+            args.extend(("--pcie-frac", "0"))
+            resident = True
+        args.extend(FLASH_LOOKUP)
+        if resident:
+            env["WIZZA_VERIFY_DEVICE_HITS"] = "1"
+    changes.append("Flash Next hardware plan: spec " + args[args.index("--spec")+1] +
+                   (", device hit planning" if resident else ", automatic miss scheduling"))
+    return True
 
 
 def apply_choice(cfg, choice, flash):
@@ -103,9 +169,11 @@ def apply_choice(cfg, choice, flash):
         cfg['env']['WIZZA_DF2_ADAPTIVE'] = str(int(choice[1]))
 
 
-def _import_qwen4_measurement(cfg, hw, gpu, root, path):
+def _import_measurement(cfg, hw, gpu, root, path, *, flash=False):
     """Carry a measured profile through the one-time helper move, never across models."""
-    prefix = "models/_shared/qwen4-35b-a3b/"
+    prefix = "models/_shared/qwen38-flashnext/" if flash else "models/_shared/qwen4-35b-a3b/"
+    legacy = "models/qwen38-flashnext-iq2-xs/" if flash else "models/qwen4-35b-a3b/"
+    vocab = "mtp/draft_vocab.bin" if flash else "draft_vocab.bin"
     old = copy.deepcopy(cfg)
     checks = []
     for flag in ("--draft-model", "--expert-profile", "--mtp-draft-vocab"):
@@ -116,17 +184,20 @@ def _import_qwen4_measurement(cfg, hw, gpu, root, path):
         if not value.startswith(prefix):
             return
         name = value[len(prefix):]
-        if name not in ("dflash2/dflash2-q4.pack", "expert-profile.bin", "draft_vocab.bin"):
+        if name not in ("dflash2/dflash2-q4.pack", "expert-profile.bin", vocab):
             return
         if name == "draft_vocab.bin":
             name = "mtp-wizza-iq4nl/" + name
-        old["args"][i] = "models/qwen4-35b-a3b/" + name
+        old["args"][i] = legacy + name
         checks.append((root / old["args"][i], root / value))
     before = cache_file(old, hw, gpu, root)
     if not before.is_file() or before.stat().st_size > 65536:
         return
     data = json.loads(before.read_bytes())
-    if (data["key"] != before.stem or data["schema"] != SCHEMA or data.get("profile") != "focus"
+    if flash:
+        if not valid_flash_record(data, before) or type(data["workers"]) is not int:
+            return
+    elif (data["key"] != before.stem or data["schema"] != SCHEMA or data.get("profile") != "focus"
             or not data.get("trials") or type(data["workers"]) is not int
             or type(data["adaptive"]) is not bool):
         return
@@ -137,7 +208,8 @@ def _import_qwen4_measurement(cfg, hw, gpu, root, path):
                 h.update(block)
         return h.digest()
     if all(digest(a) == digest(b) for a, b in checks) and not path.exists():
-        save_result(path, (data["workers"], data["adaptive"]), data["trials"])
+        save_result(path, (data["workers"], data["adaptive"]), data["trials"],
+                    profile=data["profile"])
 
 
 def apply_calibration(cfg, hw, gpu, root, changes, warnings, *, flash=False):
@@ -147,19 +219,28 @@ def apply_calibration(cfg, hw, gpu, root, changes, warnings, *, flash=False):
     if not eligible:
         return 'unavailable'
     path = cache_file(cfg, hw, gpu, root)
-    if not flash and not path.exists():
+    if not path.exists():
         # Prefer a measurement at the current cache size. Otherwise retain
         # the existing CPU worker plan for this exact model and device.
         # A new calibration writes to the current size's own fingerprint.
         previous = cfg
-        if cfg.get("_elastic_margin") and "--vram-reserve-mib" in cfg["args"]:
+        if not flash and cfg.get("_elastic_margin") and "--vram-reserve-mib" in cfg["args"]:
             previous = copy.deepcopy(cfg)
             args = previous["args"]
             args[args.index("--vram-reserve-mib") + 1] = "768"
             path = cache_file(previous, hw, gpu, root)
         try:
+            if flash and cfg.get('_flash_assets') and not path.is_file():
+                # Preserve a valid measurement taken before restore-stable fingerprints.
+                prior = dict(cfg)
+                prior.pop('_flash_assets')
+                source = cache_file(prior, hw, gpu, root)
+                if source.is_file() and source.stat().st_size <= 65536:
+                    saved = json.loads(source.read_bytes())
+                    if valid_flash_record(saved, source):
+                        save_result(path, (6, False), saved['trials'], profile=saved['profile'])
             if not path.is_file():
-                _import_qwen4_measurement(previous, hw, gpu, root, path)
+                _import_measurement(previous, hw, gpu, root, path, flash=flash)
         except (OSError, IndexError, KeyError, ValueError, TypeError, AttributeError):
             warnings.append("Prior calibration unavailable. Using hardware plan.")
     if not path.is_file():
@@ -272,7 +353,11 @@ def main():
     parser.add_argument('--adaptive', action='store_true', help='Also test experimental DFlash2 lookahead')
     parser.add_argument('--flash-lab', action='store_true', help='Compare Flash Next cache and mixed drafts after hardware calibration')
     ns = parser.parse_args()
-    raw = json.loads(ns.config.read_text(encoding='utf-8-sig'))
+    if ns.config.resolve() == (root / "config/wizza-qwen38-flashnext.json").resolve():
+        from wizza_router import build_auto_config
+        raw, _, _ = build_auto_config("flashnext", root)
+    else:
+        raw = json.loads(ns.config.read_text(encoding='utf-8-sig'))
     hw = probe_hardware(root, raw.get('lib_dirs'))
     cfg, plan = auto_tune_config(raw, root, ns.config, hw, use_calibration=False)
     flash = 'flashnext' in str(cfg.get('exe', '')).lower()

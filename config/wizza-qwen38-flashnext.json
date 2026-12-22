@@ -1,5 +1,5 @@
 {
-  "engine_brand": "WIZZA ENGINE v2.5.1 — HYPERCORE (QWEN 3.8 FLASH-NEXT IQ2_XS + INDEXED DFLASH2)",
+  "engine_brand": "WIZZA ENGINE v2.5.2 — HYPERCORE (QWEN 3.8 FLASH-NEXT IQ2_XS + INDEXED DFLASH2)",
   "exe": "bin/wizza-flashnext.exe",
   "auto_tune": true,
   "lib_dirs": [
@@ -31,7 +31,6 @@
   ],
   "api_monitor": true,
   "env": {
-    "WIZZA_SM89_PERF": "1",
     "WIZZA_QFUSE": "0",
     "WIZZA_ROUTE_WIN": "1",
     "WIZZA_DF2_EARLY_LAUNCH": "1",

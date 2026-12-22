@@ -53,6 +53,10 @@ inline Tr traits(int type) {
         Tr t;
         if (ti->has_dot) {
             t.k = sq::checked_dot_kernel(ti->type, sq::default_arith());
+            // Q1_0 currently has a scalar reference dot only. It consumes the
+            // same Q8_0 activation blocks as the other CPU pool contracts.
+            if (!t.k && ti->type == sq::Type::Q1_0)
+                t.k = sq::checked_dot_kernel(ti->type, sq::Arith::Generic);
             t.vec_dot_type = (int) ti->act;
         }
         if (ti->is_act) {

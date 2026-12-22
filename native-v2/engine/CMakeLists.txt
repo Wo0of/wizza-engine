@@ -35,7 +35,35 @@ message(STATUS "Wizza: target model geometry = ${WIZZA_GEOMETRY}")
 if(MSVC AND NOT DEFINED CMAKE_CUDA_RUNTIME_LIBRARY)
   set(CMAKE_CUDA_RUNTIME_LIBRARY Shared)
 endif()
-if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT DEFINED ENV{CUDAARCHS})
+if(WIZZA_GEOMETRY STREQUAL "flash_next" AND
+   (CMAKE_CUDA_ARCHITECTURES STREQUAL "flash-auto" OR
+    (NOT DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT DEFINED ENV{CUDAARCHS})))
+  # Query the selected compiler before CUDA language initialization. CUDA 12
+  # and 13 expose different Blackwell targets. Explicit cross-builds win.
+  set(_flash_nvcc "${CMAKE_CUDA_COMPILER}")
+  if(NOT _flash_nvcc)
+    set(_flash_nvcc "$ENV{CUDACXX}")
+  endif()
+  if(NOT _flash_nvcc)
+    unset(_flash_nvcc)
+    find_program(_flash_nvcc NAMES nvcc REQUIRED)
+  endif()
+  execute_process(COMMAND "${_flash_nvcc}" --list-gpu-code
+                  OUTPUT_VARIABLE _flash_codes COMMAND_ERROR_IS_FATAL ANY)
+  string(REGEX MATCHALL "sm_[0-9]+[a-z]*" _flash_codes "${_flash_codes}")
+  set(_flash_archs)
+  foreach(_sm 75 80 86 87 89 90 100 101 103 110 120 121)
+    if("sm_${_sm}" IN_LIST _flash_codes)
+      list(APPEND _flash_archs "${_sm}-real")
+      set(_last_sm "${_sm}")
+    endif()
+  endforeach()
+  if(NOT _flash_archs)
+    message(FATAL_ERROR "No supported Flash Next targets found on this CUDA toolkit")
+  endif()
+  list(APPEND _flash_archs "${_last_sm}-virtual")
+  set(CMAKE_CUDA_ARCHITECTURES "${_flash_archs}" CACHE STRING "Flash Next NVIDIA architectures" FORCE)
+elseif(NOT DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT DEFINED ENV{CUDAARCHS})
   set(CMAKE_CUDA_ARCHITECTURES "75-real;80-real;86-real;89-real;90-real;100-real;120-real;121-real;121-virtual" CACHE STRING "NVIDIA CUDA architectures (RTX 20/30/40/50 + A100/H100/B200 + DGX Spark GB10)")
 endif()
 
@@ -391,6 +419,19 @@ target_include_directories(wizza_engine PUBLIC include)
 target_link_libraries(wizza_engine PUBLIC wizza_core wizza_kernels wizza_kernels_cpu CUDA::cudart)
 
 # ---- 8. wizza_pf_own + wizza_prefill (Fused Qwen4-35B-A3B Prompt Kernels) ---
+# Pascal and earlier have a 4 KiB kernel argument limit even with new nvcc.
+# Only the optional wide prefill entry exceeds it. Maxwell also lacks system
+# atomics required for the mapped GDN watchdog, so use the regular GDN path.
+foreach(_sm IN LISTS CMAKE_CUDA_ARCHITECTURES)
+  if(_sm MATCHES "^[56][0-9](-|$)")
+    set_property(SOURCE src/prefill/moe_fused_iq.cu APPEND PROPERTY
+                 COMPILE_DEFINITIONS WIZZA_PF_SMALL_PARAMS=1)
+  endif()
+  if(_sm MATCHES "^5[0-9](-|$)")
+    set_property(SOURCE src/kernels/cuda/megakernel_gdn.cu APPEND PROPERTY
+                 COMPILE_DEFINITIONS WIZZA_NO_MK_SYSTEM_ATOMICS=1)
+  endif()
+endforeach()
 add_library(wizza_pf_own STATIC
   src/prefill/moe_fused.cu
   src/prefill/moe_fused_iq.cu
@@ -425,3 +466,10 @@ if(MSVC)
 endif()
 target_include_directories(wizza PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
 target_link_libraries(wizza PRIVATE wizza_engine wizza_prefill wizza_spec CUDA::cudart)
+
+# Optional GPU regression test. Keep it out of normal release builds.
+if(WIZZA_GEOMETRY STREQUAL "flash_next")
+  add_executable(check_flashnext_cuda EXCLUDE_FROM_ALL tests/flashnext_cuda.cpp)
+  target_include_directories(check_flashnext_cuda PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+  target_link_libraries(check_flashnext_cuda PRIVATE wizza_engine wizza_prefill wizza_spec CUDA::cudart)
+endif()

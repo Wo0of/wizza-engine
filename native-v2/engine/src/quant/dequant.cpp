@@ -633,6 +633,7 @@ void dequant_iq4_xs(const block_iq4_xs* WIZZA_RESTRICT x, float* WIZZA_RESTRICT 
 
 bool can_dequant(Type t) noexcept {
     switch (t) {
+    case Type::Q1_0:
     case Type::Q2_0:
     case Type::Q4_0:
     case Type::Q4_1:
@@ -662,6 +663,16 @@ bool can_dequant(Type t) noexcept {
 
 bool dequant_row(Type t, const void* src, float* dst, int64_t n) {
     switch (t) {
+    case Type::Q1_0: {
+        if (n % QK1_0) return false;
+        const auto* blocks = static_cast<const block_q1_0*>(src);
+        for (int64_t i = 0; i < n / QK1_0; ++i) {
+            const float d = fp16_to_fp32(blocks[i].d);
+            for (int j = 0; j < QK1_0; ++j)
+                dst[i*QK1_0 + j] = ((blocks[i].qs[j/8] >> (j%8)) & 1) ? d : -d;
+        }
+        return true;
+    }
     case Type::Q2_0: dequant_q2_0((const block_q2_0*) src, dst, n); return true;
     case Type::Q4_0: dequant_q4_0((const block_q4_0*) src, dst, n); return true;
     case Type::Q4_1: dequant_q4_1((const block_q4_1*) src, dst, n); return true;

@@ -418,7 +418,9 @@ __device__ __forceinline__ void phase_wait(unsigned* done, unsigned items, unsig
                 constexpr uint64_t kCudaSpinBudget = 4'000'000'000ULL;
 #endif
                 if ((uint64_t) clock64() - kernel_t0 > kCudaSpinBudget) {
+#if !defined(WIZZA_NO_MK_SYSTEM_ATOMICS)
                     if (stall != nullptr) atomicExch_system(stall, phase + 1);
+#endif
                     atomicMax(diag, phase + 1);
                     break;
                 }
@@ -639,6 +641,10 @@ void q80_mmvq_mapped(const void* w, const MkMat& m, const void* xq, float* y, in
 }
 
 unsigned* mk_counters_alloc() {
+#if defined(WIZZA_NO_MK_SYSTEM_ATOMICS)
+    // A null allocation selects the ordinary verifier. Do not weaken the watchdog.
+    return nullptr;
+#endif
     unsigned* p = nullptr;
     if (cudaMalloc((void**) &p, 64) != cudaSuccess) return nullptr;
     cudaMemset(p, 0, 64);

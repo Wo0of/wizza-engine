@@ -1,15 +1,15 @@
 """
-WIZZA ENGINE v2.5.1 — UNIFIED MODEL AUTO-ROUTER & ZERO-CONFIG AUTO-PACKER
+WIZZA ENGINE v2.5.2 — UNIFIED MODEL AUTO-ROUTER & ZERO-CONFIG AUTO-PACKER
 =======================================================================
 Drop ANY `.gguf` model into `models/` (or pass any external path via
 `WIZZA.cmd run <path>` / `WIZZA.cmd <path>` / `wizza_server.py --model <path>`).
 
 The Unified Auto-Router inspects the GGUF binary header in <1 ms and automatically picks:
   1. `bin/wizza-engine.exe` (40L) / `bin/wizza-flashnext.exe` (48L) — Wizza HyperCore v2.3 Fast-Path
-     for ANY `qwen4exp` model (Qwen4-35B-A3B, Qwen3.8-Flash-Next, any quant IQ1..Q8_0):
+     for compatible Qwen4-35B-A3B and Qwen3.8-Flash-Next targets:
      - If `pack/` is missing or stale -> automatically runs pure-Wizza Auto-Pack (`tools/wizza_autopack.py`)
        in ~3-8s (zero external deps, atomic, bit-exact, auto-invalidates on GGUF swap)!
-     - Auto-wires `--pack`, `--native`, `--ple-gguf`, `--expert-profile`, DFlash2 Indexed Q8_0,
+     - Auto-wires `--pack`, `--native`, `--ple-gguf`, `--expert-profile`, DFlash2 Indexed Q4,
        and reuses matching-geometry (40L/48L) DFlash2 / draft_vocab / expert-profile automatically!
   2. `bin/wizza-gguf.exe` — Universal 100+ Architecture GGUF Runtime
      for Mistral 5 Nano (`nemochonk`), Muse Glimmer 1.5, Llama 3/4, DeepSeek, Gemma 3/4, Qwen 2.5/3/3.5, etc.
@@ -31,6 +31,7 @@ _TOOLS_DIR = Path(__file__).resolve().parents[1] / "tools"
 if _TOOLS_DIR.is_dir() and str(_TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(_TOOLS_DIR))
 import wizza_qwen4 as q4
+import wizza_flashnext as flash
 from wizza_autopack import ensure_wizza_pack, pack_is_valid  # noqa: E402
 
 _SHARD_RE = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$", re.I)
@@ -137,47 +138,6 @@ def check_model_files(path: Path) -> None:
                 raise ValueError(f"Missing model part {n} of {total}: {part.name}")
 
 
-def _find_shared_qwen4_assets(wizza_root: Path, block_count: int) -> dict[str, Path | None]:
-    """
-    Locate matching-geometry (40L Qwen4 vs 48L Flash-Next) lossless companion helpers
-    (`dflash2-q4.pack`, `draft_vocab.bin`, `expert-profile.bin`) from installed Wizza models
-    so dropping a fresh GGUF quant works out of the box at full HyperCore v2.3 speed.
-    """
-    out: dict[str, Path | None] = {"dflash2_path": None, "draft_vocab": None, "expert_profile": None}
-    models_dir = wizza_root / "models"
-    if block_count == 40:
-        return q4.shared_assets(wizza_root, bootstrap=True)
-    if not models_dir.is_dir() or block_count != 48:
-        return out
-    # Flash-Next keeps its own family and never consumes a Qwen4 drafter.
-    preferred = models_dir / "qwen38-flashnext-iq2-xs"
-    search_dirs = [preferred] + [d for d in sorted(models_dir.iterdir())
-                                 if d.is_dir() and d != preferred and d.name != "_shared"]
-    for d in search_dirs:
-        ggufs = [p for p in sorted(d.rglob("*.gguf")) if not _is_auxiliary_gguf(p) and ".cache" not in p.parts]
-        if not ggufs:
-            continue
-        sp = inspect_gguf(ggufs[0])
-        if sp.arch != "qwen4exp" or sp.block_count != block_count:
-            continue
-        if out["dflash2_path"] is None:
-            hits = sorted(d.rglob("*.pack"))
-            if hits:
-                out["dflash2_path"] = hits[0]
-        if out["draft_vocab"] is None:
-            hits = sorted(d.rglob("draft_vocab.bin"))
-            if hits:
-                out["draft_vocab"] = hits[0]
-        if out["expert_profile"] is None:
-            for cand in (d / "expert-profile.bin", d / "expert_profile.bin"):
-                if cand.is_file():
-                    out["expert_profile"] = cand
-                    break
-        if all(out.values()):
-            break
-    return out
-
-
 def _find_aux_assets(folder: Path, primary_gguf: Path, arch: str, wizza_root: Path | None = None, *, qwen4: bool = False) -> dict[str, Path | None]:
     """Locate sibling pack/, PLE shard, MTP draft, DFlash2 pack, draft_vocab.bin, and expert profile."""
     pack_dir: Path | None = None
@@ -243,13 +203,9 @@ def _find_aux_assets(folder: Path, primary_gguf: Path, arch: str, wizza_root: Pa
     # Never pick a loose draft recursively from a different model or quant.
     # Curated configs supply explicit -md paths independently of discovery.
     dflash2_path: Path | None = None
-    if arch == "qwen4exp":
-        hits = sorted(folder.rglob("*.pack")) or sorted(folder.rglob("dflash-*.gguf"))
-        if hits:
-            dflash2_path = hits[0]
-    elif arch == "muse-glimmer":
+    if arch == "muse-glimmer":
         dflash2_path = find_dflash2(primary_gguf, wizza_root)
-    elif not _has_siblings(primary_gguf):
+    elif arch != "qwen4exp" and not _has_siblings(primary_gguf):
         df = list(primary_gguf.parent.glob("dflash-*.gguf"))
         mtp = list(primary_gguf.parent.glob("mtp-*.gguf"))
         if len(df) == 1:
@@ -312,6 +268,8 @@ def describe_model(wizza_root: Path, gp: Path, root_dir: Path, info: GgufInfo) -
             feats.append("PLE-SSD")
         if aux["dflash2_path"]:
             feats.append("DFlash2")
+        elif info.block_count == 48 and (wizza_root / flash.BUNDLE).is_file():
+            feats.append("DFlash2 auto")
         elif info.block_count == 40:
             # Discovery is read-only. Actual tokenizer and kernel checks run on launch.
             from wizza_builtin import BUNDLE
@@ -470,6 +428,15 @@ def build_auto_config(
     if low in preset_map and preset_map[low].is_file():
         cp = preset_map[low]
         cfg = json.loads(cp.read_text(encoding="utf-8-sig"))
+        if cp.name == "wizza-qwen38-flashnext.json":
+            native = wizza_root / cfg["args"][cfg["args"].index("--native") + 1]
+            if not native.is_file():
+                matches = [m for m in discover_models(wizza_root)
+                           if m.arch == "qwen4exp" and m.block_count == 48]
+                if len(matches) != 1:
+                    raise ValueError("Select a Flash Next GGUF in WIZZA.cmd or use run <path>.")
+                native = matches[0].primary_gguf
+            return build_auto_config(native, wizza_root, mode=mode, hw=hw, auto_pack=auto_pack)
         if not auto_pack and cfg.get("engine_kind") == "llamacpp":
             cfg["dense_autopack"] = False
         backend = "Universal GGUF (wizza-gguf.exe)" if cfg.get("engine_kind") == "llamacpp" else "HyperCore CUDA (wizza-engine.exe)"
@@ -485,6 +452,8 @@ def build_auto_config(
 
     if p_cand.is_file() and p_cand.suffix.lower() == ".json":
         cfg = json.loads(p_cand.read_text(encoding="utf-8-sig"))
+        if p_cand.resolve() == preset_map["flashnext"].resolve():
+            return build_auto_config("flashnext", wizza_root, mode=mode, hw=hw, auto_pack=auto_pack)
         if cfg.get("model_selector") == "muse-glimmer":
             return build_auto_config("muse", wizza_root, mode=mode, hw=hw, auto_pack=auto_pack)
         if not auto_pack and cfg.get("engine_kind") == "llamacpp":
@@ -522,7 +491,8 @@ def build_auto_config(
 
     check_model_files(chosen.primary_gguf)
     # Preserve exact curated dense pairs even when passed a bare GGUF.
-    if chosen.config_file is not None and chosen.config_file.is_file() and (not p_cand.is_file() or (chosen.backend == "universal" and not chosen.expert_count)):
+    flash_template = preset_map["flashnext"]
+    if chosen.config_file != flash_template and chosen.config_file is not None and chosen.config_file.is_file() and (not p_cand.is_file() or (chosen.backend == "universal" and not chosen.expert_count)):
         if chosen.config_file.name == "wizza-qwen4-focus.json" and mode in ("focus", "turbo", "hyper", "lossless"):
             requested = chosen.config_file.with_name(f"wizza-qwen4-{mode}.json")
             if requested.is_file():
@@ -544,6 +514,22 @@ def build_auto_config(
         if reason:
             print(f"[wizza] {reason}. Using Universal GGUF with original weights.", flush=True)
             chosen.backend = "universal"
+    if chosen.backend == "hypercore" and chosen.block_count == 48:
+        try:
+            exe = flash.runtime(wizza_root, hw)
+            layout = {}
+            chosen.ple_path = flash.inspect_target(wizza_root, chosen.primary_gguf, exe=exe, layout=layout)
+            flash_cfg = json.loads(flash_template.read_text(encoding="utf-8-sig"))
+            flash_cfg["exe"] = exe.relative_to(wizza_root).as_posix()
+            flash_cfg["_flash_layout"] = layout
+            if chosen.config_file == flash_template:
+                args = flash_cfg["args"]
+                existing = wizza_root / args[args.index("--pack") + 1]
+                if pack_is_valid(existing, chosen.primary_gguf)[0]:
+                    chosen.pack_dir = existing
+        except q4.Unsupported as exc:
+            print(f"[wizza] {exc}. Using Universal GGUF with original weights.", flush=True)
+            chosen.backend = "universal"
     if chosen.backend == "hypercore" and chosen.arch == "qwen4exp" and chosen.block_count in (40, 48):
         if chosen.pack_dir is None or not pack_is_valid(chosen.pack_dir, chosen.primary_gguf)[0]:
             target_pack = chosen.pack_dir or _default_pack_dir(wizza_root, chosen.root_dir, chosen.primary_gguf)
@@ -554,61 +540,61 @@ def build_auto_config(
                     if res.rebuilt:
                         pack_note = f" [Auto-Packed in {res.elapsed_s:.1f}s]"
                 except (NotImplementedError, ValueError) as exc:
-                    if chosen.block_count != 40 or not any(x in str(exc).lower() for x in ("unsupported", "not implemented", "unknown ggml", "not built in yet")):
+                    if not any(x in str(exc).lower() for x in ("unsupported", "not implemented", "unknown ggml", "not built in yet")):
                         raise
                     print(f"[wizza] Universal GGUF fallback: {exc}", flush=True)
                     chosen.backend = "universal"
             else:
                 chosen.backend = "universal"
 
+    if chosen.backend == "hypercore" and chosen.block_count == 48 and chosen.pack_dir:
+        try:
+            flash.bind(wizza_root, flash_cfg, chosen.primary_gguf, chosen.pack_dir,
+                       chosen.ple_path, restore=auto_pack)
+            if chosen.config_file != flash_template:
+                flash_cfg.update(model_name="wizza/" + chosen.key,
+                                 aliases=[chosen.key, chosen.title, "gpt-4o", "claude-3-7-sonnet-latest"],
+                                 log=f"logs/wizza-{chosen.key}.log",
+                                 engine_brand="WIZZA ENGINE v2.5.2 — QWEN3.8 FLASH NEXT")
+            return flash_cfg, flash_template, "Flash Next DFlash2 Q4 (verified)" + pack_note
+        except q4.Unsupported as exc:
+            print(f"[wizza] {exc}. Using Universal GGUF with original weights.", flush=True)
+            chosen.backend = "universal"
     if chosen.backend == "hypercore" and chosen.block_count == 40 and chosen.pack_dir:
         try:
             chosen.ple_path = q4.prepare_ple(chosen.primary_gguf, chosen.pack_dir)
         except q4.Unsupported as exc:
             print(f"[wizza] {exc}. Using Universal GGUF with original weights.", flush=True)
             chosen.backend = "universal"
-    if chosen.backend == "hypercore" and chosen.pack_dir is not None:
-        is_flashnext = (chosen.block_count >= 48)
+    if chosen.backend == "hypercore" and chosen.block_count == 40 and chosen.pack_dir is not None:
         exe_ext = ".exe" if os.name == "nt" else ""
-        exe_rel = f"bin/wizza-flashnext{exe_ext}" if is_flashnext else f"bin/wizza-engine{exe_ext}"
+        exe_rel = f"bin/wizza-engine{exe_ext}"
         ple_io_mode = "direct" if (chosen.total_gib > hw.ram_total_gib * 0.85) else "mmap"
-        draft_tap = "output" if is_flashnext else "block-input"
+        draft_tap = "block-input"
 
-        # Auto-reuse matching-geometry lossless companion helpers (DFlash2 pack, draft_vocab, expert-profile)
-        shared = _find_shared_qwen4_assets(wizza_root, chosen.block_count)
-        df2_path = chosen.dflash2_path or shared["dflash2_path"]
+        shared = q4.shared_assets(wizza_root, bootstrap=True)
         exp_prof = chosen.expert_profile or shared["expert_profile"]
-        local_aux = (_find_aux_assets(chosen.root_dir, chosen.primary_gguf, chosen.arch, wizza_root=wizza_root)
-                     if is_flashnext else {})
-        dv_path = (
-            local_aux.get("draft_vocab")
-            or ((chosen.mtp_path / "draft_vocab.bin") if (chosen.mtp_path and (chosen.mtp_path / "draft_vocab.bin").is_file()) else None)
-            or shared["draft_vocab"]
-        )
-
-        if not is_flashnext:
-            df2_path = shared["dflash2_path"]
-            dv_path = shared["draft_vocab"]
-            tokenizer = chosen.pack_dir / "tokenizer" / "tokenizer.json"
-            token_info = json.loads(tokenizer.read_bytes())
-            if (token_info.get("vocab_size") != 248320 or token_info.get("pre") != "qwen4"
-                    or (df2_path and not q4.compatible_vocab(tokenizer.parent))):
-                df2_path = dv_path = None
-            if not dv_path:
-                df2_path = None
-            if chosen.mtp_path is None and (not df2_path or mode in ("hyper","turbo")):
-                chosen.mtp_path = q4.prepare_mtp(chosen.primary_gguf, chosen.pack_dir)
+        df2_path = shared["dflash2_path"]
+        dv_path = shared["draft_vocab"]
+        tokenizer = chosen.pack_dir / "tokenizer" / "tokenizer.json"
+        token_info = json.loads(tokenizer.read_bytes())
+        if (token_info.get("vocab_size") != 248320 or token_info.get("pre") != "qwen4"
+                or (df2_path and not q4.compatible_vocab(tokenizer.parent))):
+            df2_path = dv_path = None
+        if not dv_path:
+            df2_path = None
+        if chosen.mtp_path is None and (not df2_path or mode in ("hyper","turbo")):
+            chosen.mtp_path = q4.prepare_mtp(chosen.primary_gguf, chosen.pack_dir)
 
         args: list[str] = [
             "--pack", _rel_str(chosen.pack_dir, wizza_root),
             "--native", _rel_str(chosen.primary_gguf, wizza_root),
         ]
-        if not is_flashnext:
-            projections = chosen.primary_gguf
-            manifest = chosen.pack_dir / "wizza_pack_meta.json"
-            if manifest.is_file() and json.loads(manifest.read_text(encoding="utf-8")).get("projection_bytes"):
-                projections = chosen.pack_dir / "native_projections.bin"
-            args.extend(["--native-dense-gguf", _rel_str(projections, wizza_root)])
+        projections = chosen.primary_gguf
+        manifest = chosen.pack_dir / "wizza_pack_meta.json"
+        if manifest.is_file() and json.loads(manifest.read_text(encoding="utf-8")).get("projection_bytes"):
+            projections = chosen.pack_dir / "native_projections.bin"
+        args.extend(["--native-dense-gguf", _rel_str(projections, wizza_root)])
         if chosen.ple_path is not None:
             args.extend(["--ple-gguf", _rel_str(chosen.ple_path, wizza_root), "--ple-io", ple_io_mode])
         if exp_prof is not None:
@@ -636,10 +622,9 @@ def build_auto_config(
             "WIZZA_SPEC_PROB_GATE": "top",
             "WIZZA_SELECT_TWO_PASS": "1",
             "WIZZA_PF_HC_REGION": "1",
-            "WIZZA_PREFILL_LEND_PCT": "90" if is_flashnext else "95",
+            "WIZZA_PREFILL_LEND_PCT": "95",
         }
-        if not is_flashnext:
-            env["WIZZA_DF2_HEAD_Q4"] = "1"
+        env["WIZZA_DF2_HEAD_Q4"] = "1"
         if mode == "focus":
             env["WIZZA_ROUTE_PRIOR"] = "0"
             env["WIZZA_TOPP_ENERGY"] = "0"
@@ -648,40 +633,22 @@ def build_auto_config(
             env["WIZZA_DRAFT_KEEP"] = "0"
             env["WIZZA_GDN_TC"] = "1"
             env["WIZZA_GDN_TC_NP"] = "2"
-            if not is_flashnext:
-                env["WIZZA_VERIFY_DEVICE_HITS"] = "1"
-                args.extend(["--pcie-frac", "0"])
+            env["WIZZA_VERIFY_DEVICE_HITS"] = "1"
+            args.extend(["--pcie-frac", "0"])
         elif mode != "lossless":
-            if is_flashnext:
-                env["WIZZA_ROUTE_PRIOR"] = "2.2"
-                env["WIZZA_ROUTE_PRIOR_MIN_RANK"] = "2"
-                env["WIZZA_TOPP_ENERGY"] = "0.85"
-                env["WIZZA_TOPP_MIN_K"] = "3"
-            else:
-                env["WIZZA_ROUTE_PRIOR"] = "1.5" if mode == "turbo" else "1.0"
-                env["WIZZA_ROUTE_PRIOR_MIN_RANK"] = "4"
-                env["WIZZA_TOPP_ENERGY"] = "0.88" if mode == "turbo" else "0.90"
-                env["WIZZA_TOPP_MIN_K"] = "4"
+            env["WIZZA_ROUTE_PRIOR"] = "1.5" if mode == "turbo" else "1.0"
+            env["WIZZA_ROUTE_PRIOR_MIN_RANK"] = "4"
+            env["WIZZA_TOPP_ENERGY"] = "0.88" if mode == "turbo" else "0.90"
+            env["WIZZA_TOPP_MIN_K"] = "4"
             env["WIZZA_TOPP_COALESCE"] = "1"
             env["WIZZA_ROUTE_TAIL_SKIP"] = "0"
             env["WIZZA_GDN_TC"] = "1"
-            env["WIZZA_GDN_TC_NP"] = "1" if (mode == "turbo" or is_flashnext) else "2"
-            if not is_flashnext:
-                env["WIZZA_VERIFY_DEVICE_HITS"] = "1"
-                args.extend(["--pcie-frac", "0"])
+            env["WIZZA_GDN_TC_NP"] = "1" if mode == "turbo" else "2"
+            env["WIZZA_VERIFY_DEVICE_HITS"] = "1"
+            args.extend(["--pcie-frac", "0"])
 
         if has_df2:
-            if is_flashnext:
-                args.extend([
-                    "--draft", "dflash2",
-                    "--draft-model", _rel_str(df2_path, wizza_root),
-                    "--draft-tap", draft_tap,
-                    "--draft-fallback", "none",
-                    "--spec", "4", "--draft-cap", "8", "--draft-conf", "0.30",
-                ])
-                if dv_path is not None and dv_path.is_file():
-                    args.extend(["--mtp-draft-vocab", _rel_str(dv_path, wizza_root)])
-            elif has_mtp and mode not in ("focus", "lossless"):
+            if has_mtp and mode not in ("focus", "lossless"):
                 args.extend(["--mtp", _rel_str(chosen.mtp_path, wizza_root), "--mtp-q4", "all"])
                 args.extend([
                     "--draft", "auto",
@@ -714,22 +681,19 @@ def build_auto_config(
             "--lookup-chain", "4",
             "--lookup-max-t", "16",
             "--lookup-sizes", "12,16",
-            "--prefill", "auto:16384" if is_flashnext else "auto:24576",
+            "--prefill", "auto:24576",
             "--kv", "int8",
         ])
-        if is_flashnext:
-            args.extend(["--kv-resident", "16384"])
-        else:
-            args.append("--kv-grow")
+        args.append("--kv-grow")
         args.extend([
-            "--max-context", "131072" if is_flashnext else "262144",
-            "--vram-reserve-mib", "704" if is_flashnext else ("768" if mode in ("focus", "lossless") else ("896" if mode == "turbo" else "960")),
-            "--conversation-cache-mib", "2048" if is_flashnext else "6144",
-            "--conversation-cache-min-free-mib", "6144" if is_flashnext else "8192",
+            "--max-context", "262144",
+            "--vram-reserve-mib", ("768" if mode in ("focus", "lossless") else ("896" if mode == "turbo" else "960")),
+            "--conversation-cache-mib", "6144",
+            "--conversation-cache-min-free-mib", "8192",
         ])
         tok_dir = chosen.pack_dir / "tokenizer"
         cfg = {
-            "engine_brand": f"WIZZA ENGINE v2.5.1 — HYPERCORE ({chosen.title})",
+            "engine_brand": f"WIZZA ENGINE v2.5.2 — HYPERCORE ({chosen.title})",
             "exe": exe_rel,
             "auto_tune": True,
             "lib_dirs": ["bin"],
@@ -741,7 +705,7 @@ def build_auto_config(
             "gpu": 0,
             "backend": "cuda",
             "arch": chosen.arch,
-            "max_context": 131072 if is_flashnext else 262144,
+            "max_context": 262144,
             "engine_ready_s": 300,
             "tokenizer": _rel_str(tok_dir if tok_dir.is_dir() else chosen.pack_dir, wizza_root),
             "log": f"logs/wizza-{chosen.key}.log",
@@ -849,7 +813,7 @@ def build_auto_config(
     u_args.append("--no-ui")
 
     cfg = {
-        "engine_brand": f"WIZZA ENGINE v2.5.1 — UNIVERSAL ({chosen.title})",
+        "engine_brand": f"WIZZA ENGINE v2.5.2 — UNIVERSAL ({chosen.title})",
         "engine_kind": "llamacpp",
         "family": chosen.arch,
         "drafter_label": drafter_lbl,

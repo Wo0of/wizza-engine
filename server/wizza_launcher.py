@@ -226,7 +226,7 @@ def _serve(cmd: list[str], env: dict) -> int:
 
 def _run_config(cfg_path: Path, label: str, color: bool,
                 extra_args: list[str] | None = None, extra_env: dict[str, str] | None = None) -> int:
-    _set_title(f"WIZZA ENGINE v2.5.1 - {label} LIVE CONSOLE (http://127.0.0.1:8090/)")
+    _set_title(f"WIZZA ENGINE v2.5.2 - {label} LIVE CONSOLE (http://127.0.0.1:8090/)")
     env = dict(os.environ)
     env["WIZZA_COLOR"] = "1" if color else "0"
     env["PYTHONUTF8"] = "1"
@@ -254,7 +254,7 @@ def _launch_auto(target: str, color: bool, mode: str = "focus") -> int:
     if cfg.get("family") != "muse-glimmer":
         print(f"\n{_grad('[wizza]', bold=True, color=color)} {_c(route_msg, (165, 255, 115), True, color)}", flush=True)
     _stop_if_running(label, color)
-    _set_title(f"WIZZA ENGINE v2.5.1 - {label} (AUTO-ROUTER)")
+    _set_title(f"WIZZA ENGINE v2.5.2 - {label} (AUTO-ROUTER)")
     env = dict(os.environ)
     env["WIZZA_COLOR"] = "1" if color else "0"
     env["PYTHONUTF8"] = "1"
@@ -319,8 +319,14 @@ def _print_all_presets_check(color: bool) -> None:
             continue
         raw = json.loads(cp.read_text(encoding="utf-8-sig"))
         try:
+            if name == "flashnext":
+                # Preview the router's verified hardware plan without preparing any files.
+                raw, cp, _route = build_auto_config(name, WIZZA_ROOT, hw=hw, auto_pack=False)
+                if not raw.get("_flash_assets"):
+                    print("  [FLASHNEXT] Select a supported Flash Next GGUF to prepare the native plan.")
+                    continue
             _t, rep = auto_tune_config(raw, WIZZA_ROOT, cfg_path=cp, hw=hw)
-        except FileNotFoundError as exc:
+        except (OSError, RuntimeError, ValueError) as exc:
             print(f"  {name}: {exc}")
             continue
         if name == "muse":
@@ -522,7 +528,8 @@ def _prepare(model, mode):
     else:
         print("  Preparing " + _label(model) + "…", flush=True)
         cfg, _, _ = build_auto_config(model.primary_gguf, WIZZA_ROOT, mode=mode)
-        path = WIZZA_ROOT / "cache/launcher" / f"{model.key}-{mode}.json"
+        suffix = "flashnext" if model.arch == "qwen4exp" and model.block_count == 48 else mode
+        path = WIZZA_ROOT / "cache/launcher" / f"{model.key}-{suffix}.json"
         _write_json(path, cfg)
     if os.name == "nt" and not (WIZZA_ROOT / cfg["exe"]).is_file():
         raise ValueError(f"Missing {cfg['exe']}. Extract the Windows runtime into bin/.")

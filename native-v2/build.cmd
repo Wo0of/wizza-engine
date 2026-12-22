@@ -13,10 +13,12 @@ rem   sm_90  = Hopper (H100 / H200)
 rem   sm_100 = Blackwell Datacenter (B100 / B200 / GB200)
 rem   sm_120 = Blackwell GeForce/Pro (RTX 50 / RTX PRO 5000-6000)
 rem   sm_121 = Blackwell GB10 (NVIDIA DGX Spark) + compute_121 PTX
-if "%CUDA_ARCHS%"=="" set "CUDA_ARCHS=75-real;80-real;86-real;89-real;90-real;100-real;120-real;121-real;121-virtual"
+rem Flash Next selects supported targets from the active CUDA toolkit.
 
 set "GEO=q4_lite"
 if /I "%~1"=="flash_next" set "GEO=flash_next"
+if /I "%~1"=="flash_legacy" set "GEO=flash_next"
+if /I "%~1"=="flash_maxwell" set "GEO=flash_next"
 if /I "%~1"=="q4_lite" set "GEO=q4_lite"
 if /I "%~1"=="all" goto :build_all
 goto :build_one
@@ -34,6 +36,21 @@ if /I "%GEO%"=="flash_next" (
   set "BDIR=build-flashnext"
   set "OUT_EXE=..\bin\wizza-flashnext.exe"
 )
+
+if /I "%~1"=="flash_maxwell" (
+  set "BDIR=build-flashnext-maxwell"
+  set "OUT_EXE=..\bin\flashnext-maxwell\wizza-flashnext.exe"
+  if not exist "..\bin\flashnext-maxwell" mkdir "..\bin\flashnext-maxwell"
+  if "%CUDA_ARCHS%"=="" set "CUDA_ARCHS=50-real"
+)
+if /I "%~1"=="flash_legacy" (
+  set "BDIR=build-flashnext-legacy"
+  set "OUT_EXE=..\bin\flashnext-legacy\wizza-flashnext.exe"
+  if not exist "..\bin\flashnext-legacy" mkdir "..\bin\flashnext-legacy"
+  if "%CUDA_ARCHS%"=="" set "CUDA_ARCHS=60-real;61-real;70-real"
+)
+if /I "%GEO%"=="flash_next" if "%CUDA_ARCHS%"=="" set "CUDA_ARCHS=flash-auto"
+if "%CUDA_ARCHS%"=="" set "CUDA_ARCHS=75-real;80-real;86-real;89-real;90-real;100-real;120-real;121-real;121-virtual"
 
 echo [WIZZA BUILD] Geometry=%GEO%  CUDA_ARCHS=%CUDA_ARCHS%  BuildDir=%BDIR%
 cmake -S engine -B "%BDIR%" -G Ninja -DCMAKE_BUILD_TYPE=Release ^

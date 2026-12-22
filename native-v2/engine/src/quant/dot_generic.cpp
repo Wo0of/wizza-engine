@@ -249,6 +249,24 @@ void dot_iq4_nl_q8_0_generic(int n, float* WIZZA_RESTRICT s, const void* WIZZA_R
     *s = sumf;
 }
 
+// Q1_0 uses one fp16 scale for four consecutive Q8_0 activation blocks.
+void dot_q1_0_q8_0_generic(int n, float* s, const void* vx, const void* vy) {
+    assert(n % QK1_0 == 0);
+    const auto* x = static_cast<const block_q1_0*>(vx);
+    const auto* y = static_cast<const block_q8_0*>(vy);
+    float result = 0;
+    for (int j = 0; j < n / QK8_0; ++j) {
+        const auto& b = x[j/4];
+        int dot = 0;
+        for (int k = 0; k < QK8_0; ++k) {
+            const unsigned mask = b.qs[(j%4)*4+k/8];
+            dot += (mask >> (k%8)) & 1 ? y[j].qs[k] : -y[j].qs[k];
+        }
+        result += fp16_to_fp32(b.d) * fp16_to_fp32(y[j].d) * dot;
+    }
+    *s = result;
+}
+
 void dot_mxfp4_q8_0_generic(int n, float* WIZZA_RESTRICT s, const void* WIZZA_RESTRICT vx, const void* WIZZA_RESTRICT vy) {
     assert(n % QK_MXFP4 == 0);
     static_assert(QK_MXFP4 == QK8_0, "QK_MXFP4 and QK8_0 must be the same");
@@ -980,6 +998,7 @@ void dot_iq4_xs_q8_K_generic(int n, float* WIZZA_RESTRICT s, const void* WIZZA_R
 namespace {
 #define ENTRY(T, ACT, NAME) {generic::dot_##NAME##_generic, Type::T, Type::ACT, Arith::Generic, Isa::Scalar, "generic_" #NAME}
 const DotKernel kGeneric[] = {
+    ENTRY(Q1_0, Q8_0, q1_0_q8_0),
     ENTRY(Q2_0, Q8_0, q2_0_q8_0),   ENTRY(Q4_0, Q8_0, q4_0_q8_0),   ENTRY(Q4_1, Q8_1, q4_1_q8_1),   ENTRY(Q5_0, Q8_0, q5_0_q8_0),
     ENTRY(Q5_1, Q8_1, q5_1_q8_1),   ENTRY(Q8_0, Q8_0, q8_0_q8_0),   ENTRY(IQ4_NL, Q8_0, iq4_nl_q8_0), ENTRY(MXFP4, Q8_0, mxfp4_q8_0),
     ENTRY(NVFP4, Q8_0, nvfp4_q8_0), ENTRY(Q2_K, Q8_K, q2_K_q8_K),   ENTRY(Q3_K, Q8_K, q3_K_q8_K),   ENTRY(Q4_K, Q8_K, q4_K_q8_K),

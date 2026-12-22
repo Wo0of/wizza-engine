@@ -84,7 +84,7 @@ class AutoTest(unittest.TestCase):
         gpu = SimpleNamespace(index=0, name='test', cc=89, vram_total_mib=12288, pcie_gen=4, pcie_width=16)
         def measurement():
             path = cal.cache_file(new, hw, gpu, self.root)
-            cal._import_qwen4_measurement(new, hw, gpu, self.root, path)
+            cal._import_measurement(new, hw, gpu, self.root, path)
             return path
         prior = cal.cache_file(old, hw, gpu, self.root)
         cal.save_result(prior, (6, False), [{'workers':6}])

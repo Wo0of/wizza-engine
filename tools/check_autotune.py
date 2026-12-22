@@ -64,6 +64,28 @@ class Planner(unittest.TestCase):
         os.environ['WIZZA_CALIBRATION'] = '0'
         self.assertEqual(self.plan(hw)[0], initial)
 
+    def test_flashnext_measurement_follows_only_identical_assets(self):
+        cfg = json.loads((ROOT / "config/wizza-qwen38-flashnext.json").read_bytes())
+        moved = copy.deepcopy(cfg)
+        hw = hardware(card())
+        paths = []
+        for flag in ("--draft-model", "--expert-profile", "--mtp-draft-vocab"):
+            i = cfg["args"].index(flag) + 1
+            moved["args"][i] = cfg["args"][i].replace("qwen38-flashnext-iq2-xs/", "_shared/qwen38-flashnext/")
+            for recipe in (cfg, moved):
+                p = self.root / recipe["args"][i]
+                p.parent.mkdir(exist_ok=True, parents=True)
+                p.write_bytes(flag.encode())
+            paths.append(p)
+        old = bench.cache_file(cfg, hw, hw.gpus[0], self.root)
+        bench.save_result(old, (6, False), [], profile=bench.FLASH_PROFILE)
+        def apply():
+            return bench.apply_calibration(copy.deepcopy(moved), hw, hw.gpus[0], self.root, [], [], flash=True)
+        paths[-1].write_bytes(b"changed")
+        self.assertNotEqual(apply(), "measured")
+        paths[-1].write_bytes(b"--mtp-draft-vocab")
+        self.assertEqual(apply(), "measured")
+
     def test_focus_l3_worker_limit(self):
         hw = hardware(card())
         hw.cpu_brand = 'AMD Ryzen'

@@ -28,18 +28,19 @@ def matches(path, spec):
     return path.is_file() and path.stat().st_size == spec[0] and digest(path) == spec[1]
 
 
-def build(root, source):
+def build(root, source, *, bundle=BUNDLE, files=None, label="Qwen4"):
+    files = FILES if files is None else files
     # Run once when assembling the runtime, before removing any model folders.
-    target = root / BUNDLE
+    target = root / bundle
     target.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
         work = Path(tmp) / target.name
         times = {}
         with zipfile.ZipFile(work, "w", compression=zipfile.ZIP_STORED) as z:
-            for name, spec in FILES.items():
+            for name, spec in files.items():
                 src = source / name
                 if not matches(src, spec):
-                    raise ValueError(f"Missing or incompatible Qwen4 v1 asset: {src}")
+                    raise ValueError(f"Missing or incompatible {label} v1 asset: {src}")
                 times[name] = src.stat().st_mtime_ns
                 z.write(src, name)
             z.writestr("timestamps.json", json.dumps(times))
@@ -50,13 +51,14 @@ def build(root, source):
     return target
 
 
-def restore(root, dest, records):
+def restore(root, dest, records, *, bundle=BUNDLE, files=None, label="Qwen4"):
     """Repair missing stock assets, validating the whole staged set before publishing it."""
-    archive = root / BUNDLE
+    files = FILES if files is None else files
+    archive = root / bundle
     if not archive.is_file():
         return False
     repair = []
-    for name, spec in FILES.items():
+    for name, spec in files.items():
         p = dest / name
         row = records.get(name)
         if p.is_file():
@@ -82,11 +84,11 @@ def restore(root, dest, records):
                 p = stage / name
                 p.parent.mkdir(parents=True, exist_ok=True)
                 info = z.getinfo(name)
-                if info.file_size != FILES[name][0] or info.compress_type != zipfile.ZIP_STORED:
+                if info.file_size != files[name][0] or info.compress_type != zipfile.ZIP_STORED:
                     raise ValueError("Incompatible built-in DFlash2 asset: " + name)
                 with z.open(info) as src, p.open("xb") as dst:
                     shutil.copyfileobj(src, dst, 4 << 20)
-                if not matches(p, FILES[name]):
+                if not matches(p, files[name]):
                     raise ValueError("Failed SHA-256 for " + name)
                 # Keep the CPU calibration fingerprint stable after rebuilding the cache.
                 stamp = times.get(name)
@@ -96,19 +98,19 @@ def restore(root, dest, records):
             target = dest / name
             target.parent.mkdir(parents=True, exist_ok=True)
             if not target.resolve().is_relative_to(dest.resolve()):
-                raise ValueError("Invalid Qwen4 cache path")
+                raise ValueError(f"Invalid {label} cache path")
             if target.exists():
                 # Keep any previous user files outside the disposable cache.
-                if matches(target, FILES[name]):
+                if matches(target, files[name]):
                     continue
-                folder = root / "backups" / "qwen4-sidecars"
+                folder = root / "backups" / (label.lower().replace(" ", "") + "-sidecars")
                 folder.mkdir(parents=True, exist_ok=True)
                 with tempfile.NamedTemporaryFile(dir=folder, suffix="-"+target.name, delete=False) as prev:
                     with target.open("rb") as src:
                         shutil.copyfileobj(src, prev)
                 print(f"[wizza] Preserved previous helper at {prev.name}", flush=True)
             (stage / name).replace(target)
-    print(f"[wizza] Built-in Qwen4 DFlash2 restored offline ({len(repair)} files, SHA-256 verified)", flush=True)
+    print(f"[wizza] Built-in {label} DFlash2 restored offline ({len(repair)} files, SHA-256 verified)", flush=True)
     return True
 
 

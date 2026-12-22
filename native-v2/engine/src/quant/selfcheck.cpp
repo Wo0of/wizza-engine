@@ -36,6 +36,7 @@ std::vector<uint8_t> make_weights(Type t, int n, Rng& r) {
     for (uint8_t& b : row) b = (uint8_t) r.next();
     for (size_t i = 0; i < nb; ++i) {
         switch (t) {
+            case Type::Q1_0: blk<block_q1_0>(row, i)->d = kH1; break;
             case Type::Q2_0: blk<block_q2_0>(row, i)->d = kH1; break;
             case Type::Q4_0: blk<block_q4_0>(row, i)->d = kH1; break;
             case Type::Q4_1: blk<block_q4_1>(row, i)->d = kH1, blk<block_q4_1>(row, i)->m = kH05; break;

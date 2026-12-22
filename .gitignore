@@ -1,5 +1,8 @@
-# Large model weights & packs (~37 GB — download separately, see README.md)
+# Keep local weights, packs and caches private. Track only the model setup guide.
 models/
+!/models/
+/models/*
+!/models/README.md
 
 # Prebuilt engine binary & CUDA 12 runtime DLLs (~1.24 GB — attached to GitHub Releases)
 bin/

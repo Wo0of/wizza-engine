@@ -2728,8 +2728,8 @@ DevInfo g_dev[32];
 
 // nvcc before 12.1 caps kernel parameters at 4096 bytes; the WideBatch kernels (WIZZA_PF_FUSED_NT=256 / _F16 / _WS,
 // all opt-in) take 4216, so such a build leaves them out and their setup reports them unavailable
-#if !defined(__HIPCC__) && defined(__CUDACC_VER_MAJOR__) && \
-    (__CUDACC_VER_MAJOR__ < 12 || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ < 1))
+#if defined(WIZZA_PF_SMALL_PARAMS) || (!defined(__HIPCC__) && defined(__CUDACC_VER_MAJOR__) && \
+    (__CUDACC_VER_MAJOR__ < 12 || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ < 1)))
 #define WIZZA_PF_WIDE_PARAMS 0
 #else
 #define WIZZA_PF_WIDE_PARAMS 1
