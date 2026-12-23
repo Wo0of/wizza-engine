@@ -1,5 +1,6 @@
 """Local Qwen4 image embeddings for the native GENI protocol."""
 import base64
+import importlib.util
 from collections import OrderedDict
 from hashlib import sha256
 from contextlib import contextmanager
@@ -18,7 +19,7 @@ DIR = ROOT / "cache" / "vision"
 ENCODER = ROOT / "bin" / ("strata-vision.exe" if os.name == "nt" else "strata-vision")
 if not ENCODER.is_file():
     ENCODER = DIR / ENCODER.name
-# Optional dependencies installed for this copy of Studio only.
+# Prefer the bundled readers. Support existing local installs too.
 sys.path.append(str(ROOT / "cache" / "studio-docs"))
 PROJECTOR = DIR / "mmproj-Qwen4-35B-A3B-F16.gguf"
 PAD = "<|image_pad|>"
@@ -27,13 +28,40 @@ _slot = threading.BoundedSemaphore(1)
 _recent = OrderedDict()
 
 
+PROJECTOR_SIZE = 899283104
+_install_lock = threading.Lock()
+
+
 def available(tok):
+    return (ENCODER.is_file() and importlib.util.find_spec("PIL") is not None
+            and tok.encode(PAD) == [248056])
+
+
+def projector_ready():
     try:
-        from PIL import Image
-        return (ENCODER.is_file() and PROJECTOR.stat().st_size == 899283104
-                and tok.encode(PAD) == [248056])
-    except (OSError, ImportError):
+        return PROJECTOR.stat().st_size == PROJECTOR_SIZE
+    except OSError:
         return False
+
+
+def download_bytes():
+    try:
+        return PROJECTOR.with_suffix(".gguf.part").stat().st_size
+    except OSError:
+        return 0
+
+
+def ensure_projector():
+    # Serialized even when several Studio tabs attach their first picture together.
+    with _install_lock:
+        if projector_ready():
+            return
+        helper = ROOT / "tools" / "setup_studio_files.py"
+        print("[wizza] Preparing Qwen4 vision projector (899 MB) for the first image.", flush=True)
+        subprocess.run([sys.executable, "-B", str(helper)], cwd=ROOT, check=True, timeout=1000,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if not projector_ready():
+            raise OSError("Missing Qwen4 projector")
 
 
 def _normalize(url, path):
@@ -65,6 +93,8 @@ def has_images(messages):
 @contextmanager
 def prepare(messages, cwd):
     # Only generated relative paths ever enter the native line protocols.
+    if not projector_ready():
+        raise ValueError("Attach an image in Wizza Studio first to download the Qwen4 projector.")
     with tempfile.TemporaryDirectory(dir=DIR, prefix="img-") as tmp:
         folder = Path(tmp)
         tasks, items, result = [], [], []

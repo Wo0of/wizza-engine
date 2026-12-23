@@ -109,7 +109,7 @@ if __name__ == "__main__":
     try:
         main()
     except ImportError:
-        sys.exit("Run WIZZA.cmd studio-files --documents-only to enable PDF and Office files.")
+        sys.exit("Missing readers. Extract the complete Wizza Windows package and run WIZZA.cmd.")
     except ValueError as exc:
         sys.stdout.buffer.write(str(exc)[:180].encode())
         sys.exit(1)

@@ -8,8 +8,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/siriwiz/wizza-engine/releases/tag/v2.5.5"><img src="https://img.shields.io/badge/Release-v2.5.5-BEFF39?style=for-the-badge&amp;labelColor=141614&amp;logo=github&amp;logoColor=BEFF39" alt="Release v2.5.5"></a>
-  <a href="https://github.com/siriwiz/wizza-engine/releases/download/v2.5.5/wizza-engine-v2.5.5-windows-x64.7z"><img src="https://img.shields.io/badge/Windows-CUDA%2012-DEF7A8?style=for-the-badge&amp;labelColor=141614&amp;logo=nvidia&amp;logoColor=DEF7A8" alt="Windows CUDA 12"></a>
+  <a href="https://github.com/siriwiz/wizza-engine/releases/tag/v2.5.6"><img src="https://img.shields.io/badge/Release-v2.5.6-BEFF39?style=for-the-badge&amp;labelColor=141614&amp;logo=github&amp;logoColor=BEFF39" alt="Release v2.5.6"></a>
+  <a href="https://github.com/siriwiz/wizza-engine/releases/download/v2.5.6/wizza-engine-v2.5.6-windows-x64.7z"><img src="https://img.shields.io/badge/Windows-CUDA%2012-DEF7A8?style=for-the-badge&amp;labelColor=141614&amp;logo=nvidia&amp;logoColor=DEF7A8" alt="Windows CUDA 12"></a>
   <a href="https://huggingface.co/siriwiz/Qwen4-35B-A3B-Uncensored-Wizza-Pack"><img src="https://img.shields.io/badge/Models-Hugging%20Face-FFDC66?style=for-the-badge&amp;labelColor=141614&amp;logo=huggingface&amp;logoColor=FFDC66" alt="Models Hugging Face"></a>
   <br>
   <a href="docs/hardware-tuning.md"><img src="https://img.shields.io/badge/AutoTune-Built%20in-BEFF39?style=for-the-badge&amp;labelColor=141614" alt="AutoTune Built in"></a>
@@ -17,11 +17,11 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-ECEFED?style=for-the-badge&amp;labelColor=141614" alt="License MIT"></a>
 </p>
 
-## What's new in v2.5.5
+## What's new in v2.5.6
 
-Attach photos, screenshots, documents and code to a local chat. Preview and zoom before sending. Qwen4 35B A3B can answer questions about images, and Studio keeps drafts separate when you switch conversations.
+Open **WIZZA.cmd** to chat with photos, screenshots, documents and code. Python and the file readers are included in the Windows download. Preview and zoom before sending. Qwen4 35B A3B can answer questions about images, and Studio keeps drafts separate when you switch conversations.
 
-[Studio files and vision setup](docs/release-2.5.5.md) · [Previous Qwen4 Native High benchmark](docs/release-2.5.4.md)
+[Studio files and vision setup](docs/release-2.5.6.md) · [Previous Qwen4 Native High benchmark](docs/release-2.5.4.md)
 
 ## Models
 
@@ -34,29 +34,19 @@ Attach photos, screenshots, documents and code to a local chat. Preview and zoom
 
 ## Installation
 
-The Qwen4 setup below requires Windows 10 or 11 (64-bit), an NVIDIA GPU with a current driver, [Python 3.10+](https://www.python.org/downloads/windows/) and 50 GB of free space.
+The Qwen4 setup below requires Windows 10 or 11 (64-bit), an NVIDIA GPU with a current driver and 50 GB of free space.
 
-**1. Download [Wizza for Windows](https://github.com/siriwiz/wizza-engine/releases/download/v2.5.5/wizza-engine-v2.5.5-windows-x64.7z)**
+**1. Download [Wizza for Windows](https://github.com/siriwiz/wizza-engine/releases/download/v2.5.6/wizza-engine-v2.5.6-windows-x64.7z)**
 
 Extract the archive with [7-Zip](https://www.7-zip.org/) and open PowerShell in the folder containing `WIZZA.cmd`. The Windows download includes CUDA and separate offline DFlash2 helpers for Qwen4 and Flash Next.
 
-**2. Install dependencies and download [Qwen4 35B](https://huggingface.co/siriwiz/Qwen4-35B-A3B-Uncensored-Wizza-Pack)**
+**2. Add a model**
 
-```powershell
-python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -U huggingface_hub jinja2 regex numpy
-.\.venv\Scripts\hf.exe download siriwiz/Qwen4-35B-A3B-Uncensored-Wizza-Pack --local-dir models/qwen4-35b-a3b
-```
+Place your existing model in its own folder under [models/](models/README.md). Keep split model files together. For a first installation, download the [Qwen4 35B IQ4_XS pack](https://huggingface.co/siriwiz/Qwen4-35B-A3B-Uncensored-Wizza-Pack/tree/main) into `models/qwen4-35b-a3b`, preserving the pack folders.
 
-**Optional Studio attachments.** Run `.\WIZZA.cmd studio-files` once to install PDF and Office readers and download the SHA-256 verified Qwen4 F16 vision projector (899 MB). For document text alone, run `.\WIZZA.cmd studio-files --documents-only`. Text and code files work without this step.
+**3. Open WIZZA.cmd**
 
-**3. Start Wizza**
-
-If you downloaded a GGUF manually, place it in its own folder inside [models/](models/README.md). Keep all parts of a split model together.
-
-```powershell
-.\WIZZA.cmd
-```
+The Windows download includes Python, PDF and Office readers and a CPU vision encoder. For Qwen4, attaching the first image in Studio automatically downloads the matching 899 MB vision projector if needed. Keep `cache/vision` for offline use. Text and documents work without downloading the projector.
 
 In the launcher, choose **Select model**, pick your model and choose a mode if prompted. Select **Start engine** and keep PowerShell open. When the engine is ready, open [Wizza Studio](http://127.0.0.1:8090/). Choose **High** or **Extra High** in chat for reasoning. For the model's own thinking template, enable **Settings → Generation → Qwen4 native thinking**.
 
@@ -74,11 +64,7 @@ Run `.\WIZZA.cmd` and select the model. Wizza prepares the files on first use an
 <details>
 <summary>Using Qwen3.8 Flash Next instead?</summary>
 
-Install the Python dependencies in step 2. Replace the Qwen4 download command with this one to get both IQ2_XS shards.
-
-```powershell
-.\.venv\Scripts\hf.exe download SC117/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF --include "IQ2_XS/*.gguf" --local-dir models/qwen38-flashnext-iq2-xs
-```
+Download both [IQ2_XS shards](https://huggingface.co/SC117/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF/tree/main/IQ2_XS) to `models/qwen38-flashnext-iq2-xs/IQ2_XS`.
 
 Keep both files together. Allow at least 75 GB of free space for this setup. Run <code>.\WIZZA.cmd</code> and select Flash Next. Wizza prepares the model and chooses settings for your hardware. [Flash Next setup](docs/flashnext-builtin.md)
 
@@ -87,7 +73,7 @@ Keep both files together. Allow at least 75 GB of free space for this setup. Run
 <details>
 <summary>Upgrading from an earlier version</summary>
 
-Extract the new Windows archive into a fresh folder. Reuse your `models` folder and Python dependencies. Keep the new `bin` and `config` folders. Back up any custom settings.
+Extract the new Windows archive into a fresh folder. Reuse your `models` and `cache/vision` folders. Keep the new `python`, `bin` and `config` folders. Back up any custom settings.
 
 </details>
 
@@ -113,7 +99,7 @@ Fast can use Q8 KV to save GPU memory. Answers may differ.
 With Git, Python 3.10+, CMake, Ninja and the NVIDIA CUDA Toolkit installed, run the following commands.
 
 ```bash
-git clone --depth 1 --branch v2.5.5 https://github.com/siriwiz/wizza-engine.git
+git clone --depth 1 --branch v2.5.6 https://github.com/siriwiz/wizza-engine.git
 cd wizza-engine
 python3 -m venv .venv
 source .venv/bin/activate

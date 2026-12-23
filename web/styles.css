@@ -829,6 +829,7 @@ header #modelStateButton:hover,header #modelStateButton[aria-expanded=true],head
 .loading-file .file-icon:after{content:"";width:18px;height:18px;border-radius:50%;border:2px solid var(--edge);border-top-color:var(--ink);animation:read-file .75s linear infinite}
 .loading-file .file-icon svg{display:none}
 @keyframes read-file{to{transform:rotate(1turn)}}
+#visionProgress{font:12px var(--mono);color:var(--accent);padding:2px 7px 10px}
 #fileNotice{max-height:12dvh;overflow-y:auto;display:flex;align-items:center;gap:8px;justify-content:space-between;margin:0 5px 10px;font-size:13px;color:var(--ink);overflow-wrap:anywhere}
 #fileNotice button,#closePreview,#filePreview footer button{color:var(--sub);background:none;border-radius:9px;padding:7px}
 #filePreview{width:fit-content;min-width:min(380px,92vw);max-width:94vw;max-height:92dvh;padding:0;background:var(--panel);border:1px solid var(--edge);border-radius:19px;margin:auto;box-shadow:0 20px 100px #0008;overflow:hidden}

@@ -163,6 +163,7 @@ window.wizzaAttachments = function ({ $, session, local, auth, toast, icon }) {
     })));
     view.classList.toggle("has-files",!!list.length);
     if (!list.length) tray.scrollLeft=0;
+    if (!list.some(f=>f.image && f.busy)) $("visionProgress").hidden=true;
   }
   async function add(selection) {
     if (!local()) return toast("Switch to Local Wizza to attach files.");
@@ -186,19 +187,48 @@ window.wizzaAttachments = function ({ $, session, local, auth, toast, icon }) {
     draw();
     tray.scrollLeft = tray.scrollWidth;
     $("chatInput").focus();
-    let supportsImages = true;
-    if (queued.some(({item}) => item.image)) {
+    let setup;
+    async function ready() {
+      const health = async () => {
+        const res = await fetch("/health", {cache:"no-store",signal:AbortSignal.timeout(8000)});
+        if (!res.ok) throw Error("Cannot reach local Wizza.");
+        return res.json();
+      };
+      const state = await health();
+      if (state.images) return;
+      if (!state.vision_setup) throw Error("Choose Qwen4 35B A3B to use images.");
+      const progress = bytes => {
+        if (session().id !== chat.id || !list.some(f => f.image && f.busy)) return;
+        $("visionProgress").hidden = false;
+        $("visionProgress").textContent = bytes >= 899283104 ? "Checking image reader…" :
+          "Preparing image reader · " + Math.floor(bytes/1000000) + " / 899 MB";
+      };
+      progress(state.vision_bytes || 0);
+      let active = true;
+      const ticker = setInterval(async () => {
+        try { const state = await health(); if (active) progress(state.vision_bytes || 0); } catch {}
+      },1000);
       try {
-        const res = await fetch("/health", {cache:"no-store", signal:AbortSignal.timeout(4000)});
-        if (res.ok) supportsImages = (await res.json()).images !== false;
-      } catch { /* Chat will surface a connection error if the engine stays offline. */ }
+        if (!local()) throw Error("Switch back to local Wizza.");
+        const res = await fetch("/api/wizza/vision", {method:"POST",
+          headers:{"X-Wizza-Attachment":"vision", Authorization:"Bearer "+auth()}});
+        if (!res.ok) throw Error((await res.json()).error.message);
+      } finally {
+        active = false;
+        clearInterval(ticker);
+        if (session().id===chat.id) $("visionProgress").hidden = true;
+      }
     }
     for (const {file,item} of queued) {
       if (!list.includes(item)) continue;
       try {
-        if (item.image && !supportsImages) throw Error("Run WIZZA.cmd studio-files and restart with Qwen4 35B A3B to use images.");
         const data = await extract(file,item);
         if (!list.includes(item)) continue;
+        if (item.image) {
+          setup ??= ready();
+          await setup;
+          if (!list.includes(item)) continue;
+        }
         pending.set(item.id,data);
         item.busy = false;
       } catch (err) {
