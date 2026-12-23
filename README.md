@@ -8,8 +8,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/siriwiz/wizza-engine/releases/tag/v2.5.6"><img src="https://img.shields.io/badge/Release-v2.5.6-BEFF39?style=for-the-badge&amp;labelColor=141614&amp;logo=github&amp;logoColor=BEFF39" alt="Release v2.5.6"></a>
-  <a href="https://github.com/siriwiz/wizza-engine/releases/download/v2.5.6/wizza-engine-v2.5.6-windows-x64.7z"><img src="https://img.shields.io/badge/Windows-CUDA%2012-DEF7A8?style=for-the-badge&amp;labelColor=141614&amp;logo=nvidia&amp;logoColor=DEF7A8" alt="Windows CUDA 12"></a>
+  <a href="https://github.com/siriwiz/wizza-engine/releases/tag/v2.5.7"><img src="https://img.shields.io/badge/Release-v2.5.7-BEFF39?style=for-the-badge&amp;labelColor=141614&amp;logo=github&amp;logoColor=BEFF39" alt="Release v2.5.7"></a>
+  <a href="https://github.com/siriwiz/wizza-engine/releases/download/v2.5.7/wizza-engine-v2.5.7-windows-x64.7z"><img src="https://img.shields.io/badge/Windows-CUDA%2012-DEF7A8?style=for-the-badge&amp;labelColor=141614&amp;logo=nvidia&amp;logoColor=DEF7A8" alt="Windows CUDA 12"></a>
   <a href="https://huggingface.co/siriwiz/Qwen4-35B-A3B-Uncensored-Wizza-Pack"><img src="https://img.shields.io/badge/Models-Hugging%20Face-FFDC66?style=for-the-badge&amp;labelColor=141614&amp;logo=huggingface&amp;logoColor=FFDC66" alt="Models Hugging Face"></a>
   <br>
   <a href="docs/hardware-tuning.md"><img src="https://img.shields.io/badge/AutoTune-Built%20in-BEFF39?style=for-the-badge&amp;labelColor=141614" alt="AutoTune Built in"></a>
@@ -17,11 +17,13 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-ECEFED?style=for-the-badge&amp;labelColor=141614" alt="License MIT"></a>
 </p>
 
-## What's new in v2.5.6
+## What's new in v2.5.7
 
-Open **WIZZA.cmd** to chat with photos, screenshots, documents and code. Python and the file readers are included in the Windows download. Preview and zoom before sending. Qwen4 35B A3B can answer questions about images, and Studio keeps drafts separate when you switch conversations.
+Open a compatible Qwen4 GGUF with **WIZZA.cmd**. Auto Pack can read the model directly from the original shards, and Adaptive AutoTune checks scheduling options against the default on eligible RTX systems. Qwen4 and Flash Next now check mixed quantization support by tensor layout.
 
-[Studio files and vision setup](docs/release-2.5.6.md) · [Previous Qwen4 Native High benchmark](docs/release-2.5.4.md)
+On an RTX 4070 SUPER 12 GB, Qwen4 IQ4_XS Native High reached **186.94 tok/s** pooled decode across seven prompts, found **36/36** IDs through 128K and scored **268/300** on sampled questions. The original decode schedule won on this machine.
+
+[Release notes and test settings](docs/release-2.5.7.md) · [Benchmark JSON](benchmarks/qwen4-iq4-xs-native-high.json) · [Adaptive decode](docs/adaptive-decode.md) · [Studio files and vision](docs/release-2.5.6.md)
 
 ## Models
 
@@ -36,7 +38,7 @@ Open **WIZZA.cmd** to chat with photos, screenshots, documents and code. Python 
 
 The Qwen4 setup below requires Windows 10 or 11 (64-bit), an NVIDIA GPU with a current driver and 50 GB of free space.
 
-**1. Download [Wizza for Windows](https://github.com/siriwiz/wizza-engine/releases/download/v2.5.6/wizza-engine-v2.5.6-windows-x64.7z)**
+**1. Download [Wizza for Windows](https://github.com/siriwiz/wizza-engine/releases/download/v2.5.7/wizza-engine-v2.5.7-windows-x64.7z)**
 
 Extract the archive with [7-Zip](https://www.7-zip.org/) and open PowerShell in the folder containing `WIZZA.cmd`. The Windows download includes CUDA and separate offline DFlash2 helpers for Qwen4 and Flash Next.
 
@@ -99,7 +101,7 @@ Fast can use Q8 KV to save GPU memory. Answers may differ.
 With Git, Python 3.10+, CMake, Ninja and the NVIDIA CUDA Toolkit installed, run the following commands.
 
 ```bash
-git clone --depth 1 --branch v2.5.6 https://github.com/siriwiz/wizza-engine.git
+git clone --depth 1 --branch v2.5.7 https://github.com/siriwiz/wizza-engine.git
 cd wizza-engine
 python3 -m venv .venv
 source .venv/bin/activate

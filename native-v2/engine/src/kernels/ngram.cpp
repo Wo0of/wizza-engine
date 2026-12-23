@@ -6,6 +6,7 @@
 #include "wizza/artifact/dequant.hpp"
 #include "wizza/kernels/f16_bits.hpp"
 #include "wizza/ngram/ple_reader.hpp"
+#include "wizza/quant/dequant.hpp"
 #include "wizza/core/progress.hpp"
 #include "wizza/platform/memory.hpp"
 
@@ -305,6 +306,44 @@ void wizza_q8_0_avx2_block(const uint8_t* b, float* out) {
 }
 #endif
 
+// AtomicChat PLE stores 32 values in two fp16 parameters and 16 nibble pairs.
+// Equivalent to Q5_1 with zero high bits, without materializing a second table.
+void q4_1_ple_block(const uint8_t* b, float* out) {
+    const float d = wizza::fp16_to_fp32(wizza::read_u16(b));
+    const float m = wizza::fp16_to_fp32(wizza::read_u16(b + 2));
+#if defined(__AVX2__)
+    const __m128i packed = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + 4));
+    const __m128i mask = _mm_set1_epi8(15);
+    auto expand = [=](const __m128i codes, float* dst) {
+        const __m256 q = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(codes));
+        _mm256_storeu_ps(dst, _mm256_add_ps(_mm256_mul_ps(q, _mm256_set1_ps(d)), _mm256_set1_ps(m)));
+    };
+    const __m128i lo = _mm_and_si128(packed, mask);
+    const __m128i hi = _mm_and_si128(_mm_srli_epi16(packed, 4), mask);
+    expand(lo, out);
+    expand(_mm_srli_si128(lo, 8), out + 8);
+    expand(hi, out + 16);
+    expand(_mm_srli_si128(hi, 8), out + 24);
+#else
+    for (int j = 0; j < 16; ++j) {
+        out[j] = (b[4 + j] & 15) * d + m;
+        out[16 + j] = (b[4 + j] >> 4) * d + m;
+    }
+#endif
+}
+
+void ple_f16(const uint8_t* row, float, float* out) {
+    for (int j=0; j<PLE_HEAD_DIM; ++j) out[j] = wizza::fp16_to_fp32(wizza::read_u16(row + 2*j));
+}
+void ple_f32(const uint8_t* row, float, float* out) {
+    std::memcpy(out, row, PLE_HEAD_DIM * sizeof(float));
+}
+template<wizza::quant::Type T>
+void ple_native(const uint8_t* row, float scale, float* out) {
+    wizza::quant::dequant_row(T, row, out, PLE_HEAD_DIM);
+    if constexpr (T == wizza::quant::Type::NVFP4)
+        for (int i=0; i<PLE_HEAD_DIM; ++i) out[i] *= scale;
+}
 const PleFormatInfo kPleFormats[] = {
     {PleFormat::IQ4_NL, "IQ4_NL", "IQ4_NL", PLE_ROW_BYTES, false, dequant_iq4_nl},
 #if defined(__AVX2__)
@@ -328,16 +367,25 @@ const PleFormatInfo kPleFormats[] = {
     // NVFP4 x16 (NVIDIA's Qwen3.8-Flash-Next-FP4-Local, tools/nvfp4_local_pack.py ple): 90-byte rows, I8 bytes marked
     // wizza.ple.format = nvfp4x16 with wizza.ple.scale. The tensor is [90, rows]: ne0 is the row's byte count.
     {PleFormat::NVFP4, "NVFP4", "I8", PLE_ROW_BYTES_NVFP4, true, dequant_nvfp4},
+    {PleFormat::Q4_1, "Q4_1", "Q4_1", (PLE_HEAD_DIM / 32) * 20, false, dequant_blocks<q4_1_ple_block, 20>},
+    {PleFormat::F16, "F16", "F16", PLE_HEAD_DIM*2, false, ple_f16},
+    {PleFormat::F32, "F32", "F32", PLE_HEAD_DIM*4, false, ple_f32},
+    {PleFormat::MXFP4, "MXFP4", "MXFP4", (PLE_HEAD_DIM/32)*17, false, ple_native<wizza::quant::Type::MXFP4>},
+    {PleFormat::RAW_FP8, "F8_E4M3", "F8_E4M3", PLE_HEAD_DIM, false, dequant_fp8},
+    {PleFormat::Q1_0, "Q1_0", "Q1_0", (PLE_HEAD_DIM/128)*18, false, ple_native<wizza::quant::Type::Q1_0>},
+    {PleFormat::Q2_0, "Q2_0", "Q2_0", (PLE_HEAD_DIM/64)*18, false, ple_native<wizza::quant::Type::Q2_0>},
+    {PleFormat::RAW_NVFP4, "GGML_NVFP4", "NVFP4", (PLE_HEAD_DIM/64)*36, false, ple_native<wizza::quant::Type::NVFP4>},
 };
 constexpr int kPleFormatCount = (int) (sizeof kPleFormats / sizeof kPleFormats[0]);
 }  // namespace
 
 const PleFormatInfo* ple_formats() { return kPleFormats; }
-int ple_format_count() { return kPleFormatCount; }
+// The last three GGML block formats do not divide Flash Next's 160-value rows.
+int ple_format_count() { return kPleFormatCount - (PLE_HEAD_DIM % 128 ? 3 : 0); }
 const PleFormatInfo& ple_format_info(PleFormat f) { return kPleFormats[(int) f]; }
 const PleFormatInfo* ple_format_for_type(const char* gguf_type_name) {
-    for (const PleFormatInfo& f : kPleFormats)
-        if (std::strcmp(f.gguf_type, gguf_type_name) == 0) return &f;
+    for (int i=0; i<ple_format_count(); ++i)
+        if (std::strcmp(kPleFormats[i].gguf_type, gguf_type_name) == 0) return &kPleFormats[i];
     return nullptr;
 }
 bool ple_gguf_table_only(const wizza::GgufFile& f) {
@@ -351,9 +399,9 @@ bool ple_gguf_table_only(const wizza::GgufFile& f) {
 }
 std::string ple_format_list() {
     std::string out;
-    for (int i = 0; i < kPleFormatCount; ++i) {
+    for (int i = 0; i < ple_format_count(); ++i) {
         const PleFormatInfo& f = kPleFormats[i];
-        if (i > 0) out += i + 1 == kPleFormatCount ? " or " : ", ";
+        if (i > 0) out += i + 1 == ple_format_count() ? " or " : ", ";
         out += std::strcmp(f.gguf_type, "I8") == 0 ? (f.id == PleFormat::NVFP4 ? "NVFP4 (I8)" : "FP8 (I8)") : f.name;
     }
     return out;
@@ -525,6 +573,15 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         close();
         return false;
     }
+    if (fmt->id == PleFormat::RAW_FP8 || fmt->id == PleFormat::RAW_NVFP4) {
+        const auto* scale = impl_->file->get("wizza.ple.scale");
+        impl_->scale = scale ? (float)scale->num() : 1.f;
+        if (!(impl_->scale > 0.f) || !std::isfinite(impl_->scale)) {
+            err = "invalid PLE scale";
+            close();
+            return false;
+        }
+    }
     if (fmt->needs_scale) {
         const MetaValue* f = impl_->file->get("wizza.ple.format");
         const MetaValue* s = impl_->file->get("wizza.ple.scale");
@@ -538,6 +595,8 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
     }
     impl_->fmt = fmt;
     impl_->rb = fmt->row_bytes;
+    if (fmt->id == PleFormat::Q4_1)
+        std::fprintf(stderr, "wizza PLE Q4_1 direct v1 (%d bytes/row)\n", int(impl_->rb));
     // PleReader's row_bytes has been a runtime parameter since the FP8 table (160 B rows) needed it; Q5_0's
     // 110 B rows go through the exact same generic path (ple_reader_test --selftest covers both 90 and 110 B
     // rows: straddling, caching, in-flight tickets, keep-alive). This refusal was stale.

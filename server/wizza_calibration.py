@@ -96,7 +96,7 @@ FLASH_ENV = dict(WIZZA_VERIFY_DEVICE_HITS='1', WIZZA_FUSED_PICK='1', WIZZA_MERGE
 
 def flash_eligible(cfg, hw):
     args = cfg['args']
-    return (Path(cfg['exe']).name.lower() in ('wizza-flashnext.exe', 'wizza-flashnext')
+    return (Path(cfg['exe']).name.lower() in ('wizza-flashnext.exe', 'wizza-flashnext', 'wizza-flashnext-allbits.exe', 'wizza-flashnext-allbits')
             and (hw.physical_cores or 0) >= 7
             and all(k in args and args[args.index(k)+1:args.index(k)+2] == [v]
                     for k, v in [('--spec', '4'), ('--draft-cap', '8'), ('--draft', 'dflash2')])

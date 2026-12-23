@@ -31,6 +31,36 @@ class AutoTest(unittest.TestCase):
         np.testing.assert_array_equal(q.pack.dequantize_to_f32(chunks,'Q4_1',4096*32),
                                       q.pack.dequantize_to_f32(out,'Q5_1',4096*32))
 
+    def test_q4_1_direct_requires_capability(self):
+        from types import SimpleNamespace
+        source = self.root / 'raw.gguf'
+        folder = self.root / 'pack'
+        source.write_bytes(bytes(range(80)))
+        g = SimpleNamespace(data_start=0, metadata={})
+        t = SimpleNamespace(type_name='Q4_1', dims=(128, 1), offset=0, nbytes=80)
+        with patch.object(q, 'locate_ple', return_value=source), patch.object(q, '_table', return_value=(g, t)):
+            self.assertEqual(q.prepare_ple(source, folder, direct_q4_1=True), source)
+            self.assertFalse(folder.exists())
+            legacy = q.prepare_ple(source, folder)
+            self.assertEqual(legacy.name, 'auto-q5_1.ple')
+            self.assertTrue(legacy.read_bytes().endswith(q._widen(source.read_bytes()).tobytes()))
+            self.assertEqual(q.prepare_ple(source, folder, direct_q4_1=True), source)
+            self.assertTrue(legacy.is_file())
+
+    def test_views_require_complete_trunk(self):
+        from types import SimpleNamespace
+        a, b = self.root / 'first', self.root / 'second'
+        main = SimpleNamespace(metadata={'qwen4exp.block_count': 41, 'qwen4exp.nextn_predict_layers': 1},
+                               tensors=[SimpleNamespace(name='blk.40.nextn.eh_proj.weight')])
+        other = SimpleNamespace(tensors=[SimpleNamespace(name=q.TABLE)])
+        with patch.object(q.pack, 'resolve_shards', return_value=[a,b]), patch.object(q, 'header', side_effect={a:main,b:other}.get):
+            self.assertTrue(q.view_source(a))
+            other.tensors.append(SimpleNamespace(name='output_hc_up.weight'))
+            self.assertFalse(q.view_source(a))
+            other.tensors.pop()
+            other.tensors.append(SimpleNamespace(name='blk.21.attn_qkv_gate.weight'))
+            self.assertFalse(q.view_source(a))
+
     def test_only_target_shards(self):
         paths = [tiny(self.root / f'IQ3-{i:05d}-of-00003.gguf',[]) for i in (1,2,3)]
         tiny(self.root / 'unrelated.ple', [(q.TABLE,2,(128,160003584))])
@@ -94,6 +124,80 @@ class AutoTest(unittest.TestCase):
         gpu.name = 'test'
         (self.root / new['args'][-1]).write_text('other vocabulary')
         self.assertFalse(measurement().exists())
+
+    def test_fused_trunk_requires_v2(self):
+        from types import SimpleNamespace as Obj
+        src = self.root / 'raw.gguf'
+        src.touch()
+        hw = Obj(gpus=[Obj(index=0, cc=89)])
+        base = self.root / 'wizza-engine.exe'
+        alt = self.root / 'wizza-engine-allbits.exe'
+        alt.touch()
+        g = Obj(metadata={'qwen4exp.block_count':40}, tensors=[Obj(name='blk.0.attn_qkv_gate.weight')])
+        with (patch.object(q, 'expert_runtime', return_value=(base, '')),
+              patch.object(q, 'expert_support', return_value=''),
+              patch.object(q, 'header', return_value=g),
+              patch.object(q, 'locate_ple', return_value=None),
+              patch.object(q, 'pack_features', side_effect=lambda p: {'projection-views-v2' if p == alt else 'projection-views-v1'}),
+              patch.dict(q.os.environ, {'CUDA_VISIBLE_DEVICES': '0'})):
+            self.assertEqual(q.direct_runtime(self.root, src, hw)[0], alt)
+            g.tensors.clear()
+            self.assertEqual(q.direct_runtime(self.root, src, hw)[0], base)
+
+    def test_direct_capabilities(self):
+        from types import SimpleNamespace as Obj
+        g = Obj(metadata={})
+        for width in (128, 160):
+            for kind in ("Q1_0", "Q2_0", "NVFP4", "MXFP4", "F8_E4M3", "F16", "F32"):
+                t = Obj(type_name=kind, dims=(width, 2))
+                self.assertFalse(q.can_map_ple(g, t, set(), []))
+                self.assertEqual(q.can_map_ple(g, t, {"ple-native-v2"}, []),
+                                 width == 128 or kind not in ("Q1_0", "Q2_0", "NVFP4"))
+        with patch.dict(q.os.environ, {"CUDA_VISIBLE_DEVICES": "1"}):
+            for cc in (75, 86, 89, 120):
+                self.assertTrue(q.rtx_visible(Obj(gpus=[Obj(index=0,cc=61), Obj(index=1,cc=cc)])))
+            self.assertFalse(q.rtx_visible(Obj(gpus=[Obj(index=0,cc=89), Obj(index=1,cc=61)])))
+
+    def test_mixed_abi(self):
+        import re
+        src = Path(__file__).resolve().parents[1]/'native-v2/engine/include/wizza/mixed_gu.hpp'
+        abi = {(int(g),int(u)): int(i) for i,g,u in re.findall(r'X[(](\d+),(\d+),(\d+)[)]',src.read_text())}
+        self.assertEqual(abi, q.pack.MIXED_GU)
+        self.assertEqual(len(set(abi.values())), 14)
+        for (g,u),idx in abi.items():
+            self.assertNotEqual(idx, q.pack.gu_format(u,g))
+            self.assertEqual(idx, q.pack.gu_format(g,u))
+            self.assertEqual(q.pack.gu_format(idx,idx), -1)
+        self.assertEqual(q.pack.gu_format(23,23), 23)
+        self.assertEqual(q.pack.gu_format(12,17), 256 + 12*64 + 17)
+        ids = {q.pack.gu_format(g,u) for g in q.pack.SPLIT_ROLES for u in q.pack.SPLIT_ROLES}
+        self.assertEqual(len(ids), len(q.pack.SPLIT_ROLES)**2)
+        self.assertNotIn(-1, ids)
+        for invalid in ((40,8),(8,40),(144,8),(999,999)):
+            self.assertEqual(q.pack.gu_format(*invalid), -1)
+
+    def test_mixed_runtime_probe(self):
+        ext = '.exe' if q.os.name=='nt' else ''
+        exe = self.root/'bin'/('wizza-engine'+ext)
+        alt = exe.with_name('wizza-engine-mixed'+ext)
+        exe.parent.mkdir()
+        exe.touch()
+        alt.touch()
+        g = self.root/'anonymous.gguf'
+        h = bytearray(struct.pack('<4sIQQ',b'GGUF',3,120,0))
+        for layer in range(40):
+            for kind in ('gate','up','down'):
+                key = f'blk.{layer}.ffn_{kind}_exps.weight'.encode()
+                shape = (512,2048,256) if kind=='down' else (2048,512,256)
+                tid = 12 if layer==39 and kind=='up' else 13
+                h.extend(struct.pack('<Q',len(key))+key+struct.pack('<IQQQIQ',3,*shape,tid,0))
+        g.write_bytes(h+bytes(32))
+        with patch.object(q,'_supports',side_effect=lambda e,m,t: e==alt or t[0]!=201):
+            self.assertEqual(q.expert_runtime(self.root,g),(alt,''))
+        with patch.object(q,'_supports',return_value=True):
+            self.assertEqual(q.expert_runtime(self.root,g),(exe,''))
+        with patch.object(q,'_supports',return_value=False):
+            self.assertTrue(q.expert_runtime(self.root,g)[1])
 
     def test_all_layers_checked(self):
         g = self.root / 'mixed.gguf'

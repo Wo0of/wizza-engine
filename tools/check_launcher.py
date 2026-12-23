@@ -75,6 +75,32 @@ class LauncherTests(unittest.TestCase):
         launch, _ = self.run_keys("")
         self.assertEqual(launch.call_args.args[0].name, "wizza-qwen4-lossless.json")
 
+    def test_qwen4_embedded_ple_and_variant_labels(self):
+        for variant, mixed in (("RCO", True), ("GSQ", False)):
+            file = self.main.with_name(f"Qwen4-35B-A3B-v6-Q4_K_M-{variant}.gguf")
+            # Large enough to catch double counting even after rounding to 0.01 GiB.
+            with file.open("wb") as f:
+                f.truncate(8 * 1024**2)
+            info = self.info(file)
+            info.name = "Qwen4 35B A3B"
+            info.total_gib = 33.75
+            info.mixed_expert_gate_up = mixed
+            with patch.object(router.q4, "locate_ple", return_value=file), \
+                    patch.object(router.q4, "shared_assets", return_value={"dflash2_path": self.main}):
+                model = router.describe_model(self.root, file, file.parent, info)
+            self.assertEqual(app._label(model), f"Qwen4 35B A3B  ·  Q4_K_M  ·  {variant}")
+            self.assertEqual(app._has_modes(model), not mixed)
+            self.assertEqual(model.backend, "universal" if mixed else "hypercore")
+            if mixed:
+                self.assertIsNone(model.dflash2_path)
+            self.assertEqual(model.total_gib, 33.75)
+            external = self.main.with_name("original.ple")
+            with external.open("wb") as f:
+                f.truncate(8 * 1024**2)
+            with patch.object(router.q4, "locate_ple", return_value=external):
+                separate = router.describe_model(self.root, file, file.parent, info)
+            self.assertEqual(separate.total_gib, 33.76)
+
     def test_shards_same_folder(self):
         first, second = [self.main.with_name(f"Qwen4-AD-Q5_K_M-{n:05d}-of-00002.gguf") for n in (1, 2)]
         first.touch()

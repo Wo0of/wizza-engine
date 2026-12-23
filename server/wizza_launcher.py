@@ -226,7 +226,7 @@ def _serve(cmd: list[str], env: dict) -> int:
 
 def _run_config(cfg_path: Path, label: str, color: bool,
                 extra_args: list[str] | None = None, extra_env: dict[str, str] | None = None) -> int:
-    _set_title(f"WIZZA ENGINE v2.5.6 - {label} LIVE CONSOLE (http://127.0.0.1:8090/)")
+    _set_title(f"WIZZA ENGINE v2.5.7 - {label} LIVE CONSOLE (http://127.0.0.1:8090/)")
     env = dict(os.environ)
     env["WIZZA_COLOR"] = "1" if color else "0"
     env["PYTHONUTF8"] = "1"
@@ -254,7 +254,7 @@ def _launch_auto(target: str, color: bool, mode: str = "focus") -> int:
     if cfg.get("family") != "muse-glimmer":
         print(f"\n{_grad('[wizza]', bold=True, color=color)} {_c(route_msg, (165, 255, 115), True, color)}", flush=True)
     _stop_if_running(label, color)
-    _set_title(f"WIZZA ENGINE v2.5.6 - {label} (AUTO-ROUTER)")
+    _set_title(f"WIZZA ENGINE v2.5.7 - {label} (AUTO-ROUTER)")
     env = dict(os.environ)
     env["WIZZA_COLOR"] = "1" if color else "0"
     env["PYTHONUTF8"] = "1"
@@ -277,6 +277,8 @@ def _print_discovered_models(color: bool) -> list[Any]:
     for i, dm in enumerate(models, start=1):
         route_tag = _c("HYPERCORE", (205, 255, 35), True, color) if dm.backend == "hypercore" else _c("UNIVERSAL", (125, 235, 255), True, color)
         feats = " · ".join(dm.features)
+        if _qwen(dm):
+            feats = _label(dm) + " · " + feats
         print(
             f"  {_c(f'[{i}]', (185, 255, 85), True, color)} {route_tag}  "
             f"{_c(dm.key, (235, 255, 235), True, color):34s} "
@@ -361,7 +363,7 @@ def _print_status(color: bool) -> None:
         model, mode, hint = _restore(_library())
         if model:
             fields.append(("Selected", _label(model)))
-            if _qwen(model):
+            if _has_modes(model):
                 fields.append(("Mode", mode.title()))
         elif hint:
             fields.append(("Library", hint))
@@ -379,6 +381,10 @@ def _qwen(model: DiscoveredModel) -> bool:
     return model.arch == "qwen4exp" and model.block_count == 40
 
 
+def _has_modes(model: DiscoveredModel) -> bool:
+    return _qwen(model) and model.backend == "hypercore"
+
+
 def _label(model: DiscoveredModel) -> str:
     names = {"wizza-qwen4-focus": "Qwen4 35B A3B", "wizza-qwen38-flashnext": "Qwen3.8 Flash-Next",
              "wizza-mistral5-nano": "Mistral 5 Nano 95B"}
@@ -388,6 +394,10 @@ def _label(model: DiscoveredModel) -> str:
     quant = re.search(r"(?i)(?:^|[._-])(I?Q\d(?:_[A-Z0-9]+){1,2})(?=[.-]|$)", model.primary_gguf.name)
     if quant and quant[1].lower() not in name.lower():
         name += "  ·  " + quant[1].upper()
+    if _qwen(model):
+        variant = re.search(r"(?i)(?:^|[._-])(GSQ|RCO)(?=(?:-\d{5}-of-\d{5})?\.gguf$)", model.primary_gguf.name)
+        if variant and variant[1].lower() not in name.lower():
+            name += "  ·  " + variant[1].upper()
     if model.arch == "muse-glimmer" and not model.expert_count:
         name += "  ·  Dense v2 Auto"
     return name
@@ -432,7 +442,7 @@ def _restore(models: list[DiscoveredModel]) -> tuple[DiscoveredModel | None, str
         path = (WIZZA_ROOT / data["model"]).resolve()
         model = next((m for m in models if m.primary_gguf == path), None) or _file_model(path)
         mode = data.get("mode", "focus")
-        return model, mode if mode in MODES and _qwen(model) else "focus", ""
+        return model, mode if mode in MODES and _has_modes(model) else "focus", ""
     except (ValueError, KeyError, TypeError, OSError, RuntimeError):
         return None, "focus", "Saved model unavailable. Select a model to continue."
 
@@ -540,7 +550,7 @@ def _same(data, model, mode):
     if not model or data.get("model") != _identity(model, mode):
         return False
     preset = (data.get("autotune") or {}).get("preset")
-    return not _qwen(model) or not preset or preset == mode
+    return not _has_modes(model) or not preset or preset == mode
 
 
 def _show_performance(ui):
@@ -576,9 +586,9 @@ def _confirm(prompt):
 
 def _advanced(ui, model, mode, status):
     rows = []
-    if model and _qwen(model):
+    if model and _has_modes(model):
         rows.append(("m", "Inference mode", mode.title()))
-    if model and model.arch == "qwen4exp" and (model.block_count == 48 or (_qwen(model) and mode == "focus")):
+    if model and model.arch == "qwen4exp" and (model.block_count == 48 or (_has_modes(model) and mode == "focus")):
         rows.append(("c", "Calibrate model", "Optional speed test"))
     rows.append(("d", "Run diagnostics", "Hardware and presets"))
     if status == "online":
@@ -660,7 +670,10 @@ def _interactive(color: bool, ansi_ok: bool = False) -> int:
             action = "Start engine" if status == "offline" else "Refresh status"
         fields = [("Model", _label(model) if model else "No model selected")]
         if model:
-            fields.append(("Tuning", "AutoTune" + ("  ·  " + mode.title() if _qwen(model) else "")))
+            tuning = "AutoTune"
+            if _qwen(model):
+                tuning += "  ·  " + (mode.title() if _has_modes(model) else "Universal GGUF")
+            fields.append(("Tuning", tuning))
         gpu = hw.primary_gpu
         if gpu:
             fields.append(("GPU", f"{gpu.name.replace('NVIDIA GeForce ', '')}  ·  {gpu.vram_total_gib:.0f} GiB"))
@@ -674,7 +687,7 @@ def _interactive(color: bool, ansi_ok: bool = False) -> int:
         if model:
             rows.append(("2", "Select model", ""))
         rows.extend([("3", "Performance", "Live monitor" if running else ""), ("4", "Advanced", "")])
-        if model and _qwen(model):
+        if model and _has_modes(model):
             rows.append(("m", "Change mode", ""))
         can_draft = (
             status == "offline" and model and model.config_file
@@ -698,7 +711,7 @@ def _interactive(color: bool, ansi_ok: bool = False) -> int:
                 new = _choose_model(ui, model, status)
                 if not new:
                     continue
-                selected = _choose_mode(ui, new, mode if new == model else "focus", status) if _qwen(new) else "focus"
+                selected = _choose_mode(ui, new, mode if new == model else "focus", status) if _has_modes(new) else "focus"
                 if not selected:
                     continue
                 _save_choice(new, selected)

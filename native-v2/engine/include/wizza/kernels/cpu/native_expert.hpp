@@ -23,7 +23,10 @@ constexpr size_t native_act_bytes_for(int64_t n) {
 }
 /// Bytes of the largest quantized activation any native layer uses (2560 values as Q8_K: 10 x 292); never below the
 /// 4096 of the Flash-Next engine, and it grows with the compiled hidden size (4096 values need 4672).
+// Q8_0 + Q6_K use Q8_0 and Q8_K activations for the same input.
 inline constexpr size_t kNativeActBytes =
+    wizza::core::kCompiledGeometry.n_embd == 2048 || wizza::core::kCompiledGeometry.n_embd == 2560
+        ? 2 * native_act_bytes_for(wizza::core::kCompiledGeometry.n_embd) :
     native_act_bytes_for(wizza::core::kCompiledGeometry.n_embd) > 4096 ? native_act_bytes_for(wizza::core::kCompiledGeometry.n_embd) : 4096;
 /// Bytes of the largest quantized down activation (640 values as Q8_0: 20 x 34, or Q8_K 3 x 292); never below 1024,
 /// and it grows with the compiled expert width (1024 values as Q8_K need 1168).

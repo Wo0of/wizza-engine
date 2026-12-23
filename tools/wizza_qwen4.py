@@ -24,14 +24,7 @@ class Unsupported(ValueError):
     """A valid file needs a different backend."""
 
 
-@lru_cache(maxsize=64)
-def _header(path, size, mtime):
-    return pack.WizzaGgufFile(path, load_arrays=set())
-
-
-def header(path):
-    st = path.stat()
-    return _header(path.resolve(), st.st_size, st.st_mtime_ns)
+header = pack.cached_header
 
 
 def _stamp(path):
@@ -137,15 +130,43 @@ def _widen(raw):
     return dst
 
 
-def prepare_ple(primary, folder):
+def can_map_ple(g, t, features, parts):
+    """Direct row access is a property of the tensor layout, not the model filename."""
+    kind = t.type_name
+    if kind in DIRECT:
+        return True
+    if kind == 'Q4_1':
+        return 'ple-q4_1' in features
+    if kind == 'I8':
+        fmt = g.metadata.get('wizza.ple.format')
+        scale = g.metadata.get('wizza.ple.scale', 0)
+        return (fmt in ('f8_e4m3', 'nvfp4x16') and isinstance(scale, (int, float))
+                and 0 < scale <= np.finfo(np.float32).max)
+    if 'ple-native-v2' not in features:
+        return False
+    if kind in ('NVFP4', 'F8_E4M3'):
+        scale = g.metadata.get('wizza.ple.scale', 1.0)
+        if not isinstance(scale, (int, float)) or not 0 < scale <= np.finfo(np.float32).max:
+            raise Unsupported("Invalid PLE scale")
+        if any(x.name.startswith('per_layer_token_embd.') and 'scale' in x.name
+               for part in parts for x in header(part).tensors):
+            raise Unsupported("Separate PLE scale tensor needs the GGUF backend")
+    return (kind in ('F16', 'F32', 'MXFP4', 'F8_E4M3')
+            or (t.dims[0] == 128 and kind in ('Q1_0', 'Q2_0', 'NVFP4')))
+
+
+def prepare_ple(primary, folder, *, direct_q4_1=False, features=frozenset(), allow_copy=True):
     path = locate_ple(primary, strict=True)
     if not path:
         return None
     g, t = _table(path)
-    if t.type_name in DIRECT or (t.type_name == 'I8' and np.isfinite(g.metadata.get('wizza.ple.scale',0)) and g.metadata.get('wizza.ple.format')
-                                 in ('f8_e4m3','nvfp4x16') and g.metadata.get('wizza.ple.scale',0)>0):
+    if direct_q4_1:
+        features = features | {'ple-q4_1'}
+    if can_map_ple(g, t, features, pack.resolve_shards(primary)):
         print(f'[wizza] Auto PLE {t.type_name} direct: {path.name}', flush=True)
         return path
+    if not allow_copy:
+        raise Unsupported(f'Runtime lacks direct PLE support for {t.type_name}')
     fmt = {"NVFP4": "nvfp4x16", "F8_E4M3": "f8_e4m3", "Q4_1": "q5_1"}.get(t.type_name)
     if fmt is None:
         raise Unsupported(f'No exact native PLE adapter for {t.type_name}')
@@ -423,6 +444,8 @@ def prepare_mtp(primary, folder):
 @lru_cache(maxsize=256)
 def _supports(exe, modified, types):
     import subprocess
+    if types[0] >= 256 and 'split-gu-v1' not in pack_features(exe):
+        return False
     arg = ','.join(map(str, types))
     # Pre-Turing Flash Next binaries use the CUDA libraries in the main bin
     # directory. The capability probe runs before the server sets lib_dirs.
@@ -442,9 +465,9 @@ def _supports(exe, modified, types):
     return True
 
 
-def expert_support(root, primary):
+def expert_support(root, primary, *, exe=None):
     """Use actual gate/up and down types for every layer, including mixed-bit GGUFs."""
-    exe = root / 'bin' / ('wizza-engine.exe' if os.name == 'nt' else 'wizza-engine')
+    exe = exe or root / 'bin' / ('wizza-engine.exe' if os.name == 'nt' else 'wizza-engine')
     if not exe.is_file():
         return 'Missing native runtime'
     parts = pack.resolve_shards(primary)
@@ -455,11 +478,107 @@ def expert_support(root, primary):
         if any(key not in tensors for key in keys):
             return 'Unknown expert layout'
         gate, up, down = (tensors[k] for k in keys)
-        if (gate.dims != (2048,512,256) or up.dims != gate.dims or down.dims != (512,2048,256)
-                or gate.type_id != up.type_id):
-            return 'Unrecognized expert geometry or mixed gate/up'
-        pairs.add((gate.type_id,down.type_id,*gate.dims[:2]))
+        if gate.dims != (2048,512,256) or up.dims != gate.dims or down.dims != (512,2048,256):
+            return 'Unrecognized expert geometry'
+        gu = pack.gu_format(gate.type_id, up.type_id)
+        if gu < 0:
+            return f'Unsupported mixed gate/up {gate.type_id}/{up.type_id}'
+        pairs.add((gu,down.type_id,*gate.dims[:2]))
     for types in sorted(pairs):
         if not _supports(exe, exe.stat().st_mtime_ns, types):
             return f'CUDA expert kernel unavailable for GGML {types[0]}/{types[1]}'
     return ''
+
+
+@lru_cache(maxsize=16)
+def _pack_features(exe, size, mtime):
+    import subprocess
+    try:
+        result = subprocess.run([str(exe), '--wizza-pack-features'], cwd=exe.parent,
+                                capture_output=True, timeout=10,
+                                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        if result.returncode == 0:
+            return frozenset(result.stdout.decode('ascii', 'replace').split())
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return frozenset()
+
+
+def pack_features(exe):
+    try:
+        st = exe.stat()
+    except OSError:
+        return frozenset()
+    return _pack_features(exe.resolve(), st.st_size, st.st_mtime_ns)
+
+
+def view_capability(primary):
+    """Only read projections in place when all required rows live in the first shard."""
+    g = header(primary)
+    blocks = g.metadata.get('qwen4exp.block_count')
+    if (blocks == 41 and g.metadata.get('qwen4exp.nextn_predict_layers') == 1
+            and any(t.name == 'blk.40.nextn.eh_proj.weight' for t in g.tensors)):
+        required = 'projection-views-v1'
+    elif blocks == 40 and any(t.name.startswith('blk.') and t.name.endswith(
+            ('.attn_qkv_gate.weight', '.ssm_beta_alpha.weight', '.hc_attn_down_inject.weight',
+             '.hc_ffn_down_inject.weight')) for t in g.tensors):
+        required = 'projection-views-v2'
+    else:
+        return None
+    for path in pack.resolve_shards(primary)[1:]:
+        if any(t.name.startswith('blk.') or t.name in pack.OUTPUT_MIXER for t in header(path).tensors):
+            return None
+    return required
+
+
+def view_source(primary):
+    return bool(view_capability(primary))
+
+
+def rtx_visible(hw):
+    """Only use the RTX side build on a compatible selection of CUDA devices."""
+    cards = getattr(hw, 'gpus', ()) or ()
+    mask = os.getenv('CUDA_VISIBLE_DEVICES')
+    if mask is not None:
+        first = mask.split(',')[0].strip()
+        cards = [g for g in cards if str(g.index) == first]
+    return bool(cards) and all(g.cc in (75, 86, 89, 120) for g in cards)
+
+
+def direct_runtime(root, primary, hw):
+    """Keep the known fast paths. Probe newer binaries only for missing capabilities."""
+    exe, reason = expert_runtime(root, primary)
+    features = pack_features(exe)
+    if not rtx_visible(hw):
+        if reason:
+            raise Unsupported(reason)
+        return exe, features, bool(features) and view_capability(primary) in features
+    required = view_capability(primary)
+    views = bool(required)
+    ple = locate_ple(primary, strict=True)
+    def fits(caps):
+        return ((not views or required in caps)
+                and (not ple or can_map_ple(*_table(ple), caps, pack.resolve_shards(primary))))
+    if reason or not fits(features):
+        for stem in ('wizza-engine-direct', 'wizza-engine-allbits'):
+            alt = exe.with_name(stem + exe.suffix)
+            if not alt.is_file():
+                continue
+            caps = pack_features(alt)
+            if fits(caps) and not expert_support(root, primary, exe=alt):
+                return alt, caps, views
+        raise Unsupported(reason or 'No RTX runtime for this direct GGUF layout')
+    return exe, features, views
+
+
+def expert_runtime(root, primary):
+    """Prefer the installed general runtime. A side-by-side build handles extra formats."""
+    ext = '.exe' if os.name == 'nt' else ''
+    main = root / 'bin' / ('wizza-engine' + ext)
+    reason = expert_support(root, primary, exe=main)
+    if not reason:
+        return main, ''
+    mixed = root / 'bin' / ('wizza-engine-mixed' + ext)
+    if mixed.is_file():
+        return mixed, expert_support(root, primary, exe=mixed)
+    return main, reason

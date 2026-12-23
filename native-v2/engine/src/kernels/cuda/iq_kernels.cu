@@ -1,3 +1,4 @@
+#include "wizza/mixed_gu.hpp"
 // src/kernels/cuda/iq_kernels.cu - see include/wizza/kernels/iq_kernels.hpp.
 //
 // The dot products (vec_dot_*_q8_1), the dequantizers and the q8_1 quantizer are transcribed from llama.cpp
@@ -992,9 +993,9 @@ WIZZA_TQP_FMT(149)
 // Q5_K / Q6_K downs: Qwen3.6-35B-A3B (FF 512, whole 256-blocks per row); Flash-Next's FF 640 never selects them
 // Q4_K / IQ3_XXS / IQ3_S / Q3_K / Q2_K as well: Unsloth UD-* and heretic down experts
 #ifdef WIZZA_Q6K_EXPERTS
-#define WIZZA_D_FMTS(X) X(41) X(39) X(18) X(20) X(21) X(23) X(42) X(7) X(6) X(10) X(11) X(12) X(2) X(3) X(8) X(13) X(14) X(40) X(144) X(145) X(146) X(147) X(148) X(149)
+#define WIZZA_D_FMTS(X) X(16) X(17) X(19) X(22) X(29) X(41) X(39) X(18) X(20) X(21) X(23) X(42) X(7) X(6) X(10) X(11) X(12) X(2) X(3) X(8) X(13) X(14) X(40) X(144) X(145) X(146) X(147) X(148) X(149)
 #else
-#define WIZZA_D_FMTS(X) X(41) X(39) X(18) X(20) X(21) X(23) X(42) X(7) X(6) X(10) X(11) X(12) X(2) X(3) X(8) X(13) X(40) X(144) X(145) X(146) X(147) X(148) X(149)
+#define WIZZA_D_FMTS(X) X(16) X(17) X(19) X(22) X(29) X(41) X(39) X(18) X(20) X(21) X(23) X(42) X(7) X(6) X(10) X(11) X(12) X(2) X(3) X(8) X(13) X(40) X(144) X(145) X(146) X(147) X(148) X(149)
 #endif
 #define WIZZA_MMVQ_FMTS(X) X(19) X(41) X(39) X(16) X(17) X(18) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(7) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(146) X(147) X(148) X(149)
 template<> struct Fmt<40> { static constexpr int qk = 64, ipb = 2, step = 4;     // NVFP4: 2 calls of 32 values
@@ -2173,6 +2174,34 @@ constexpr int GU_ROWS = 8;     // rows per block (one warp each)
 // unused one was cap x (2 n_ff / 8 + n_embd / 8) blocks that started only to return.  A smaller gridDim.y strides
 // instead.  Each group's rows are computed by the same warp code in the same order either way, so the results do
 // not depend on gridDim.y (gridDim.y = cap_groups is the one-row-per-group launch).
+// One warp owns a complete row. Gate and up warps read independent GGUF
+// block types, sharing a single Q8_1 activation and a single launch per layer.
+template<int G, int U>
+__global__ void __launch_bounds__(256) mixed_gu_kernel(
+        const unsigned long long* __restrict__ ptr, const int32_t* starts,
+        const int32_t* groups, const int32_t* tokens, const block_q8_1* x,
+        NativeExpertLayout L, float* gate, float* up, bool up_only = false) {
+    const int lane = threadIdx.x & 31;
+    int r = blockIdx.x * GU_ROWS + (threadIdx.x >> 5);
+    constexpr bool single = G == U;
+    if (r >= (single ? 1 : 2) * L.n_ff) return;
+    const bool second = single ? up_only : r >= L.n_ff;
+    if (!single && second) r -= (int)L.n_ff;
+    const size_t offset = second ? L.up_off + r * ((L.down_off - L.up_off) / L.n_ff)
+                                 : r * L.gu_row;
+    for (int g = blockIdx.y; g < *groups; g += gridDim.y) {
+        const int end = starts[g + 1];
+        if (starts[g] >= end) continue;
+        const auto* w = (const uint8_t*)ptr[g] + offset;
+        for (int j = starts[g]; j < end; ++j) {
+            const auto* v = x + (size_t)tokens[j] * (L.n_embd / 32);
+            const float y = second ? row_dot<U>(w, v, L.n_embd / Fmt<U>::qk, lane)
+                                   : row_dot<G>(w, v, L.n_embd / Fmt<G>::qk, lane);
+            if (!lane) (second ? up : gate)[(size_t)j * L.n_ff + r] = y;
+        }
+    }
+}
+
 template<int TG>
 __global__ void __launch_bounds__(256) native_gu_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                         const int32_t* __restrict__ grp_start,
@@ -3719,13 +3748,13 @@ __global__ void dequant_flat_kernel(int ty, const void* __restrict__ vx, dst_t* 
     }
 }
 // gate/up: superblock i of a role matrix (n_embd/256 per row) -> interleaved row 2r + parity
-__global__ void dequant_gu_kernel(int ty, const void* __restrict__ gate, const void* __restrict__ up, int64_t per_row,
+__global__ void dequant_gu_kernel(int ty, int up_ty, const void* __restrict__ gate, const void* __restrict__ up, int64_t per_row,
                                   __half* __restrict__ y, const float* __restrict__ tail) {
     const int64_t i = blockIdx.x;
     const int parity = blockIdx.y;
     const int64_t r = i / per_row, c = i % per_row;
     __half* dst = y + ((2 * r + parity) * per_row + c) * QK_K;
-    dq_dispatch<__half>(ty, parity ? up : gate, i, dst, threadIdx.x);
+    dq_dispatch<__half>(parity ? up_ty : ty, parity ? up : gate, i, dst, threadIdx.x);
     if (tail != nullptr) {        // NVFP4: gate * s_gate, up * s_up (s_down on the down output: FP16 would underflow)
         __syncwarp();
         const float sc = ld_f32_u((const uint8_t*) tail + (parity ? 4u : 0u));
@@ -5836,9 +5865,10 @@ void iq_dequant_f32(int t, const void* src, int64_t n, float* dst, void* stream)
 void iq_dequant_gu_f16(int t, const void* gate, const void* up, int64_t n_ff, int64_t n_embd, uint16_t* dst, void* stream,
                        const float* tail) {
     // checked like the other entry points: an unknown type used to leave `dst` unwritten, a wrong prompt and no error
-    if (n_embd % 256 != 0 || !is_iq(t)) { std::fprintf(stderr, "iq_dequant_gu_f16: type %d / %lld\n", t, (long long) n_embd); std::exit(1); }
+    const int gt = gu_role(t, false), ut = gu_role(t, true);
+    if (n_embd % 256 != 0 || !is_iq(gt) || !is_iq(ut)) { std::fprintf(stderr, "iq_dequant_gu_f16: type %d / %lld\n", t, (long long) n_embd); std::exit(1); }
     const int64_t per_row = n_embd / 256;
-    dequant_gu_kernel<<<dim3((unsigned) (n_ff * per_row), 2), 32, 0, (cudaStream_t) stream>>>(t, gate, up, per_row,
+    dequant_gu_kernel<<<dim3((unsigned) (n_ff * per_row), 2), 32, 0, (cudaStream_t) stream>>>(gt, ut, gate, up, per_row,
                                                                                            (__half*) dst, tail);
     check("iq_dequant_gu_f16");
 }
@@ -5901,6 +5931,10 @@ const float* hadamard_device_signs(const float* host, int width) {
 }
 
 bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff) noexcept {
+    if (mixed_gu(gu_type))
+        return ((n_embd == 2048 && n_ff == 512) || (n_embd == 2560 && n_ff == 640)) && d_type != 40 &&
+               native_expert_supported(gu_role(gu_type, false), d_type, n_embd, n_ff) &&
+               native_expert_supported(gu_role(gu_type, true), d_type, n_embd, n_ff);
     const int qg = gu_qk(gu_type), qd = d_qk(d_type);
     // a type without row bytes would make every row (and the up/down offsets) 0: refused, not run wrong
     return qg > 0 && qd > 0 && iq_row_bytes(gu_type, n_embd) > 0 && iq_row_bytes(d_type, n_ff) > 0 && is_iq(gu_type) && is_iq(d_type) && n_embd % qg == 0 && n_ff % qd == 0 &&
@@ -5913,10 +5947,10 @@ NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd,
     L.d_type = d_type;
     L.n_embd = n_embd;
     L.n_ff = n_ff;
-    L.gu_row = iq_row_bytes(gu_type, n_embd);
+    L.gu_row = iq_row_bytes(gu_role(gu_type, false), n_embd);
     L.d_row = iq_row_bytes(d_type, n_ff);
     L.up_off = (size_t) n_ff * L.gu_row;
-    L.down_off = 2 * L.up_off;
+    L.down_off = L.up_off + (size_t)n_ff * iq_row_bytes(gu_role(gu_type, true), n_embd);
     L.bytes = L.down_off + (size_t) n_embd * L.d_row;
     // NVFP4: {s_gate, s_up, s_down, 0} after down (tools/iq_pack.py) whenever any projection is NVFP4; a mixed
     // expert's other projection has 1.0 there, so the kernels below multiply by it unconditionally
@@ -7180,6 +7214,16 @@ bool native_expert_expdec_takes(const NativeExpertLayout& L, bool& gu, bool& dow
     return gu || down;
 }
 
+// Written once on the startup thread before capture or serving. A zero entry
+// retains the architecture default. Never change MMVQ, strided PCIe work or APR.
+static unsigned char rtx_layout[24][16] = {};
+static bool rtx_layout_active = false;
+void rtx_install_layout(int gu, int down, int mode) {
+    if (gu >= 0 && gu < 24 && down >= 0 && down < 16 && (mode == 0 || mode == 8)) {
+        rtx_layout[gu][down] = (unsigned char)(mode + 1);
+        rtx_layout_active = true;
+    }
+}
 void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
@@ -7297,7 +7341,14 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #else
     // CUDA: the AMD layouts launch a block row per possible group, so a call that strides (a verify window's PCIe
     // call, grid_groups 1..cap) keeps the CUDA layout: V100, 0 groups 11.3 vs 6.5 us, 1 group of 2 29.6 vs 21.3
-    const int em0 = (grid_groups > 0 && grid_groups < cap_groups) ? 0 : exp_mode();
+    const bool strided = grid_groups > 0 && grid_groups < cap_groups;
+    int em0 = strided ? 0 : exp_mode();
+    if (rtx_layout_active && !strided && g_exp_mode < 0 && g_exp_phase == 0 &&
+        L.n_embd == 2048 && L.n_ff == 512 && !nib_layout(L) && !L.had_block && !L.tail_off &&
+        (unsigned)L.gu_type < 24 && (unsigned)L.d_type < 16 && cap_groups <= 80 && cap_entries <= 80) {
+        const int selected = rtx_layout[L.gu_type][L.d_type];
+        if (selected) em0 = selected - 1;
+    }
 #endif
 #endif
 #if WIZZA_EXP_LAYOUTS
@@ -7405,8 +7456,26 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     switch (L.gu_type) {
 #define WIZZA_GU(T) case T: launch_gu<T>(ggu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
         WIZZA_GU_FMTS(WIZZA_GU)
+#define WIZZA_PAIR(I,G,U) case I: mixed_gu_kernel<G,U><<<ggu,256,0,s>>>(grp_ptr,grp_start,n_groups,ent_tok,X,L,gate,up); break;
+        WIZZA_MIXED_GU(WIZZA_PAIR)
+#undef WIZZA_PAIR
 #undef WIZZA_GU
-        default: std::fprintf(stderr, "native_expert_grouped: gate/up type %d\n", L.gu_type); std::exit(1);
+        default:
+            if (!split_gu(L.gu_type)) {
+                std::fprintf(stderr, "native_expert_grouped: gate/up type %d\n", L.gu_type);
+                std::exit(1);
+            }
+            // Share X. Each projection reads its own stride, without repacking the GGUF.
+            for (int side = 0; side < 2; ++side) {
+                const dim3 rows((L.n_ff + GU_ROWS - 1) / GU_ROWS, ggu.y);
+                switch (gu_role(L.gu_type, side != 0)) {
+#define WIZZA_SINGLE(T) case T: mixed_gu_kernel<T,T><<<rows,256,0,s>>>(grp_ptr,grp_start,n_groups,ent_tok,X,L,gate,up,side != 0); break;
+                    WIZZA_GU_FMTS(WIZZA_SINGLE)
+#undef WIZZA_SINGLE
+                    default: std::abort();
+                }
+            }
+            break;
     }
 #if WIZZA_EXP_LAYOUTS
     }

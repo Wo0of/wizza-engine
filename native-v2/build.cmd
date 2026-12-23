@@ -16,10 +16,18 @@ rem   sm_121 = Blackwell GB10 (NVIDIA DGX Spark) + compute_121 PTX
 rem Flash Next selects supported targets from the active CUDA toolkit.
 
 set "GEO=q4_lite"
+if /I "%~1"=="flash_allbits" set "GEO=flash_next"
 if /I "%~1"=="flash_next" set "GEO=flash_next"
 if /I "%~1"=="flash_legacy" set "GEO=flash_next"
 if /I "%~1"=="flash_maxwell" set "GEO=flash_next"
 if /I "%~1"=="q4_lite" set "GEO=q4_lite"
+if /I "%~1"=="allbits" (
+  call "%~f0" q4_allbits
+  if errorlevel 1 exit /b 1
+  call "%~f0" flash_allbits
+  if errorlevel 1 exit /b 1
+  exit /b 0
+)
 if /I "%~1"=="all" goto :build_all
 goto :build_one
 
@@ -32,11 +40,32 @@ exit /b %errorlevel%
 :build_one
 set "BDIR=build"
 set "OUT_EXE=..\bin\wizza-engine.exe"
+if /I "%~1"=="q4_rtx" (
+  set "BDIR=build-q4-rtx"
+  set "OUT_EXE=..\bin\wizza-engine-rtx.exe"
+  if "%CUDA_ARCHS%"=="" set "CUDA_ARCHS=75-real;86-real;89-real;120-real;120-virtual"
+)
+if /I "%~1"=="q4_mixed" (
+  set "BDIR=build-q4-mixed"
+  set "OUT_EXE=..\bin\wizza-engine-mixed.exe"
+  if "%CUDA_ARCHS%"=="" set "CUDA_ARCHS=75-real;86-real;89-real;120-real;120-virtual"
+)
 if /I "%GEO%"=="flash_next" (
   set "BDIR=build-flashnext"
   set "OUT_EXE=..\bin\wizza-flashnext.exe"
 )
 
+rem Install side by side. Existing runtimes stay available for compatible models.
+if /I "%~1"=="q4_allbits" (
+  set "BDIR=build-q4-allbits"
+  set "OUT_EXE=..\bin\wizza-engine-allbits.exe"
+  if "%CUDA_ARCHS%"=="" set "CUDA_ARCHS=75-real;86-real;89-real;120-real;120-virtual"
+)
+if /I "%~1"=="flash_allbits" (
+  set "BDIR=build-flash-allbits"
+  set "OUT_EXE=..\bin\wizza-flashnext-allbits.exe"
+  if "%CUDA_ARCHS%"=="" set "CUDA_ARCHS=75-real;86-real;89-real;120-real;120-virtual"
+)
 if /I "%~1"=="flash_maxwell" (
   set "BDIR=build-flashnext-maxwell"
   set "OUT_EXE=..\bin\flashnext-maxwell\wizza-flashnext.exe"

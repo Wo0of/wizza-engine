@@ -1,3 +1,4 @@
+#include "wizza/mixed_gu.hpp"
 #include "wizza_edit.hpp"
 #include "wizza_budget.hpp"
 #include "wizza/core/logit_bias.hpp"
@@ -89,6 +90,9 @@
 #include "wizza/platform/home_cpus.hpp"
 #include "wizza/platform/aux_cpus.hpp"
 #include "wizza/kernels/cpu/expert_layout.hpp"
+#ifdef WIZZA_RTX_TUNE
+namespace wizza::kernels { void tune_rtx_experts(); }
+#endif
 #include "wizza/kernels/cpu/hadamard.hpp"
 #include "wizza/kernels/ngram.hpp"
 #include "wizza/kernels/iq_kernels.hpp"
@@ -3829,6 +3833,12 @@ int main(int argc, char** argv) {
             std::printf("%s\n", wizza::core::kGeometryName);
             return 0;
         }
+        if (std::strcmp(argv[i], "--wizza-pack-features") == 0) {
+            std::puts(wizza::core::kCompiledGeometry.n_embd == 2048
+                      ? "ple-q4_1 projection-views-v1 projection-views-v2 ple-native-v2 split-gu-v1"
+                      : "ple-q4_1 projection-views-v1 ple-native-v2 split-gu-v1");
+            return 0;
+        }
         // `wizza --expert-support GU,D,N_EMBD,N_FF` (#6059): whether this BUILD has GPU expert kernels for experts of these ggml types
         // (gate/up, down) and sizes - "supported" (exit 0) or "unsupported" (exit 3); a malformed value exits 2.  Answered here, before any
         // GPU is touched (prime_hw_queues below asks the runtime for its devices): it says what the engine was compiled for, not whether a
@@ -3838,9 +3848,9 @@ int main(int argc, char** argv) {
             std::string e;
             const auto type_ok = [](int64_t t) { return t >= 0 && t <= 255; };
             const auto size_ok = [](int64_t n) { return n > 0 && n <= (int64_t(1) << 20); };
-            if (i + 1 >= argc || !parse_i64_list(argv[i + 1], v, e) || v.size() != 4 || !type_ok(v[0]) || !type_ok(v[1]) ||
+            if (i + 1 >= argc || !parse_i64_list(argv[i + 1], v, e) || v.size() != 4 || (!type_ok(v[0]) && !(v[0] >= 256 && v[0] < 4352 && wizza::split_gu((int)v[0]))) || !type_ok(v[1]) ||
                 !size_ok(v[2]) || !size_ok(v[3])) {
-                std::fprintf(stderr, "--expert-support wants GU,D,N_EMBD,N_FF: two ggml type ids (0-255) and two sizes (1-1048576)\n");
+                std::fprintf(stderr, "--expert-support wants GU,D,N_EMBD,N_FF: gate/up format and down type (0-255) and two sizes (1-1048576)\n");
                 return 2;
             }
             const bool ok = wizza::kernels::native_expert_supported((int) v[0], (int) v[1], v[2], v[3]);
@@ -5646,6 +5656,11 @@ int main(int argc, char** argv) {
     // is set before the first slot estimate and the adaptive tier is off (it swaps GGUF blobs in and out of slots).
     // The residency, the loans and the prompt chunk are checked where they are known (those refuse the start).
     const bool nib_asked = nib::config().on || nib::config().error.rfind("WIZZA_EXPERT_NIBBLE=", 0) == 0;
+#ifdef WIZZA_RTX_TUNE
+    if (native_pack && !multi_gpu && !nib_asked && !g_deterministic &&
+        !wizza::kernels::cpu::hadamard_spec().any())
+        wizza::kernels::tune_rtx_experts();
+#endif
     const int64_t nib_chunk_asked = o.prefill_chunk;   // an explicit --prefill N must stay N (the chunking is in the bits)
     if (nib_asked) {
         std::string why = nibble_refusal(o);

@@ -41,6 +41,28 @@ class Planner(unittest.TestCase):
         return tune.auto_tune_config(self.cfg, self.root, self.profile, hw,
                                      hc_vram_need_gib=27, hc_ram_need_gib=35)
 
+    def test_conversion_name_and_qwen4_expert_layout(self):
+        for i, (name, gate, up) in enumerate([("Conversion Input", 12, 13), ("Custom model", 12, 12)]):
+            file = self.root / f"test-{i}.gguf"
+            file.touch()
+            meta = {"general.name": name, "general.base_model.0.name": "Qwen4 35B A3B",
+                    "general.architecture": "qwen4exp", "qwen4exp.block_count": 40}
+            tensors = [("blk.2.ffn_gate_exps.weight", gate, 100), ("blk.2.ffn_up_exps.weight", up, 100)]
+            with patch.object(tune, "_scan_shard_tensors", return_value=(meta, len(tensors), tensors)):
+                spec = tune.inspect_gguf_spec(file)
+            self.assertEqual(spec.name, "Qwen4 35B A3B" if i == 0 else name)
+            self.assertEqual(spec.mixed_expert_gate_up, gate != up)
+
+    def test_measure_ple_once(self):
+        main, sidecar = self.root / "model.gguf", self.root / "table.ple"
+        main.touch()
+        sidecar.touch()
+        with patch.object(Path, "stat", autospec=True, side_effect=lambda p, **kw:
+                          os.stat_result((0o100644, 1 if p == main else 2, 1, 1, 0, 0, 2**30, 0, 0, 0))):
+            for ple, expected in [(main, 1), (sidecar, 2)]:
+                args = ["--native", str(main), "--ple-gguf", str(ple)]
+                self.assertEqual(tune._measure_hypercore_sizes(args, self.root)[1], expected)
+
     def test_flashnext_measured_and_fallback(self):
         self.profile = ROOT / 'config/wizza-qwen38-flashnext.json'
         self.cfg = json.loads(self.profile.read_text('utf-8-sig'))

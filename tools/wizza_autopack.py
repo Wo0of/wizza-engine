@@ -1,5 +1,5 @@
 """
-WIZZA ENGINE v2.5.6 — ZERO-CONFIG PURE WIZZA AUTO-PACKER
+WIZZA ENGINE v2.5.7 — ZERO-CONFIG PURE WIZZA AUTO-PACKER
 ======================================================
 100% self-contained Wizza pack builder for Qwen4-35B-A3B (40L) & Qwen3.8-Flash-Next (48L)
 and any `qwen4exp` GGUF quantization (single-shard or multi-shard, split mid-layer, Hadamard APR).
@@ -27,6 +27,7 @@ import sys
 import time
 import tempfile
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable
 
@@ -117,6 +118,29 @@ FLOAT_TYPES = {"F32", "F16", "BF16"}
 PACK_ALIGN = 64
 NVFP4_TAIL_BYTES = 16
 SHARD_RE = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
+# Pack-internal IDs only. Keep in sync with native-v2/engine/include/wizza/mixed_gu.hpp.
+# One ID per ordered pair leaves the existing shard and offset grammar unchanged.
+MIXED_GU = {pair: 200 + i for i, pair in enumerate((
+    (12, 13), (13, 12), (13, 14), (14, 13), (8, 14), (14, 8), (19, 29),
+    (29, 19), (17, 21), (21, 17), (17, 22), (22, 17), (16, 17), (17, 16),
+))}
+
+
+# Unscaled roles with both CPU vec_dot and CUDA row_dot implementations.
+SPLIT_ROLES = frozenset((2,3,6,7,8,10,11,12,13,14,16,17,18,19,20,21,22,23,29,39,41,42))
+
+
+def gu_format(gate: int, up: int) -> int:
+    if gate == up:
+        return gate if gate in GGML_TYPES else -1
+    # A format ID is internal to native_experts.txt. Never use it as a GGUF type.
+    if (gate, up) in MIXED_GU:
+        return MIXED_GU[gate, up]
+    if gate in SPLIT_ROLES and up in SPLIT_ROLES:
+        return 256 + gate * 64 + up
+    return -1
+
+
 EXPERT_TENSOR_RE = re.compile(r"^blk\.(\d+)\.ffn_(gate|up|down)_exps\.weight$")
 BLK_PREFIX_RE = re.compile(r"^blk\.\d+\.")
 
@@ -702,10 +726,24 @@ def pack_is_valid(pack_dir: Path, primary_gguf: Path) -> tuple[bool, str]:
             cur = compute_source_fingerprint(primary_gguf)
             if meta.get("source_shards") != cur:
                 return False, "source GGUF changed since pack was built"
-            if meta.get("projection_bytes") and meta.get("projection_version") != 2:
+            if "projection_views" in meta and (meta["projection_views"] != 1 or meta.get("projection_bytes")
+                    or meta.get("arch") != "qwen4exp" or meta.get("n_layers") != 40):
+                return False, "invalid projection view metadata"
+            if meta.get("projection_bytes") and meta.get("projection_version") not in (2, 3):
                 return False, "projection layout changed"
-            if meta.get("projection_bytes") and (pack_dir / "native_projections.bin").stat().st_size != meta["projection_bytes"]:
-                return False, "native projection size mismatch"
+            if meta.get("projection_bytes"):
+                sidecar = pack_dir / "native_projections.bin"
+                if not sidecar.is_file():
+                    return False, "missing native_projections.bin"
+                if sidecar.stat().st_size != meta["projection_bytes"]:
+                    return False, "native projection size mismatch"
+            if "projection_index" in meta:
+                try:
+                    matches = meta.get("projection_views") and meta["projection_index"] == _direct_layout(primary_gguf)
+                except (ValueError, OSError, struct.error):
+                    matches = False
+                if not matches:
+                    return False, "direct projection layout mismatch"
             if meta.get("arch") == "qwen4exp" and meta.get("n_layers") == 40 and b".attn_qkv_gate.weight" in (pack_dir / "index.txt").read_bytes():
                 return False, "fused projections need splitting"
             if meta.get("arch") == "qwen4exp" and meta.get("n_layers") == 41:
@@ -887,6 +925,11 @@ class AutoPackResult:
     reason: str
 
 
+# The two final mixer weights are outside blk.* but served by the same
+# native Q8 loader as the trunk. Keep this in sync with projection_views().
+OUTPUT_MIXER = frozenset({"output_hc_down.weight", "output_hc_up.weight"})
+
+
 def _split_qwen4_projections(where):
     """Expose contiguous row ranges, retaining the source quant and absolute byte layout."""
     layout = {
@@ -916,6 +959,55 @@ def _split_qwen4_projections(where):
         if offset != src.offset + src.nbytes:
             raise ValueError(f"Invalid row alignment for {name}")
     return changed
+
+
+@lru_cache(maxsize=64)
+def _header(path, size, mtime):
+    return WizzaGgufFile(path, load_arrays=set())
+
+
+def cached_header(path):
+    st = path.stat()
+    return _header(path.resolve(), st.st_size, st.st_mtime_ns)
+
+
+def _projection_layout(where):
+    """Describe the CUDA view directory without duplicating or requantizing weights."""
+    rows = []
+    for name in sorted(where):
+        g, t = where[name]
+        if len(t.dims) != 2 or not (name.startswith("blk.") or name in OUTPUT_MIXER):
+            continue
+        if EXPERT_TENSOR_RE.match(name):
+            continue
+        absolute = g.data_start + t.offset
+        if t.nbytes <= 0 or absolute + t.nbytes > g.file_size:
+            raise ValueError(f"Invalid projection range for {name}")
+        rows.append((name, t.type_id, t.dims, absolute, t.nbytes))
+    if not rows:
+        raise ValueError("Empty direct projection directory")
+    end = 0
+    for name, _, _, offset, size in sorted(rows, key=lambda r: r[3]):
+        if offset < end:
+            raise ValueError(f"Overlapping projection {name}")
+        end = offset + size
+    return {"count": len(rows), "bytes": sum(r[4] for r in rows),
+            "output_mixer": [r[0] for r in rows if r[0] in OUTPUT_MIXER],
+            "layout_sha256": hashlib.sha256(json.dumps(rows, separators=(",", ":")).encode()).hexdigest()}
+
+
+def _direct_layout(primary):
+    g = cached_header(primary)
+    where = {t.name: (g, t) for t in g.tensors}
+    if len(where) != len(g.tensors):
+        raise ValueError("Duplicate GGUF tensor")
+    blocks = g.metadata.get("qwen4exp.block_count")
+    if blocks == 41 and g.metadata.get("qwen4exp.nextn_predict_layers") == 1 and "blk.40.nextn.eh_proj.weight" in where:
+        where = {k: v for k, v in where.items() if not k.startswith("blk.40.")}
+    elif blocks != 40:
+        raise ValueError("Invalid direct projection trunk")
+    _split_qwen4_projections(where)
+    return _projection_layout(where)
 
 
 def _native_projections(views, path, audit, meta, layers):
@@ -968,6 +1060,8 @@ def build_wizza_pack(
     force: bool = False,
     log: Callable[[str], None] | None = None,
     index_mode: str | None = None,
+    direct_views: bool = False,
+    allow_projection_copy: bool = True,
 ) -> AutoPackResult:
     """
     Build (or verify reuse of) a 100% pure Wizza HyperCore `pack/` directory for ANY `qwen4exp` GGUF.
@@ -986,6 +1080,8 @@ def build_wizza_pack(
     audit = index_mode is not None
     if not force and not audit:
         ok, why = pack_is_valid(out, primary)
+        if why == "direct projection layout mismatch":
+            raise ValueError("Direct projection layout mismatch. Verify the GGUF before rebuilding.")
         if ok:
             return AutoPackResult(
                 pack_dir=out,
@@ -1059,7 +1155,19 @@ def build_wizza_pack(
     split = False
     if has_nextn or meta0.get("qwen4exp.block_count") == 40:
         split = _split_qwen4_projections(where)
-    needs_projections = has_nextn or split
+    # For a capable runtime, keep only the dense conversions and indexes.
+    # Older builds still need the same contiguous projection GGUF as before.
+    previous = {}
+    if audit and (out / "wizza_pack_meta.json").is_file():
+        previous = json.loads((out / "wizza_pack_meta.json").read_bytes())
+        direct_views = direct_views or previous.get("projection_views") == 1
+    use_views = direct_views and (has_nextn or split) and all(
+        g.path == primary for name, (g, _) in where.items() if name.startswith("blk.") or name in OUTPUT_MIXER)
+    needs_projections = (has_nextn or split) and not use_views
+    if audit and direct_views and not use_views:
+        raise ValueError("Unsupported direct projection layout for index recovery")
+    if needs_projections and not audit and not allow_projection_copy:
+        raise ValueError("Unsupported direct projection layout. Refusing to duplicate GGUF weights.")
     experts_by_layer: dict[int, dict[str, tuple[WizzaGgufFile, GgufTensor]]] = {}
     for name, (g, t) in where.items():
         m = EXPERT_TENSOR_RE.match(name)
@@ -1197,9 +1305,12 @@ def build_wizza_pack(
         if (n_expert <= 0 or len(t_g.dims) != 3 or t_g.dims != t_u.dims or
                 t_d.dims != (t_g.dims[1], t_g.dims[0], n_expert)):
             raise ValueError(f"Layer {l}: expert gate, up and down shapes disagree")
-        if t_g.type_id != t_u.type_id:
-            raise ValueError(f"Layer {l}: gate ({t_g.type_name}) and up ({t_u.type_name}) expert types differ")
-        gu_type = t_g.type_id
+        for proj in (t_g, t_u, t_d):
+            if proj.dims[0] % GGML_TYPES[proj.type_id][1]:
+                raise ValueError(f"Unsupported block alignment in {proj.name}")
+        gu_type = gu_format(t_g.type_id, t_u.type_id)
+        if gu_type < 0 or (t_g.type_id != t_u.type_id and (n_layers not in (40, 48) or t_d.type_id == 40 or had_text is not None)):
+            raise ValueError(f"Layer {l}: unsupported gate ({t_g.type_name}) and up ({t_u.type_name})")
         d_type = t_d.type_id
         gate_bytes = t_g.nbytes // n_expert
         up_bytes = t_u.nbytes // n_expert
@@ -1240,7 +1351,7 @@ def build_wizza_pack(
     meta_payload = {
         "schema": 2,
         "tool": "tools/wizza_autopack.py",
-        "wizza_version": "2.5.6",
+        "wizza_version": "2.5.7",
         "arch": arch,
         "n_layers": n_layers,
         "n_expert": n_expert,
@@ -1249,12 +1360,27 @@ def build_wizza_pack(
         "n_converted": len(conversions),
         "source_shards": signature,
     }
+    if use_views:
+        meta_payload["projection_views"] = 1
+        layout = meta_payload["projection_index"] = _projection_layout(where)
+        if "projection_index" in previous and previous["projection_index"] != layout:
+            raise ValueError("Direct projection layout mismatch. Verify the GGUF before rebuilding.")
+        emit(f"[wizza-pack] Direct GGUF: {layout['count']} projection views, "
+             f"{len(layout['output_mixer'])} output mixer weights, no sidecar")
     if needs_projections:
         # The CUDA loader enumerates every eligible matrix in its dense input, including
         # any NextN tail. Supply only trunk matrices. Experts stay in the source GGUF.
-        views = [where[n] for n in non_expert_names if n.startswith("blk.") and len(where[n][1].dims) == 2]
-        meta_payload["projection_version"] = 2
         path = out / ("native_projections.bin" if audit else "native_projections.bin.tmp")
+        # A v2 cache may be audited even after loss of its manifest. Only
+        # accept the old directory when the entire file verifies byte for byte.
+        mixer = {n for n in OUTPUT_MIXER if n in where and where[n][1].type_name == "Q8_0"}
+        if audit and mixer:
+            cached = WizzaGgufFile(path, load_arrays=set())
+            if not any(t.name in OUTPUT_MIXER for t in cached.tensors):
+                mixer.clear()
+        views = [where[n] for n in non_expert_names
+                 if (n.startswith("blk.") or n in mixer) and len(where[n][1].dims) == 2]
+        meta_payload["projection_version"] = 3 if mixer else 2
         meta_payload["projection_bytes"] = _native_projections(views, path, audit, meta0, n_layers)
     if audit:
         if (out / "dense.bin").stat().st_size != cur_off:
@@ -1374,6 +1500,8 @@ def ensure_wizza_pack(
     primary_gguf: Path,
     pack_dir: Path | None = None,
     *,
+    direct_views: bool = False,
+    allow_projection_copy: bool = True,
     force: bool = False,
     log: Callable[[str], None] | None = None,
 ) -> AutoPackResult:
@@ -1383,17 +1511,34 @@ def ensure_wizza_pack(
     if not force and (target / "wizza_pack_meta.json").is_file():
         ok, reason = pack_is_valid(target, p)
         if ok:
+            if direct_views:
+                meta = json.loads((target / "wizza_pack_meta.json").read_bytes())
+                if meta.get("projection_views") == 1 and "projection_index" not in meta:
+                    return build_wizza_pack(p, target, index_mode="upgrade", log=log,
+                                            direct_views=True, allow_projection_copy=False)
             return AutoPackResult(target, p, False, 0, 0, (target / "dense.bin").stat().st_size, 0, 0, 0, reason)
+        if reason == "direct projection layout mismatch":
+            raise ValueError("Direct projection layout mismatch. Verify the GGUF before rebuilding.")
+        if direct_views and reason in {"missing native_projections.bin", "native projection size mismatch"}:
+            # Audit every dense byte, tokenizer and both indexes before changing the manifest.
+            # Leave any partial sidecar alone. A failed audit must not overwrite user weights.
+            meta = json.loads((target / "wizza_pack_meta.json").read_bytes())
+            if (meta.get("schema") in (1, 2) and meta.get("arch") == "qwen4exp"
+                    and meta.get("n_layers") == 40 and meta.get("source_shards") == compute_source_fingerprint(p)):
+                return build_wizza_pack(p, target, index_mode="upgrade", log=log,
+                                        direct_views=True, allow_projection_copy=False)
         if reason in {"missing index.txt", "missing native_experts.txt", "native index digest mismatch"}:
             # Only reuse a matching source. Never fall back to overwriting weights on audit failure.
             meta = json.loads((target / "wizza_pack_meta.json").read_text("utf-8"))
             if meta.get("schema") == 2 and meta.get("source_shards") == compute_source_fingerprint(p):
-                return build_wizza_pack(p, target, index_mode="repair", log=log)
-    return build_wizza_pack(p, target, compat_bf16=True, force=force, log=log)
+                return build_wizza_pack(p, target, index_mode="repair", log=log,
+                                        direct_views=direct_views, allow_projection_copy=allow_projection_copy)
+    return build_wizza_pack(p, target, compat_bf16=True, force=force, log=log, direct_views=direct_views,
+                            allow_projection_copy=allow_projection_copy)
 
 
 def _cli_main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Wizza Engine v2.5.6 — Pure Zero-Config Auto-Packer for qwen4exp GGUFs")
+    ap = argparse.ArgumentParser(description="Wizza Engine v2.5.7 — Pure Zero-Config Auto-Packer for qwen4exp GGUFs")
     ap.add_argument("--gguf", required=True, help="Path to primary .gguf (or shard 00001-of-NNNNN)")
     ap.add_argument("--out", default="", help="Output pack directory (default: <gguf-dir>/pack)")
     actions = ap.add_mutually_exclusive_group()
@@ -1403,6 +1548,8 @@ def _cli_main(argv: list[str] | None = None) -> int:
     actions.add_argument("--repair-index", dest="index_mode", action="store_const", const="repair",
                          help="Regenerate native indexes after checking existing dense bytes and tokenizer")
     actions.add_argument("--upgrade-index", dest="index_mode", action="store_const", const="upgrade", help="Audit and add index checksums without rewriting weights")
+    ap.add_argument("--direct-views", action="store_true",
+                    help="Use a 40+1 GGUF trunk in place (requires projection-views-v1 in the runtime)")
     ap.add_argument("--no-compat-bf16", action="store_true", help="Refuse quantized->BF16 dense conversions")
     ns = ap.parse_args(argv)
 
@@ -1414,6 +1561,7 @@ def _cli_main(argv: list[str] | None = None) -> int:
         compat_bf16=(not ns.no_compat_bf16),
         force=ns.force,
         index_mode=ns.index_mode,
+        direct_views=ns.direct_views,
         log=lambda m: print(m, flush=True),
     )
     if not res.rebuilt and not ns.index_mode:

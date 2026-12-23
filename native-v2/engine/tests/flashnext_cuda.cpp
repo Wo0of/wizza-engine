@@ -1,4 +1,4 @@
-// Flash Next (2560 x 640) expert coverage. Run with a CUDA build of Wizza.
+// All homogeneous expert pairs for the compiled geometry. Run with a CUDA build of Wizza.
 #include "wizza/kernels/iq_kernels.hpp"
 #include "wizza/kernels/cpu/native_expert.hpp"
 #include "wizza/quant/dequant.hpp"
@@ -25,7 +25,7 @@ template<class T> struct Dev {
 void require(bool ok, const char* msg) { if (!ok) throw std::runtime_error(msg); }
 int main() try {
     setvbuf(stdout,nullptr,_IONBF,0);
-    constexpr int n=2560, m=640, rows=16;
+    constexpr int n=int(wizza::core::kCompiledGeometry.n_embd), m=int(wizza::core::kCompiledGeometry.n_ff), rows=16;
     std::vector<std::pair<int,int>> pairs;
     for (int g=0;g<=149;++g) for(int d=0;d<=149;++d) {
         if(!native_expert_supported(g,d,n,m)) continue;
@@ -37,8 +37,8 @@ int main() try {
         pairs.emplace_back(g,d);
     }
     printf("%d CPU/CUDA layout pairs\n",int(pairs.size()));
-    require(pairs.size() >= 464,"build is missing expert layouts");
-    require(!native_expert_supported(21,12,n,m),"partial Q4_K block");
+    require(pairs.size() >= (m == 512 ? 841 : 464),"build is missing expert layouts");
+    require(native_expert_supported(21,12,n,m)==(m%256==0),"Q4_K block alignment");
     std::mt19937 r(42);
     // Integer Q8_1 activations with an exact unit scale, independent CPU references.
     std::vector<float> x(n);

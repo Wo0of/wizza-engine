@@ -85,9 +85,21 @@ def runtime(root, hw):
     return root / "bin" / name
 
 
+def select_target(root, primary, hw, layout=None):
+    exe = runtime(root, hw)
+    try:
+        return exe, inspect_target(root, primary, exe=exe, layout=layout)
+    except gguf.Unsupported:
+        alt = exe.with_name('wizza-flashnext-allbits' + exe.suffix)
+        if (hw is not None and not gguf.rtx_visible(hw)) or not alt.is_file():
+            raise
+        return alt, inspect_target(root, primary, exe=alt, layout=layout)
+
+
 def inspect_target(root, primary, *, exe=None, layout=None):
     """Validate geometry, actual mixed expert types and the PLE shard before packing."""
-    parts = [gguf.header(p) for p in gguf.pack.resolve_shards(primary)]
+    paths = gguf.pack.resolve_shards(primary)
+    parts = [gguf.header(p) for p in paths]
     meta = parts[0].metadata
     if (meta.get("general.architecture") != "qwen4exp" or
             any(meta.get("qwen4exp." + k) != v for k, v in (
@@ -100,14 +112,16 @@ def inspect_target(root, primary, *, exe=None, layout=None):
         gate, up, down = (tensors.get(f"blk.{layer}.ffn_{kind}_exps.weight")
                           for kind in ("gate", "up", "down"))
         if (not gate or not up or not down or gate.dims != (2560, 640, 512)
-                or up.dims != gate.dims or down.dims != (640, 2560, 512)
-                or gate.type_id != up.type_id):
+                or up.dims != gate.dims or down.dims != (640, 2560, 512)):
             raise gguf.Unsupported(f"Unsupported Flash Next expert layout at layer {layer}")
-        for proj, width in ((gate, 2560), (down, 640)):
+        for proj, width in ((gate, 2560), (up, 2560), (down, 640)):
             fmt = gguf.pack.GGML_TYPES.get(proj.type_id)
             if not fmt or width % fmt[1]:
                 raise gguf.Unsupported(f"Invalid {proj.type_name} block alignment for {proj.name} (width {width})")
-        pairs.add((gate.type_id, down.type_id, 2560, 640))
+        gu = gguf.pack.gu_format(gate.type_id, up.type_id)
+        if gu < 0:
+            raise gguf.Unsupported(f"Unsupported Flash Next gate/up at layer {layer}")
+        pairs.add((gu, down.type_id, 2560, 640))
     exe = exe or runtime(root, None)
     if not exe.is_file():
         raise gguf.Unsupported("Missing Flash Next native runtime")
@@ -118,7 +132,10 @@ def inspect_target(root, primary, *, exe=None, layout=None):
     if len(hits) != 1:
         raise gguf.Unsupported("Expected one Flash Next PLE table in the target shards")
     g, t = hits[0]
-    if (t.dims != (160, 320001536) or t.type_name not in gguf.DIRECT
+    width = 90 if t.type_name == 'I8' and g.metadata.get('wizza.ple.format') == 'nvfp4x16' else 160
+    features = gguf.pack_features(exe) if t.type_name not in gguf.DIRECT else frozenset()
+    if (t.dims != (width, 320001536)
+            or not gguf.can_map_ple(g, t, features, paths)
             or g.data_start + t.offset + t.nbytes > g.file_size):
         raise gguf.Unsupported(f"Unsupported or incomplete Flash Next PLE: {t.type_name} {t.dims}")
     if layout is not None:

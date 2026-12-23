@@ -1,3 +1,4 @@
+#include "wizza/mixed_gu.hpp"
 // Native (GGUF-form) experts: ggml activation quantizers and format-specific CPU row kernels.
 // Default keeps the existing dispatch. WindowInvariant preserves that dispatch's single-token arithmetic
 // while retaining shared weight decoding where the grouped kernel gives the same result.
@@ -369,6 +370,18 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
     // The trellis types (Gyro, ggml types 144-146) are not in a ggml built from upstream (and an upstream ggml indexes its
     // type table by the id, so asking it about 144 reads past the table): their geometry and activation format (Q8_0)
     // are known here, and their rows run on tq_cpu.hpp.
+    if (mixed_gu(gu_type)) {
+        NativeFmt up;
+        if (!((n_embd == 2048 && n_ff == 512) || (n_embd == 2560 && n_ff == 640)) || d_type == 40 ||
+            !native_fmt(gu_role(gu_type, false), d_type, n_embd, n_ff, f, err) ||
+            !native_fmt(gu_role(gu_type, true), d_type, n_embd, n_ff, up, err)) return false;
+        f.gu_type = gu_type;
+        f.down_off = f.up_off + up.up_off;
+        f.bytes = f.down_off + f.d_row * n_embd;
+        if (up.gu_act != f.gu_act) f.act_bytes += up.act_bytes;
+        if (f.act_bytes > kNativeActBytes) { err = "mixed activation buffer too small"; return false; }
+        return true;
+    }
     const bool tq_g = tq_supported(gu_type), tq_d = tq_supported(d_type);
     const Tr tg = tq_g ? Tr{} : traits(gu_type);
     const Tr td = tq_d ? Tr{} : traits(d_type);
@@ -523,6 +536,11 @@ void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
         x = tmp.data();
     }
     if (act_dump().on) act_dump_record(f.layer, 0, x, f.n_embd);
+    if (mixed_gu(f.gu_type)) {
+        const int ua = traits(gu_role(f.gu_type, true)).vec_dot_type;
+        if (ua != f.gu_act)
+            traits(ua).from_float(x, (uint8_t*)dst + row_size_of(f.gu_act, f.n_embd), f.n_embd);
+    }
     if (q8k_avx2(f.gu_act)) { q8k_quant_avx2(x, dst, f.n_embd); return; }
     if (q8k_avx1(f.gu_act)) { q8k_quant_avx1(x, dst, f.n_embd); return; }
     traits(f.gu_act).from_float(x, dst, f.n_embd);
@@ -563,6 +581,18 @@ int native_gu_mt_min(int gu_type) {
 template <NativeArithmetic Arithmetic>
 void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1) {
+    if (mixed_gu(f.gu_type)) {
+        const Tr dg = traits(gu_role(f.gu_type, false)), du = traits(gu_role(f.gu_type, true));
+        const size_t ax = du.vec_dot_type == dg.vec_dot_type ? 0 : row_size_of(f.gu_act, f.n_embd);
+        const size_t stride = row_size_of(gu_role(f.gu_type, true), f.n_embd);
+        for (int r = r0; r < r1; ++r) for (int t = 0; t < nt; ++t) {
+            float g = 0, u = 0;
+            dg.dot((int)f.n_embd, &g, blob + r*f.gu_row, act[t]);
+            du.dot((int)f.n_embd, &u, blob + f.up_off + r*stride, (const uint8_t*)act[t]+ax);
+            ff[t][r] = (g / (1.f + std::exp(-g))) * u;
+        }
+        return;
+    }
     // the multi-token kernels decode the weights once for all tokens: 2.0-2.4x ggml-cpu at three tokens, no faster
     // at one (all are bound by the codebook lookups, ~5 GB/s per core), measured by native_expert_parity.  AVX-512
     // first, then the AVX-2 one (Zen 2/3, Intel 12th-14th gen).  WIZZA_NO_IQ512 drops an AVX-512 CPU to the

@@ -1,5 +1,5 @@
 """
-WIZZA ENGINE v2.5.6 — UNIFIED MODEL AUTO-ROUTER & ZERO-CONFIG AUTO-PACKER
+WIZZA ENGINE v2.5.7 — UNIFIED MODEL AUTO-ROUTER & ZERO-CONFIG AUTO-PACKER
 =======================================================================
 Drop ANY `.gguf` model into `models/` (or pass any external path via
 `WIZZA.cmd run <path>` / `WIZZA.cmd <path>` / `wizza_server.py --model <path>`).
@@ -49,6 +49,7 @@ class GgufInfo:
     shard_count: int = 1
     total_gib: float = 0.0
     is_ple_only: bool = False
+    mixed_expert_gate_up: bool = False
 
 
 @dataclass
@@ -87,6 +88,7 @@ def inspect_gguf(path: Path) -> GgufInfo:
         shard_count=sp.shard_count,
         total_gib=round(sp.total_gib, 2),
         is_ple_only=sp.is_ple_only,
+        mixed_expert_gate_up=sp.mixed_expert_gate_up,
     )
 
 
@@ -144,6 +146,11 @@ def _find_aux_assets(folder: Path, primary_gguf: Path, arch: str, wizza_root: Pa
     pack_cands = [folder / "pack", primary_gguf.parent / "pack"]
     if wizza_root is not None:
         pack_cands.append(_default_pack_dir(wizza_root, folder, primary_gguf))
+        # A bare path to a quant subfolder must reuse its parent pack too.
+        parent_pack = primary_gguf.parent.parent / "pack"
+        if (primary_gguf.is_relative_to(wizza_root / "models")
+                and (parent_pack / "wizza_pack_meta.json").is_file()):
+            pack_cands.append(parent_pack)
     seen_c: set[Path] = set()
     for cand in pack_cands:
         rc = cand.resolve()
@@ -253,13 +260,26 @@ def describe_model(wizza_root: Path, gp: Path, root_dir: Path, info: GgufInfo) -
     aux = _find_aux_assets(root_dir, gp, info.arch, wizza_root=wizza_root,
                            qwen4=info.arch == "qwen4exp" and info.block_count == 40)
     is_hypercore = (info.arch == "qwen4exp") and (info.block_count in (40, 48))
+    if info.mixed_expert_gate_up:
+        try:
+            if is_hypercore and info.block_count == 48:
+                flash.select_target(wizza_root, gp, None)
+            elif is_hypercore and q4.expert_runtime(wizza_root, gp)[1]:
+                alt = wizza_root / "bin" / ("wizza-engine-allbits.exe" if os.name == "nt" else "wizza-engine-allbits")
+                is_hypercore = alt.is_file() and not q4.expert_support(wizza_root, gp, exe=alt)
+        except (OSError, ValueError, RuntimeError):
+            # An incomplete shard or an unavailable binary must not hide the whole library.
+            is_hypercore = False
+        if not is_hypercore:
+            aux["dflash2_path"] = aux["mtp_path"] = None
     backend = "hypercore" if is_hypercore else "universal"
 
     tot_gib = info.total_gib
-    if aux["ple_path"] is not None and aux["ple_path"].parent == gp.parent:
-        # Already counted if split shard 2, otherwise add `.ple`
-        if not _SHARD_RE.search(aux["ple_path"].name):
-            tot_gib = round(tot_gib + aux["ple_path"].stat().st_size / (1024**3), 2)
+    ple = aux["ple_path"]
+    # GGUF size already includes an embedded PLE and all shards. Add only a separate table.
+    if (ple is not None and ple.parent == gp.parent and not _SHARD_RE.search(ple.name)
+            and not ple.samefile(gp)):
+        tot_gib = round(tot_gib + ple.stat().st_size / (1024**3), 2)
 
     feats: list[str] = []
     if is_hypercore:
@@ -279,6 +299,8 @@ def describe_model(wizza_root: Path, gp: Path, root_dir: Path, info: GgufInfo) -
             feats.append("MTP")
     else:
         feats.append("Universal GGUF")
+        if info.mixed_expert_gate_up:
+            feats.append("Mixed gate/up")
         if info.expert_count > 0:
             feats.append(f"MoE-{info.expert_count}E")
         elif info.arch == "muse-glimmer":
@@ -389,6 +411,28 @@ def _muse_primary(root: Path, hw: HardwareProfile) -> Path:
     free = max((g.vram_free_gib for g in hw.gpus), default=0)
     fits = [item for item in candidates if item[0] <= free]
     return min(fits or candidates, key=lambda x: (-x[0] if fits else x[0], str(x[1])))[1]
+
+
+def verified_allbits(root, source, is_flash):
+    """An optional sibling may only replace a working direct route after format checks."""
+    stem = "wizza-flashnext-allbits" if is_flash else "wizza-engine-allbits"
+    side = root / "bin" / (stem + (".exe" if os.name == "nt" else ""))
+    if not side.is_file():
+        return None
+    try:
+        if is_flash:
+            flash.inspect_target(root, source, exe=side)
+        else:
+            caps = q4.pack_features(side)
+            view = q4.view_capability(source)
+            ple = q4.locate_ple(source, strict=True)
+            if (not view or view not in caps or not ple or
+                    not q4.can_map_ple(*q4._table(ple), caps, q4.pack.resolve_shards(source))
+                    or q4.expert_support(root, source, exe=side)):
+                return None
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return side.relative_to(root).as_posix()
 
 
 def build_auto_config(
@@ -509,16 +553,17 @@ def build_auto_config(
     # 4A. Auto-generate Wizza HyperCore v2.3 config (`bin/wizza-engine` 40L | `bin/wizza-flashnext` 48L)
     # Zero-config Auto-Pack: if ANY `qwen4exp` GGUF lacks a valid `pack/`, build it automatically in ~3-8s!
     pack_note = ""
+    direct_views = False
     if chosen.backend == "hypercore" and chosen.block_count == 40:
-        reason = q4.expert_support(wizza_root, chosen.primary_gguf)
-        if reason:
-            print(f"[wizza] {reason}. Using Universal GGUF with original weights.", flush=True)
+        try:
+            qwen_exe, features, direct_views = q4.direct_runtime(wizza_root, chosen.primary_gguf, hw)
+        except q4.Unsupported as exc:
+            print(f"[wizza] {exc}. Using Universal GGUF with original weights.", flush=True)
             chosen.backend = "universal"
     if chosen.backend == "hypercore" and chosen.block_count == 48:
         try:
-            exe = flash.runtime(wizza_root, hw)
             layout = {}
-            chosen.ple_path = flash.inspect_target(wizza_root, chosen.primary_gguf, exe=exe, layout=layout)
+            exe, chosen.ple_path = flash.select_target(wizza_root, chosen.primary_gguf, hw, layout)
             flash_cfg = json.loads(flash_template.read_text(encoding="utf-8-sig"))
             flash_cfg["exe"] = exe.relative_to(wizza_root).as_posix()
             flash_cfg["_flash_layout"] = layout
@@ -531,11 +576,19 @@ def build_auto_config(
             print(f"[wizza] {exc}. Using Universal GGUF with original weights.", flush=True)
             chosen.backend = "universal"
     if chosen.backend == "hypercore" and chosen.arch == "qwen4exp" and chosen.block_count in (40, 48):
-        if chosen.pack_dir is None or not pack_is_valid(chosen.pack_dir, chosen.primary_gguf)[0]:
+        # Preserve a valid view pack even when the selected runtime is older.
+        manifest_info = q4._meta(chosen.pack_dir / "wizza_pack_meta.json") if chosen.pack_dir else {}
+        view_pack = bool(manifest_info.get("projection_views"))
+        upgrade_views = auto_pack and direct_views and view_pack and "projection_index" not in manifest_info
+        if view_pack and not direct_views:
+            print("[wizza] Direct projection support missing. Preserving pack, using Universal GGUF.", flush=True)
+            chosen.backend = "universal"
+        elif chosen.pack_dir is None or upgrade_views or not pack_is_valid(chosen.pack_dir, chosen.primary_gguf)[0]:
             target_pack = chosen.pack_dir or _default_pack_dir(wizza_root, chosen.root_dir, chosen.primary_gguf)
             if auto_pack:
                 try:
-                    res = ensure_wizza_pack(chosen.primary_gguf, target_pack, log=lambda m: print(m, flush=True))
+                    options = {"direct_views": direct_views, "allow_projection_copy": False}
+                    res = ensure_wizza_pack(chosen.primary_gguf, target_pack, log=lambda m: print(m, flush=True), **options)
                     chosen.pack_dir = res.pack_dir
                     if res.rebuilt:
                         pack_note = f" [Auto-Packed in {res.elapsed_s:.1f}s]"
@@ -555,20 +608,20 @@ def build_auto_config(
                 flash_cfg.update(model_name="wizza/" + chosen.key,
                                  aliases=[chosen.key, chosen.title, "gpt-4o", "claude-3-7-sonnet-latest"],
                                  log=f"logs/wizza-{chosen.key}.log",
-                                 engine_brand="WIZZA ENGINE v2.5.6 — QWEN3.8 FLASH NEXT")
+                                 engine_brand="WIZZA ENGINE v2.5.7 — QWEN3.8 FLASH NEXT")
+            flash_cfg["_auto_ada"] = True
             return flash_cfg, flash_template, "Flash Next DFlash2 Q4 (verified)" + pack_note
         except q4.Unsupported as exc:
             print(f"[wizza] {exc}. Using Universal GGUF with original weights.", flush=True)
             chosen.backend = "universal"
     if chosen.backend == "hypercore" and chosen.block_count == 40 and chosen.pack_dir:
         try:
-            chosen.ple_path = q4.prepare_ple(chosen.primary_gguf, chosen.pack_dir)
+            chosen.ple_path = q4.prepare_ple(chosen.primary_gguf, chosen.pack_dir, features=features, allow_copy=False)
         except q4.Unsupported as exc:
             print(f"[wizza] {exc}. Using Universal GGUF with original weights.", flush=True)
             chosen.backend = "universal"
     if chosen.backend == "hypercore" and chosen.block_count == 40 and chosen.pack_dir is not None:
-        exe_ext = ".exe" if os.name == "nt" else ""
-        exe_rel = f"bin/wizza-engine{exe_ext}"
+        exe_rel = qwen_exe.relative_to(wizza_root).as_posix()
         ple_io_mode = "direct" if (chosen.total_gib > hw.ram_total_gib * 0.85) else "mmap"
         draft_tap = "block-input"
 
@@ -592,7 +645,7 @@ def build_auto_config(
         ]
         projections = chosen.primary_gguf
         manifest = chosen.pack_dir / "wizza_pack_meta.json"
-        if manifest.is_file() and json.loads(manifest.read_text(encoding="utf-8")).get("projection_bytes"):
+        if not direct_views and manifest.is_file() and json.loads(manifest.read_text(encoding="utf-8")).get("projection_bytes"):
             projections = chosen.pack_dir / "native_projections.bin"
         args.extend(["--native-dense-gguf", _rel_str(projections, wizza_root)])
         if chosen.ple_path is not None:
@@ -691,9 +744,18 @@ def build_auto_config(
             "--conversation-cache-mib", "6144",
             "--conversation-cache-min-free-mib", "8192",
         ])
+        if mode == "focus" and has_df2:
+            # The same exact routing and native DFlash2 settings as the curated IQ4_XS.
+            # Hardware-specific overrides are selected by auto_tune_config at launch.
+            template = preset_map["focus"]
+            if template.is_file():
+                base_env = json.loads(template.read_text(encoding="utf-8-sig")).get("env", {})
+                env = {**base_env, **env}
+            env.update(WIZZA_ROUTE_TAIL_SKIP="0", WIZZA_ROUTE_PRIOR="0",
+                       WIZZA_TOPP_ENERGY="0", WIZZA_TOPP_COALESCE="0")
         tok_dir = chosen.pack_dir / "tokenizer"
         cfg = {
-            "engine_brand": f"WIZZA ENGINE v2.5.6 — HYPERCORE ({chosen.title})",
+            "engine_brand": f"WIZZA ENGINE v2.5.7 — HYPERCORE ({chosen.title})" + (" DFLASH2" if has_df2 else ""),
             "exe": exe_rel,
             "auto_tune": True,
             "lib_dirs": ["bin"],
@@ -704,7 +766,8 @@ def build_auto_config(
             "port": 8090,
             "gpu": 0,
             "backend": "cuda",
-            "arch": chosen.arch,
+            "arch": "qwen4exp_q4_lite",
+            "drafting": "dflash2" if has_df2 else ("mtp" if has_mtp else "none"),
             "max_context": 262144,
             "engine_ready_s": 300,
             "tokenizer": _rel_str(tok_dir if tok_dir.is_dir() else chosen.pack_dir, wizza_root),
@@ -719,6 +782,7 @@ def build_auto_config(
             "args": args,
         }
         pseudo = wizza_root / "config" / f"wizza-auto-{chosen.key}.json"
+        cfg["_auto_ada"] = True
         return cfg, pseudo, f"Auto-Routed '{chosen.title}' (arch={chosen.arch}, {chosen.block_count}L) -> HyperCore v2.3 ({Path(exe_rel).name}){pack_note}"
 
     # 4B. Auto-generate Universal GGUF config (`bin/wizza-gguf.exe`) for ANY other architecture
@@ -813,7 +877,7 @@ def build_auto_config(
     u_args.append("--no-ui")
 
     cfg = {
-        "engine_brand": f"WIZZA ENGINE v2.5.6 — UNIVERSAL ({chosen.title})",
+        "engine_brand": f"WIZZA ENGINE v2.5.7 — UNIVERSAL ({chosen.title})",
         "engine_kind": "llamacpp",
         "family": chosen.arch,
         "drafter_label": drafter_lbl,

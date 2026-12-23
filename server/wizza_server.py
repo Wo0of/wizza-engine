@@ -1,5 +1,5 @@
 """
-WIZZA ENGINE v2.5.6 — STANDALONE HYPERCORE GATEWAY & STUDIO SERVER
+WIZZA ENGINE v2.5.7 — STANDALONE HYPERCORE GATEWAY & STUDIO SERVER
 ================================================================
 100% Pure Wizza Python Server (stdlib + regex + jinja2).
 Zero dependency on external control packages or AppData runtimes.
@@ -461,7 +461,7 @@ def _print_wizza_banner(cfg_path: Path, cfg: dict[str, Any], host: str, port: in
         )
     preset_tag = "MUSE GLIMMER" if is_muse else cfg_path.stem.upper()
     backend = dense_label(cfg).upper() if is_muse else ("GGUF" if is_universal else "HYPERCORE")
-    sub = f"  [ WIZZA ENGINE v2.5.6 // {backend} // NVIDIA CUDA ]"
+    sub = f"  [ WIZZA ENGINE v2.5.7 // {backend} // NVIDIA CUDA ]"
     model = cfg.get("model_name") or cfg.get("family") or "Local model"
     fields = [
         ("Preset", preset_tag),
@@ -1003,7 +1003,13 @@ class _WizzaServerRuntime:
                         from wizza_autopack import ensure_wizza_pack, pack_is_valid
 
                         if not pack_is_valid(_p_abs, _n_abs)[0]:
-                            ensure_wizza_pack(_n_abs, _p_abs, log=lambda m: print(m, flush=True))
+                            # A repaired view pack must not materialize a second GGUF.
+                            from wizza_qwen4 import pack_features, view_capability
+                            binary = WIZZA_ROOT / cfg["exe"]
+                            views = ("--native-dense-gguf" in _args
+                                     and (WIZZA_ROOT / _args[_args.index("--native-dense-gguf") + 1]).resolve() == _n_abs.resolve()
+                                     and view_capability(_n_abs) in pack_features(binary))
+                            ensure_wizza_pack(_n_abs, _p_abs, direct_views=views, allow_projection_copy=not views, log=lambda m: print(m, flush=True))
 
             tok_dir = cfg.get("tokenizer")
             if not tok_dir:
@@ -1765,7 +1771,7 @@ class WizzaHTTPHandler(BaseHTTPRequestHandler):
             disp_host = "127.0.0.1" if rt.host in ("0.0.0.0", "::", "") else rt.host
             self._send_json(200, {
                 "status": "online" if rt.engine.loaded else "loading",
-                "engine": str(rt.cfg.get("engine_brand") or "WIZZA ENGINE v2.5.6 — HYPERCORE"),
+                "engine": str(rt.cfg.get("engine_brand") or "WIZZA ENGINE v2.5.7 — HYPERCORE"),
                 "model": rt.model,
                 "aliases": list(rt.aliases),
                 "max_context": rt.engine.max_context,
@@ -2533,7 +2539,7 @@ def _print_online(rt, cfg, tune_report, disp_host, port, use_color):
 
 def main(argv: list[str] | None = None) -> int:
     use_color = _install_wizza_console()
-    ap = argparse.ArgumentParser(description="Wizza Engine v2.5.6 — Standalone HyperCore Gateway")
+    ap = argparse.ArgumentParser(description="Wizza Engine v2.5.7 — Standalone HyperCore Gateway")
     ap.add_argument("--config", default=str(WIZZA_ROOT / "config" / "wizza-qwen4-hyper.json"))
     ap.add_argument("--model", default=None, help="Auto-route any model name, folder in models/, or .gguf path")
     ap.add_argument("--mode", default="focus", choices=["focus", "hyper", "turbo", "lossless"], help="HyperCore tuning mode when auto-routing qwen4exp")
@@ -2576,6 +2582,11 @@ def main(argv: list[str] | None = None) -> int:
         if not msg.startswith("Muse Dense v2 ·"):
             print(f"[wizza] DENSE     {msg}", flush=True)
 
+    from wizza_decode_tune import record_load_failure, tune as tune_decode
+    untuned = cfg
+    cfg = tune_decode(cfg, raw_cfg, tune_report, WIZZA_ROOT,
+                      lambda msg: print(f"[wizza] {msg}", flush=True))
+    decode_trial = cfg is not untuned
     cfg = prepare_dense(cfg, WIZZA_ROOT, tune_report, dense_progress)
     _print_wizza_banner(cfg_path, cfg, host, port, use_color)
     if route_msg and cfg.get("family") != "muse-glimmer":
@@ -2590,6 +2601,13 @@ def main(argv: list[str] | None = None) -> int:
             break
         except Exception as exc:
             rt.shutdown()
+            if decode_trial:
+                record_load_failure(cfg, tune_report)
+                decode_trial = False
+                cfg = untuned
+                tune_report.warnings.append("RTX decode startup failed. Restored hardware plan.")
+                print(f"[wizza] RTX decode startup failed ({exc}), retrying hardware plan", flush=True)
+                continue
             if cfg.get("native_dense_v2") and cfg is not original:
                 from wizza_dense_cache import select_worker
                 print(f"[wizza] Native Dense v2 failed ({exc}), restarting previous worker", flush=True)

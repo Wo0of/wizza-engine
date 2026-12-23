@@ -157,6 +157,15 @@ class FlashNextTests(unittest.TestCase):
               patch.object(flash.gguf, "_supports", return_value=True) as supports):
             self.assertEqual(flash.inspect_target(self.root, "sample"), "part2")
             self.assertEqual(supports.call_count, 3)
+            tensors[1].type_id = 12
+            ple.type_name = "Q4_1"
+            with patch.object(flash.gguf, "pack_features", return_value=set()):
+                with self.assertRaisesRegex(flash.gguf.Unsupported, "PLE"):
+                    flash.inspect_target(self.root, "sample")
+            with patch.object(flash.gguf, "pack_features", return_value={"ple-q4_1"}):
+                self.assertEqual(flash.inspect_target(self.root, "sample"), "part2")
+                supports.assert_any_call(exe, exe.stat().st_mtime_ns, (256+22*64+12,42,2560,640))
+            ple.type_name = "IQ4_NL"
             supports.return_value = False
             with self.assertRaisesRegex(flash.gguf.Unsupported, "expert pair"):
                 flash.inspect_target(self.root, "sample")

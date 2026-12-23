@@ -23,10 +23,82 @@
 #include <map>
 #include <mutex>
 #include <thread>
+#include <stdexcept>
+#include <iterator>
 #include <vector>
 
 namespace wizza::core {
 namespace {
+// For the AtomicChat 40+1 GGUF, expose row-aligned views over the original
+// mapping. The original directory still goes through all span/overlap checks.
+std::vector<wizza::TensorInfo> projection_views(const wizza::GgufFile& file) {
+    const auto* arch = file.get("general.architecture");
+    const auto* blocks = file.get("qwen4exp.block_count");
+    const auto* nextn = file.get("qwen4exp.nextn_predict_layers");
+    if (!arch || arch->s != "qwen4exp" || !blocks) return file.tensors();
+    const bool with_head = blocks->u == 41 && nextn && nextn->u == 1 &&
+                           file.find("blk.40.nextn.eh_proj.weight");
+    if (!with_head && blocks->u != 40) return file.tensors();
+    struct Layout {
+        const char *merged, *first, *second;
+        uint64_t width, rows, tail;
+    };
+    static constexpr Layout splits[] = {
+        {"attn_qkv_gate", "attn_qkv", "attn_gate", 2048, 8192, 4096},
+        {"ssm_beta_alpha", "ssm_beta", "ssm_alpha", 2048, 32, 32},
+        {"hc_attn_down_inject", "hc_attn_down", "hc_attn_inject", 8192, 256, 4},
+        {"hc_ffn_down_inject", "hc_ffn_down", "hc_ffn_inject", 8192, 256, 4},
+    };
+    // A trunk-only model can still contain fused QKV or mixer rows.
+    // Do not filter ordinary 40-layer models or legacy projection sidecars.
+    if (!with_head) {
+        bool fused = false;
+        for (const auto& t : file.tensors()) {
+            if (!t.name.starts_with("blk.")) continue;
+            for (const auto& layout : splits)
+                if (t.name.ends_with(std::string(".") + layout.merged + ".weight")) fused = true;
+            if (fused) break;
+        }
+        if (!fused) return file.tensors();
+    }
+    std::vector<wizza::TensorInfo> views;
+    std::set<std::string> names;
+    auto append = [&](const wizza::TensorInfo& t) {
+        if (!names.insert(t.name).second) throw std::runtime_error("Duplicate projection " + t.name);
+        views.push_back(t);
+    };
+    for (const auto& t : file.tensors()) {
+        if (t.shape.size() != 2 || t.name.starts_with("blk.40.")) continue;
+        // The final hyper-connection mixer lives outside blk.*. Keep its
+        // original rows available to both the Q8 sizing and upload passes.
+        if (!t.name.starts_with("blk.")) {
+            if (t.name == "output_hc_down.weight" || t.name == "output_hc_up.weight") append(t);
+            continue;
+        }
+        const size_t sep = t.name.find('.', 4);
+        if (sep == std::string::npos) throw std::runtime_error("Malformed layer " + t.name);
+        const auto suffix = t.name.substr(sep + 1);
+        const auto* layout = std::find_if(std::begin(splits), std::end(splits),
+            [&](const Layout& l) { return suffix == std::string(l.merged) + ".weight"; });
+        if (layout == std::end(splits)) { append(t); continue; }
+        if (t.shape[0] != layout->width || t.shape[1] != layout->rows + layout->tail)
+            throw std::runtime_error("Unexpected projection shape " + t.name);
+        const auto prefix = t.name.substr(0, sep + 1);
+        wizza::TensorInfo a{prefix + layout->first + ".weight", {layout->width, layout->rows}, t.type, t.offset};
+        wizza::TensorInfo b{prefix + layout->second + ".weight", {layout->width, layout->tail}, t.type, t.offset};
+        const auto bytes = wizza::tensor_payload_bytes(a);
+        const auto total = wizza::tensor_payload_bytes(t);
+        const auto size = file.file_size() - file.data_start();
+        if (!bytes || bytes >= total || total - bytes != wizza::tensor_payload_bytes(b) ||
+            t.offset > size || total > size - t.offset)
+            throw std::runtime_error("Invalid projection span " + t.name);
+        b.offset += bytes;
+        append(a);
+        append(b);
+    }
+    return views;
+}
+
 // `load` makes one cudaMalloc per projection matrix, and the driver backs each call with 2 MiB granules
 // (measured on the RTX 5060: 300 buffers of 6.73 MiB asked 2019 MiB and cost 2400).  So a stage's real
 // footprint is the granule-rounded sum, not the payload sum.  This rule - a granule for every matrix of a
@@ -224,7 +296,7 @@ bool NativeDense::served_names(const std::vector<std::string>& shards, bool incl
     try {
         for (const auto& path : shards) {
             wizza::GgufFile gguf(path);
-            for (const auto& tensor : gguf.tensors())
+            for (const auto& tensor : projection_views(gguf))
                 if (eligible(tensor, include_ple_key) && wizza::kernels::native_mmvq_supported(tensor.type) &&
                     tensor.shape.size() == 2)
                     out.insert(tensor.name);
@@ -254,7 +326,7 @@ bool NativeDense::weight_bytes_for(const std::vector<std::string>& shards, Weigh
         };
         for (const auto& path : shards) {
             wizza::GgufFile gguf(path);
-            for (const auto& tensor : gguf.tensors()) {
+            for (const auto& tensor : projection_views(gguf)) {
                 // WIZZA_HC_Q8: `load` copies the GGUF's Q8_0 hyper-connection rows of its layers (and the final mixer's)
                 // to the card, one cudaMalloc each, and the pack's bf16 rows get a Q8_0 copy below: priced as `load` makes them
                 if (hc_q8_env() && hc_q8_name(tensor.name) && tensor.shape.size() == 2) {
@@ -435,7 +507,8 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     wizza::kernels::native_mmvq_supported(tensor.type))
                     wizza::platform::advise_willneed(gguf.tensor_data(tensor), bytes);
             }
-            for (const auto& tensor : gguf.tensors()) {
+            const auto views = projection_views(gguf);
+            for (const auto& tensor : views) {
                 if (!eligible(tensor, include_ple_key) || outside(tensor.name)) continue;
                 if (!in_range(tensor.name) && tensor.name.find("ple") == std::string::npos) continue;
                 if (!seen.insert(tensor.name).second) {
@@ -537,7 +610,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                                                                                                : "off by default on this backend"));
             }
             if (hc_q8_env())
-                for (const auto& tensor : gguf.tensors()) {
+                for (const auto& tensor : views) {
                     // S25: the F32 inject rows hold BF16-exact values: the read takes the pack's BF16 rows unless
                     // WIZZA_HC_Q8_INJECT=1 asks for a Q8_0 copy
                     const bool f32_inject = hc_q8_inject_env() && tensor.type == 0 && tensor.name.ends_with("_inject.weight");
@@ -682,7 +755,7 @@ bool NativeDense::gguf_carries_q8_hc(const std::vector<std::string>& shards) {
     try {
         for (const auto& path : shards) {
             const wizza::GgufFile g(path);
-            for (const auto& tensor : g.tensors())
+            for (const auto& tensor : projection_views(g))
                 if (tensor.type == 8 && tensor.shape.size() == 2 && hc_q8_name(tensor.name) && !tensor.name.ends_with("_inject.weight")) return true;
         }
     } catch (const std::exception&) {}
