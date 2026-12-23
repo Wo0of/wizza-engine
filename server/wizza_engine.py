@@ -1,5 +1,5 @@
 """
-WIZZA ENGINE v2.5.4 — NATIVE PROCESS BRIDGE, NVML TELEMETRY & LOG PARSER
+WIZZA ENGINE v2.5.5 — NATIVE PROCESS BRIDGE, NVML TELEMETRY & LOG PARSER
 ======================================================================
 100% pure Wizza implementation using Python stdlib + ctypes (nvml.dll / kernel32.dll).
 Zero dependency on external control packages.
@@ -930,6 +930,7 @@ class WizzaEngineBridge:
         thinking_on: bool = False,
         meter: PhaseMeter | None = None,
         thinking_limit: int | None = None,
+        image_file: str | None = None,
     ) -> Iterator[int]:
         """Stream generated token IDs from wizza-engine.exe (FIFO serialized)."""
         if not self.loaded or self.proc is None or self.proc.poll() is not None:
@@ -967,7 +968,8 @@ class WizzaEngineBridge:
                     # Reaching </think> normally cancels the hold without another prefill.
                     keys_str += f" hold={thinking_limit}:{meter.end_id}"
                 ids_csv = ",".join(str(int(t)) for t in prompt_ids)
-                req_line = f"GEN {max_new}{keys_str} {ids_csv}"
+                req_line = (f"GENI {max_new}{keys_str} {image_file} {ids_csv}" if image_file
+                            else f"GEN {max_new}{keys_str} {ids_csv}")
 
                 temp_val = float(samp.get("temperature") or 0.0)
                 samp_parts = [f"temp={temp_val:g}" + (" (greedy)" if temp_val <= 0.0 else "")]

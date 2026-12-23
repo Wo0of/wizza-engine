@@ -8,8 +8,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/siriwiz/wizza-engine/releases/tag/v2.5.4"><img src="https://img.shields.io/badge/Release-v2.5.4-BEFF39?style=for-the-badge&amp;labelColor=141614&amp;logo=github&amp;logoColor=BEFF39" alt="Release v2.5.4"></a>
-  <a href="https://github.com/siriwiz/wizza-engine/releases/download/v2.5.4/wizza-engine-v2.5.4-windows-x64.7z"><img src="https://img.shields.io/badge/Windows-CUDA%2012-DEF7A8?style=for-the-badge&amp;labelColor=141614&amp;logo=nvidia&amp;logoColor=DEF7A8" alt="Windows CUDA 12"></a>
+  <a href="https://github.com/siriwiz/wizza-engine/releases/tag/v2.5.5"><img src="https://img.shields.io/badge/Release-v2.5.5-BEFF39?style=for-the-badge&amp;labelColor=141614&amp;logo=github&amp;logoColor=BEFF39" alt="Release v2.5.5"></a>
+  <a href="https://github.com/siriwiz/wizza-engine/releases/download/v2.5.5/wizza-engine-v2.5.5-windows-x64.7z"><img src="https://img.shields.io/badge/Windows-CUDA%2012-DEF7A8?style=for-the-badge&amp;labelColor=141614&amp;logo=nvidia&amp;logoColor=DEF7A8" alt="Windows CUDA 12"></a>
   <a href="https://huggingface.co/siriwiz/Qwen4-35B-A3B-Uncensored-Wizza-Pack"><img src="https://img.shields.io/badge/Models-Hugging%20Face-FFDC66?style=for-the-badge&amp;labelColor=141614&amp;logo=huggingface&amp;logoColor=FFDC66" alt="Models Hugging Face"></a>
   <br>
   <a href="docs/hardware-tuning.md"><img src="https://img.shields.io/badge/AutoTune-Built%20in-BEFF39?style=for-the-badge&amp;labelColor=141614" alt="AutoTune Built in"></a>
@@ -17,11 +17,11 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-ECEFED?style=for-the-badge&amp;labelColor=141614" alt="License MIT"></a>
 </p>
 
-## What's new in v2.5.4
+## What's new in v2.5.5
 
-Qwen4 35B A3B IQ4_XS reached **182.20 tok/s pooled decode** and **3,729.41 tok/s pooled prefill** across seven Native High tasks on a 12 GB RTX 4070 SUPER. This release keeps the v2.5.3 inference runtime.
+Attach photos, screenshots, documents and code to a local chat. Preview and zoom before sending. Qwen4 35B A3B can answer questions about images, and Studio keeps drafts separate when you switch conversations.
 
-[Results by task and test conditions](docs/release-2.5.4.md) · [Benchmark JSON](benchmarks/qwen4-iq4-xs-native-high.json)
+[Studio files and vision setup](docs/release-2.5.5.md) · [Previous Qwen4 Native High benchmark](docs/release-2.5.4.md)
 
 ## Models
 
@@ -36,7 +36,7 @@ Qwen4 35B A3B IQ4_XS reached **182.20 tok/s pooled decode** and **3,729.41 tok/s
 
 The Qwen4 setup below requires Windows 10 or 11 (64-bit), an NVIDIA GPU with a current driver, [Python 3.10+](https://www.python.org/downloads/windows/) and 50 GB of free space.
 
-**1. Download [Wizza for Windows](https://github.com/siriwiz/wizza-engine/releases/download/v2.5.4/wizza-engine-v2.5.4-windows-x64.7z)**
+**1. Download [Wizza for Windows](https://github.com/siriwiz/wizza-engine/releases/download/v2.5.5/wizza-engine-v2.5.5-windows-x64.7z)**
 
 Extract the archive with [7-Zip](https://www.7-zip.org/) and open PowerShell in the folder containing `WIZZA.cmd`. The Windows download includes CUDA and separate offline DFlash2 helpers for Qwen4 and Flash Next.
 
@@ -47,6 +47,8 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -U huggingface_hub jinja2 regex numpy
 .\.venv\Scripts\hf.exe download siriwiz/Qwen4-35B-A3B-Uncensored-Wizza-Pack --local-dir models/qwen4-35b-a3b
 ```
+
+**Optional Studio attachments.** Run `.\WIZZA.cmd studio-files` once to install PDF and Office readers and download the SHA-256 verified Qwen4 F16 vision projector (899 MB). For document text alone, run `.\WIZZA.cmd studio-files --documents-only`. Text and code files work without this step.
 
 **3. Start Wizza**
 
@@ -111,7 +113,7 @@ Fast can use Q8 KV to save GPU memory. Answers may differ.
 With Git, Python 3.10+, CMake, Ninja and the NVIDIA CUDA Toolkit installed, run the following commands.
 
 ```bash
-git clone --depth 1 --branch v2.5.4 https://github.com/siriwiz/wizza-engine.git
+git clone --depth 1 --branch v2.5.5 https://github.com/siriwiz/wizza-engine.git
 cd wizza-engine
 python3 -m venv .venv
 source .venv/bin/activate

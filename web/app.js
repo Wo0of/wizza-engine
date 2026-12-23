@@ -233,6 +233,8 @@
   function deleteSession(id, ev) {
     ev?.stopPropagation();
     if (state.isStreaming || !confirm("Delete this conversation?")) return;
+    textDrafts.delete(id);
+    attachments.clear(state.sessions.find(s => s.id === id));
     state.sessions = state.sessions.filter((s) => s.id !== id);
     if (!state.sessions.length) {
       createNewSession(false);
@@ -245,7 +247,19 @@
   }
 
   // ---------------- Segmented Bars & 40-Layer Matrix Setup ----------------
+  let attachments;
+  const textDrafts = new Map();
+  function rememberDraft() {
+    const id = getActiveSession()?.id, text = $("chatInput").value;
+    if (text) textDrafts.set(id,text);
+    else textDrafts.delete(id);
+    attachments.update();
+  }
+  function draftTitle(s) {
+    return textDrafts.get(s.id)?.trim().slice(0,36) || attachments.firstName(s.id);
+  }
   const icons = {
+  "paperclip": "M21 10.5 11 20.4a6 6 0 0 1-8.5-8.5l10-10a4 4 0 0 1 5.7 5.7l-10 10a2 2 0 0 1-2.8-2.8l9-9",
   "send": "M12 20V4M5 11l7-7 7 7",
   "duplicate": "M9 9h11v12H9zM15 6V3H4v12h2",
   "retry": "M4 5v5h5M4.5 10a8 8 0 1 1 1 7",
@@ -399,7 +413,7 @@
       if(changed && s.thinking!=="off"){
         s.thinking="off";
       }
-      if(changed && getActiveSession().messages.length) {
+      if(changed && (getActiveSession().messages.length || draftTitle(getActiveSession()))) {
         createNewSession(false);
         renderSessionList();renderChatMessages();
       }
@@ -622,7 +636,7 @@
     list.innerHTML = "";
 
     const filtered = state.sessions.filter(
-      (s) => s.messages.length && (!filter || s.title.toLowerCase().includes(filter) ||
+      (s) => (s.messages.length || (s.id !== state.activeSessionId && draftTitle(s))) && (!filter || (s.messages.length ? s.title : draftTitle(s)).toLowerCase().includes(filter) ||
         s.messages.some(m => m.role === "user" && typeof m.content === "string" && m.content.toLowerCase().includes(filter)))
     );
 
@@ -632,7 +646,7 @@
       item.className = "session-item" + (sess.id === state.activeSessionId ? " active" : "");
       const titleSpan = document.createElement("button");
       titleSpan.className = "session-title";
-      titleSpan.textContent = sess.title;
+      titleSpan.textContent = sess.messages.length ? sess.title : "Draft · " + draftTitle(sess);
       titleSpan.title = (sess.messages.find(m => m.role === "user")?.content || sess.title).slice(0, 160);
 
       const delBtn = document.createElement("button");
@@ -683,6 +697,13 @@
 
   function renderChatMessages(append = false) {
     const sess = getActiveSession();
+    if (!append) {
+      $("chatInput").value = textDrafts.get(sess?.id) || "";
+      autoResizeInput();
+      attachments.dismiss();
+    }
+    attachments.draw();
+    $("jumpLatest").hidden = true;
     const hero = $("heroEmpty");
     const list = $("messageList");
     if (!list || !hero) return;
@@ -745,6 +766,7 @@
         `<div class="msg-actions">${footActions}</div>` +
         `</div>`;
 
+      attachments.sent(card, msg.attachments);
       list.appendChild(card);
     });
 
@@ -764,21 +786,26 @@
   async function sendPrompt(overrideText = null) {
     if (state.isStreaming) return;
     const input = $("chatInput");
-    const text = (overrideText !== null ? overrideText : input?.value || "").trim();
+    const files = attachments.take();
+    if (!files) return;
+    const text = (overrideText !== null ? overrideText : input?.value || "").trim()
+      || (files.length ? (files.every(f => f.image) ? "Describe the attached image(s)." : "Summarize the attached files.") : "");
     if (!text) return;
 
     if (overrideText === null && input) {
       input.value = "";
+      rememberDraft();
       autoResizeInput();
     }
 
     const sess = getActiveSession();
     if (sess.messages.length === 0 || sess.title === "NEW_TRANSMISSION") {
-      sess.title = text.replace(/\s+/g, " ").slice(0, 34);
+      sess.title = (files.length && /^(Describe the attached image|Summarize the attached files)/.test(text) ? files[0].name : text).replace(/\s+/g, " ").slice(0, 34);
     }
 
     const userMsg = {
       id: "m-" + Date.now() + "-u",
+      ...(files.length ? {attachments: files} : {}),
       role: "user",
       content: text,
       ts: Date.now(),
@@ -800,6 +827,7 @@
     renderSessionList();
     renderChatMessages(true);
 
+    input?.focus({preventScroll:true});
     await streamAssistantCompletion(sess, asstMsg);
   }
 
@@ -833,13 +861,12 @@
     for (const m of sess.messages) {
       if (m.id === asstMsg.id) break;
       if (m.role === "user" || m.role === "assistant") {
-        apiMessages.push({ role: m.role, content: m.content });
+        apiMessages.push(m);
       }
     }
 
     const payload = {
       model,
-      messages: apiMessages,
       ...chatOptions(state.settings, localNative),
       stream: true,
       stream_options: { include_usage: true },
@@ -946,15 +973,28 @@
     }
 
     try {
+      const withFiles = apiMessages.some(m => m.attachments?.length);
+      if (withFiles && !localNative) throw Error("Files stay local. Switch back to Wizza.");
+      if (withFiles && streamInd) streamInd.textContent = apiMessages.some(m=>m.attachments?.some(f=>f.image)) ? "Reading image…" : "Reading files…";
+      payload.messages = await Promise.all(apiMessages.map(async m => ({
+        role:m.role, content:await attachments.content(m)
+      })));
       const resp = await fetch(`${baseUrl}/chat/completions`, {
         method: "POST",
+        ...(withFiles ? {redirect:"error"} : {}),
         headers,
         body: JSON.stringify(payload),
         signal: state.abortCtrl.signal,
       });
 
+      if (withFiles && streamInd) streamInd.textContent = "Generating";
       if (!resp.ok) {
         const errText = await resp.text();
+        if (withFiles) {
+          let message;
+          try { message = JSON.parse(errText).error?.message; } catch {}
+          throw Object.assign(Error(message || "Cannot read attachments."), {attachment:true});
+        }
         throw new Error(`HTTP ${resp.status}: ${errText.slice(0, 320)}`);
       }
 
@@ -1030,7 +1070,9 @@
     } catch (err) {
       outcome = err.name === "AbortError" ? "stopped" : "error";
       if (inlineThinking) rawAccum += "</think>";
-      if (err.name !== "AbortError") {
+      if (err.attachment || (err.message && err.message.includes("Attachment unavailable"))) {
+        rawAccum += "**Attachment error** " + err.message;
+      } else if (err.name !== "AbortError") {
         rawAccum += `\n\n**Connection Error:** \`${err.message}\`\nVerify OpenAI Base URL (\`${baseUrl}\`) is reachable.`;
       }
     } finally {
@@ -1043,6 +1085,7 @@
       state.abortCtrl = null;
 
       $("btnSend")?.removeAttribute("disabled");
+      attachments.update();
       $("btnStopGen")?.classList.add("hidden");
       if (streamInd) {
         streamInd.textContent = "";
@@ -1670,7 +1713,9 @@
     const el = $("chatInput");
     if (!el) return;
     el.style.height = "auto";
-    el.style.height = Math.min(180, el.scrollHeight) + "px";
+    const height = Math.min(200,Math.max(60,innerHeight * .25),el.scrollHeight);
+    el.style.height = height + "px";
+    el.style.overflowY = el.scrollHeight > el.clientHeight + 1 ? "auto" : "hidden";
   }
 
   function exportCurrentChatMarkdown() {
@@ -1681,7 +1726,7 @@
     }
     const lines = [
       `# ${sess.title}`,
-      `> Exported from **Wizza Engine v2.5.4 (HyperCore)** • Model: \`${state.settings.model}\` • Endpoint: \`${normalizeBaseUrl(state.settings.baseUrl)}\``,
+      `> Exported from **Wizza Engine v2.5.5 (HyperCore)** • Model: \`${state.settings.model}\` • Endpoint: \`${normalizeBaseUrl(state.settings.baseUrl)}\``,
       "",
     ];
     sess.messages.forEach((m) => {
@@ -1726,7 +1771,7 @@
     $("btnNewChat")?.addEventListener("click", () => {
       if (state.isStreaming) return showToast("Stop generation to start a new chat");
       $("sessionSearch").value = "";
-      if (getActiveSession().messages.length) createNewSession(true);
+      if (getActiveSession().messages.length || draftTitle(getActiveSession())) createNewSession(true);
       else { switchView("chat"); renderSessionList(); $("chatInput").focus(); }
     });
     $("sessionSearch")?.addEventListener("input", () => renderSessionList());
@@ -1880,6 +1925,7 @@
         const p = card.dataset.prompt;
         if (p) {
           $("chatInput").setRangeText(p,0,0,"end");
+          rememberDraft();
           autoResizeInput();
           $("chatInput").focus();
         }
@@ -1887,9 +1933,15 @@
     });
 
     // Composer
-    $("chatInput")?.addEventListener("input", autoResizeInput);
+    $("chatInput").addEventListener("input", () => {rememberDraft(); autoResizeInput();});
+    window.addEventListener("resize", () => { if (state.activeView==="chat") autoResizeInput(); });
+    const scroll = $("chatScroll"), jump = $("jumpLatest");
+    scroll.addEventListener("scroll", () => {
+      jump.hidden = scroll.scrollHeight-scroll.scrollTop-scroll.clientHeight < 130;
+    }, {passive:true});
+    jump.onclick = () => scrollToBottom(true);
     $("chatInput")?.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+      if (e.key === "Enter" && !e.shiftKey && !e.isComposing && !e.repeat) {
         e.preventDefault();
         sendPrompt();
       }
@@ -1903,6 +1955,8 @@
       if (state.isStreaming) return;
       const sess = getActiveSession();
       if (sess && sess.messages.length && confirm("Clear all messages in this chat?")) {
+        textDrafts.delete(sess.id);
+        attachments.clear(sess);
         sess.messages = [];
         sess.title = "New chat";
         saveState();
@@ -1968,6 +2022,10 @@
 
     initLayerMatrix();
     loadState();
+    attachments = window.wizzaAttachments({
+      $, session:getActiveSession, local:() => isLocalWizzaBase(state.settings.baseUrl),
+      auth:() => state.settings.apiKey?.trim() || "wizza-local", toast:showToast, icon
+    });
     bindEvents();
     renderSessionList();
     renderChatMessages();

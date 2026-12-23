@@ -36,5 +36,15 @@ if not defined WIZZA_PY (
     exit /b 1
 )
 
+if /i "%~1"=="studio-files" goto studio_files
 "%WIZZA_PY%" "%WIZZA_DIR%\server\wizza_launcher.py" %*
+exit /b %ERRORLEVEL%
+
+:studio_files
+if /i "%~2"=="--documents-only" goto documents_only
+"%WIZZA_PY%" "%WIZZA_DIR%\tools\setup_studio_files.py"
+exit /b %ERRORLEVEL%
+
+:documents_only
+"%WIZZA_PY%" "%WIZZA_DIR%\tools\setup_studio_files.py" --documents-only
 exit /b %ERRORLEVEL%

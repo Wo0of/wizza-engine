@@ -1,5 +1,5 @@
 """
-WIZZA ENGINE v2.5.4 — STANDALONE HYPERCORE GATEWAY & STUDIO SERVER
+WIZZA ENGINE v2.5.5 — STANDALONE HYPERCORE GATEWAY & STUDIO SERVER
 ================================================================
 100% Pure Wizza Python Server (stdlib + regex + jinja2).
 Zero dependency on external control packages or AppData runtimes.
@@ -23,6 +23,7 @@ import re
 import signal
 import socket
 import statistics
+import subprocess
 import sys
 import threading
 import time
@@ -39,6 +40,7 @@ SERVER_DIR = Path(__file__).resolve().parent
 if str(SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(SERVER_DIR))
 
+import wizza_vision
 from wizza_autotune import AutoTuneReport, auto_tune_config
 from wizza_console import console_plan, dense_label, draft_label, option, placement
 from wizza_engine import EngineError, WizzaEngineBridge, WizzaLlamaCppBridge, WizzaLogParser, WizzaNvml, WizzaWinSys
@@ -459,7 +461,7 @@ def _print_wizza_banner(cfg_path: Path, cfg: dict[str, Any], host: str, port: in
         )
     preset_tag = "MUSE GLIMMER" if is_muse else cfg_path.stem.upper()
     backend = dense_label(cfg).upper() if is_muse else ("GGUF" if is_universal else "HYPERCORE")
-    sub = f"  [ WIZZA ENGINE v2.5.4 // {backend} // NVIDIA CUDA ]"
+    sub = f"  [ WIZZA ENGINE v2.5.5 // {backend} // NVIDIA CUDA ]"
     model = cfg.get("model_name") or cfg.get("family") or "Local model"
     fields = [
         ("Preset", preset_tag),
@@ -1038,6 +1040,11 @@ class _WizzaServerRuntime:
             self.engine = WizzaEngineBridge(cfg, self.log_path)
             self.engine.bind_code_rows(self.tok)
 
+        self.images = (self.engine_kind != "llamacpp" and self.qwen4_profile
+                       and wizza_vision.available(self.tok))
+        if self.images and "--vision" not in self.engine.args:
+            self.engine.args.append("--vision")
+
         self.series_lock = threading.Lock()
         self.gpu_series: dict[str, collections.deque[float]] = {
             "decode": collections.deque(maxlen=60),
@@ -1071,7 +1078,22 @@ class _WizzaServerRuntime:
         self._stop_ev.set()
         self.engine.stop()
 
-    def generate_chat_stream(
+    def generate_chat_stream(self, messages, **options):
+        if not wizza_vision.has_images(messages):
+            yield from self._chat_stream(messages, **options)
+            return
+        if not getattr(self, "images", False):
+            raise EngineError("Vision unavailable for this model. Select Qwen4 with its vision projector.",
+                              status_code=400, error_type="invalid_request_error")
+        import contextlib
+        with contextlib.ExitStack() as stack:
+            try:
+                prepared, path = stack.enter_context(wizza_vision.prepare(messages, self.engine.cwd))
+            except (ValueError, OSError, TimeoutError, subprocess.TimeoutExpired) as exc:
+                raise EngineError(str(exc), status_code=400, error_type="invalid_request_error") from exc
+            yield from self._chat_stream(prepared, image_file=path, **options)
+
+    def _chat_stream(
         self,
         messages: list[dict[str, Any]],
         *,
@@ -1081,6 +1103,7 @@ class _WizzaServerRuntime:
         reasoning_effort: Any = None,
         enable_thinking: Any = None,
         requested_thinking_budget: int | None = None,
+        image_file: str | None = None,
         qwen4_native: bool = False,
         stops: list[str] | None = None,
         cancel_ev: threading.Event | None = None,
@@ -1217,6 +1240,7 @@ class _WizzaServerRuntime:
                 rem_max,
                 eff_sampling,
                 cancel_ev,
+                **({"image_file": image_file} if image_file else {}),
                 prompt_tail_text=drafter_txt,
                 has_tools=has_tools,
                 thinking_on=in_think,
@@ -1682,7 +1706,7 @@ class WizzaHTTPHandler(BaseHTTPRequestHandler):
                 "max_context": rt.engine.max_context,
                 "model": rt.model,
                 "family": rt.family,
-                "images": False,
+                "images": rt.images,
                 "api_key": bool(rt.api_key),
                 "image_generation": False,
                 "loaded": rt.engine.loaded,
@@ -1739,7 +1763,7 @@ class WizzaHTTPHandler(BaseHTTPRequestHandler):
             disp_host = "127.0.0.1" if rt.host in ("0.0.0.0", "::", "") else rt.host
             self._send_json(200, {
                 "status": "online" if rt.engine.loaded else "loading",
-                "engine": str(rt.cfg.get("engine_brand") or "WIZZA ENGINE v2.5.4 — HYPERCORE"),
+                "engine": str(rt.cfg.get("engine_brand") or "WIZZA ENGINE v2.5.5 — HYPERCORE"),
                 "model": rt.model,
                 "aliases": list(rt.aliases),
                 "max_context": rt.engine.max_context,
@@ -1834,6 +1858,10 @@ class WizzaHTTPHandler(BaseHTTPRequestHandler):
         if not self._check_auth():
             return
 
+        if p == "/api/wizza/attachments":
+            from wizza_documents import handle_document
+            handle_document(self)
+            return
         try:
             body = self._read_json()
         except Exception as exc:
@@ -2486,7 +2514,7 @@ def _print_online(rt, cfg, tune_report, disp_host, port, use_color):
 
 def main(argv: list[str] | None = None) -> int:
     use_color = _install_wizza_console()
-    ap = argparse.ArgumentParser(description="Wizza Engine v2.5.4 — Standalone HyperCore Gateway")
+    ap = argparse.ArgumentParser(description="Wizza Engine v2.5.5 — Standalone HyperCore Gateway")
     ap.add_argument("--config", default=str(WIZZA_ROOT / "config" / "wizza-qwen4-hyper.json"))
     ap.add_argument("--model", default=None, help="Auto-route any model name, folder in models/, or .gguf path")
     ap.add_argument("--mode", default="focus", choices=["focus", "hyper", "turbo", "lossless"], help="HyperCore tuning mode when auto-routing qwen4exp")

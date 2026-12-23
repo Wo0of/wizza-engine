@@ -1,0 +1,137 @@
+"""Local Qwen4 image embeddings for the native GENI protocol."""
+import base64
+from collections import OrderedDict
+from hashlib import sha256
+from contextlib import contextmanager
+from io import BytesIO
+import os
+from pathlib import Path
+import re
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+
+ROOT = Path(__file__).resolve().parents[1]
+DIR = ROOT / "cache" / "vision"
+ENCODER = ROOT / "bin" / ("strata-vision.exe" if os.name == "nt" else "strata-vision")
+if not ENCODER.is_file():
+    ENCODER = DIR / ENCODER.name
+# Optional dependencies installed for this copy of Studio only.
+sys.path.append(str(ROOT / "cache" / "studio-docs"))
+PROJECTOR = DIR / "mmproj-Qwen4-35B-A3B-F16.gguf"
+PAD = "<|image_pad|>"
+_slot = threading.BoundedSemaphore(1)
+# Protected by _slot. At most 8 x 1024 x 2048 floats (~64 MiB) in RAM.
+_recent = OrderedDict()
+
+
+def available(tok):
+    try:
+        from PIL import Image
+        return (ENCODER.is_file() and PROJECTOR.stat().st_size == 899283104
+                and tok.encode(PAD) == [248056])
+    except (OSError, ImportError):
+        return False
+
+
+def _normalize(url, path):
+    from PIL import Image, ImageOps
+    if not isinstance(url, str) or not re.match(r"^data:image/(?:jpe?g|png|webp|gif);base64,", url, re.I):
+        raise ValueError("Use a PNG, JPEG, GIF or WebP data URL. Remote images are disabled.")
+    if len(url) > 12 * 1024 * 1024:
+        raise ValueError("Image exceeds 9 MiB.")
+    try:
+        data = base64.b64decode(url.split(",", 1)[1], validate=True)
+        with Image.open(BytesIO(data), formats=["PNG", "JPEG", "WEBP", "GIF"]) as im:
+            if im.width * im.height > 25000000 or max(im.size) > 16384:
+                raise ValueError()
+            im.thumbnail((1536, 1536))
+            img = ImageOps.exif_transpose(im).convert("RGBA")
+            bg = Image.new("RGB", img.size, "white")
+            bg.paste(img, mask=img.getchannel("A"))
+            bg.save(path, "PNG")
+    except Exception as exc:
+        raise ValueError("Invalid or oversized image (maximum 25 MP).") from exc
+
+
+def has_images(messages):
+    return any(isinstance(p, dict) and p.get("type") in ("image", "input_image", "image_url")
+               for m in messages if isinstance(m, dict) and isinstance(m.get("content"), list)
+               for p in m["content"])
+
+
+@contextmanager
+def prepare(messages, cwd):
+    # Only generated relative paths ever enter the native line protocols.
+    with tempfile.TemporaryDirectory(dir=DIR, prefix="img-") as tmp:
+        folder = Path(tmp)
+        tasks, items, result = [], [], []
+        records = {}
+        with _slot:
+            model_revision = (PROJECTOR.stat().st_mtime_ns, ENCODER.stat().st_mtime_ns)
+            for msg in messages:
+                content = msg.get("content")
+                if not isinstance(content, list):
+                    result.append(msg)
+                    continue
+                parts = []
+                for p in content:
+                    kind = p.get("type") if isinstance(p, dict) else ""
+                    if kind in ("text", "input_text"):
+                        parts.append(str(p.get("text", "")))
+                    elif kind in ("image", "image_url", "input_image") and msg.get("role") == "user":
+                        i = len(items)
+                        if i >= 8:
+                            raise ValueError("Maximum 8 images per conversation. Start a new chat.")
+                        url = p.get("image_url", p.get("image"))
+                        if isinstance(url, dict):
+                            url = url.get("url")
+                        if not isinstance(url, str) or len(url) > 12 * 1024 * 1024:
+                            raise ValueError("Invalid or oversized inline image.")
+                        key = (model_revision, sha256(url.encode()).digest())
+                        if key not in records:
+                            if key in _recent:
+                                records[key] = _recent[key]
+                            else:
+                                _normalize(url, folder / f"{i}.png")
+                                tasks.append(f"ENC {i}.png {i}.sve\n")
+                                records[key] = folder / f"{i}.sve"
+                        items.append((parts, len(parts), key))
+                        parts.append("")
+                    else:
+                        raise ValueError("Use user images and text parts only.")
+                result.append(dict(msg, content=parts))
+            if tasks:
+                proc = subprocess.run([str(ENCODER), "--mmproj", str(PROJECTOR), "--threads", "10",
+                                       "--max-tokens", "1024"], cwd=folder, timeout=150,
+                                      input=("".join(tasks) + "QUIT\n").encode(), capture_output=True,
+                                      creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                if proc.returncode or proc.stdout.count(b"OK ") != len(tasks):
+                    raise ValueError("Qwen4 image encoder failed. Try a smaller PNG or JPEG.")
+            out = folder / "input.sve"
+            with out.open("wb") as dest:
+                for parts, pos, key in items:
+                    blob = records[key]
+                    if isinstance(blob, Path):
+                        blob = records[key] = blob.read_bytes()
+                    if len(blob) < 20:
+                        raise ValueError("Incomplete vision output.")
+                    magic, n, x, y, width = struct.unpack("<5i", blob[:20])
+                    if (magic != 0x31455653 or width != 2048 or n != x*y or not 0 < n <= 1024
+                            or len(blob) != 20 + 4*n*width):
+                        raise ValueError("Incompatible vision output.")
+                    parts[pos] = "<|vision_start|>" + PAD*n + "<|vision_end|>"
+                    dest.write(blob)
+                    _recent[key] = blob
+                    _recent.move_to_end(key)
+                    if len(_recent) > 8:
+                        _recent.popitem(last=False)
+            for msg in result:
+                if isinstance(msg.get("content"), list):
+                    msg["content"] = "\n".join(msg["content"])
+        name = os.path.relpath(out, cwd).replace("\\", "/")
+        if any(c.isspace() for c in name):
+            raise ValueError("Vision cache path must be relative to the engine working directory.")
+        yield result, name
