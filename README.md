@@ -10,7 +10,7 @@
 <p align="center">
   <a href="https://github.com/siriwiz/wizza-engine/releases/tag/v2.5.7"><img src="https://img.shields.io/badge/Release-v2.5.7-BEFF39?style=for-the-badge&amp;labelColor=141614&amp;logo=github&amp;logoColor=BEFF39" alt="Release v2.5.7"></a>
   <a href="https://github.com/siriwiz/wizza-engine/releases/download/v2.5.7/wizza-engine-v2.5.7-windows-x64.7z"><img src="https://img.shields.io/badge/Windows-CUDA%2012-DEF7A8?style=for-the-badge&amp;labelColor=141614&amp;logo=nvidia&amp;logoColor=DEF7A8" alt="Windows CUDA 12"></a>
-  <a href="https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF"><img src="https://img.shields.io/badge/Models-Hugging%20Face-FFDC66?style=for-the-badge&amp;labelColor=141614&amp;logo=huggingface&amp;logoColor=FFDC66" alt="Models Hugging Face"></a>
+  <a href="https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF"><img src="https://img.shields.io/badge/Qwen4-AtomicChat-FFDC66?style=for-the-badge&amp;labelColor=141614&amp;logo=huggingface&amp;logoColor=FFDC66" alt="Qwen4 on AtomicChat"></a>
   <br>
   <a href="docs/hardware-tuning.md"><img src="https://img.shields.io/badge/AutoTune-Built%20in-BEFF39?style=for-the-badge&amp;labelColor=141614" alt="AutoTune Built in"></a>
   <a href="server/wizza_server.py"><img src="https://img.shields.io/badge/API-OpenAI%20%2B%20Anthropic-DEF7A8?style=for-the-badge&amp;labelColor=141614" alt="API OpenAI + Anthropic"></a>
@@ -19,9 +19,9 @@
 
 ## What's new in v2.5.7
 
-Open a compatible Qwen4 GGUF with **WIZZA.cmd**. Auto Pack can read the model directly from the original shards, and Adaptive AutoTune checks scheduling options against the default on eligible RTX systems. Qwen4 and Flash Next now check mixed quantization support by tensor layout.
+Open a compatible [Qwen4 GGUF](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF) with **WIZZA.cmd**. Auto Pack can read the model directly from the original shards, and Adaptive AutoTune checks scheduling options against the default on eligible RTX systems. Qwen4 and Flash Next now check mixed quantization support by tensor layout.
 
-On an RTX 4070 SUPER 12 GB, Qwen4 IQ4_XS Native High reached **186.94 tok/s** pooled decode across seven prompts, found **36/36** IDs through 128K and scored **268/300** on sampled questions. The original decode schedule won on this machine.
+On an RTX 4070 SUPER 12 GB, [Qwen4 IQ4_XS](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF) Native High reached **186.94 tok/s** pooled decode across seven prompts, found **36/36** IDs through 128K and scored **268/300** on sampled questions. The original decode schedule won on this machine.
 
 [Release notes and test settings](docs/release-2.5.7.md) · [Benchmark JSON](benchmarks/qwen4-iq4-xs-native-high.json) · [Adaptive decode](docs/adaptive-decode.md) · [Studio files and vision](docs/release-2.5.6.md)
 
@@ -29,7 +29,7 @@ On an RTX 4070 SUPER 12 GB, Qwen4 IQ4_XS Native High reached **186.94 tok/s** po
 
 | Model | Edition | Files |
 | --- | --- | --- |
-| Qwen4 35B A3B | [AtomicChat · Uncensored](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF) | AD-IQ4_XS · [Part 1 · 22.63 GB](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/resolve/main/Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-00001-of-00002.gguf?download=true) · [Part 2 · 12.80 GB](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/resolve/main/Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-00002-of-00002.gguf?download=true) |
+| [Qwen4 35B A3B](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF) | [AtomicChat · Uncensored](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF) | [All GGUF files · AtomicChat](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/tree/main) |
 | Qwen3.8 Flash-Next | [SC117 · Abliterated](https://huggingface.co/SC117/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF) | [IQ2_XS · Both parts](https://huggingface.co/SC117/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF/tree/main/IQ2_XS) |
 | Muse Glimmer 1.5 30B | [AtomicChat · Uncensored](https://huggingface.co/AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF) | [IQ2_S · GGUF](https://huggingface.co/AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF/blob/main/Muse-Glimmer-1.5-30B-Uncensored-IQ2_S.gguf) |
 | Mistral 5 Nano 95B A7B | [AtomicChat · Uncensored](https://huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-Preview-Uncensored-GGUF) | [IQ2_XXS · GGUF](https://huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-Preview-Uncensored-GGUF/blob/main/NemoChonk-Nano-95B-A7B-Preview-Uncensored-IQ2_XXS/NemoChonk-Nano-95B-A7B-Preview-Uncensored-IQ2_XXS.gguf) |
@@ -44,7 +44,7 @@ Extract the archive with [7-Zip](https://www.7-zip.org/) and open PowerShell in 
 
 **2. Add a model**
 
-Download both [AtomicChat Qwen4 35B A3B AD-IQ4_XS](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF) files ([Part 1 · 22.63 GB](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/resolve/main/Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-00001-of-00002.gguf?download=true) and [Part 2 · 12.80 GB](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/resolve/main/Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-00002-of-00002.gguf?download=true)). Keep both in `models/qwen4-35b-a3b-iq4-xs-atomic` with their original names. Wizza reads from both files after setup. If you already have the GGUF files, you can select their existing folder in the launcher.
+Open [Qwen4 35B A3B on AtomicChat](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF) and choose [Files and versions](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/tree/main). For the benchmark setup, download both `AD-IQ4_XS` shards (22.63 GB and 12.80 GB). Keep both in `models/qwen4-35b-a3b-iq4-xs-atomic` with their original names. Wizza reads from both files after setup. If you already have the GGUF files, you can select their existing folder in the launcher.
 
 **3. Open WIZZA.cmd**
 

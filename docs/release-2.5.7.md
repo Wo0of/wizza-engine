@@ -8,7 +8,7 @@ To skip decode calibration for one session, set `$env:WIZZA_ADAPTIVE_DECODE = "0
 
 ## Qwen4 Native High results
 
-We tested AtomicChat Qwen4 35B A3B AD-IQ4_XS with Focus and DFlash2 Q4 on a single RTX 4070 SUPER 12 GB, Ryzen 9 7900 and 64 GB RAM running Windows 11. The test build still displayed v2.5.6. This release includes the same tested native executable. Adaptive tuning kept the original schedule on this machine.
+We tested [AtomicChat Qwen4 35B A3B AD-IQ4_XS](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF) with Focus and DFlash2 Q4 on a single RTX 4070 SUPER 12 GB, Ryzen 9 7900 and 64 GB RAM running Windows 11. The test build still displayed v2.5.6. This release includes the same tested native executable. Adaptive tuning kept the original schedule on this machine.
 
 | Test | Result |
 | --- | --- |
@@ -30,6 +30,6 @@ Speed used temperature 0.6 (0 for JSON), top-p 0.95, top-k 20 and seed 42. All s
 
 Download **wizza-engine-v2.5.7-windows-x64.7z** under Assets, extract it into a fresh folder with 7-Zip and open **WIZZA.cmd**. The archive includes Python, CUDA libraries, Studio file readers and DFlash2 helpers.
 
-Download both [AtomicChat Qwen4 35B A3B AD-IQ4_XS](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF) files ([Part 1 · 22.63 GB](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/resolve/main/Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-00001-of-00002.gguf?download=true) and [Part 2 · 12.80 GB](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/resolve/main/Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-00002-of-00002.gguf?download=true)). Keep both in `models/qwen4-35b-a3b-iq4-xs-atomic` with their original names. Wizza reads from both files after setup.
+Open [Qwen4 35B A3B on AtomicChat](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF) and choose [Files and versions](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/tree/main). For the benchmark setup, download both `AD-IQ4_XS` shards (22.63 GB and 12.80 GB). Keep both in `models/qwen4-35b-a3b-iq4-xs-atomic` with their original names. Wizza reads from both files after setup.
 
 When upgrading, keep your model folders and any cached vision projector. The GitHub source archives omit the Windows runtime.

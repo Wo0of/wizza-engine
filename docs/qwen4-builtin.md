@@ -1,6 +1,6 @@
 # Qwen4 offline startup
 
-Download both [AtomicChat Qwen4 35B A3B AD-IQ4_XS](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF) files ([Part 1 · 22.63 GB](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/resolve/main/Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-00001-of-00002.gguf?download=true) and [Part 2 · 12.80 GB](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/resolve/main/Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-00002-of-00002.gguf?download=true)). Keep both in `models/qwen4-35b-a3b-iq4-xs-atomic` with their original names. Wizza reads from both files after setup. Start `WIZZA.cmd` and select the model, or run `.\WIZZA.cmd run models/qwen4-35b-a3b-iq4-xs-atomic`.
+Open [Qwen4 35B A3B on AtomicChat](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF) and choose [Files and versions](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/tree/main). For the benchmark setup, download both `AD-IQ4_XS` shards (22.63 GB and 12.80 GB). Keep both in `models/qwen4-35b-a3b-iq4-xs-atomic` with their original names. Wizza reads from both files after setup. Start `WIZZA.cmd` and select the model, or run `.\WIZZA.cmd run models/qwen4-35b-a3b-iq4-xs-atomic`.
 
 ## What to keep
 
@@ -23,4 +23,4 @@ Run `python -B tools/check_builtin.py` for offline restoration and PLE format te
 
 ## Bundled components
 
-The Windows download includes the RadixArk DFlash2 Q4 drafter, its configuration, draft vocabulary and expert profile from the [Wizza Qwen4 pack](https://huggingface.co/siriwiz/Qwen4-35B-A3B-Uncensored-Wizza-Pack). The runtime archive collects these files unchanged. The model pack lists Apache-2.0. See `bin/licenses/Apache-2.0.txt` in the download. The engine source retains its own license.
+The Windows download includes the RadixArk DFlash2 Q4 drafter, its configuration, draft vocabulary and expert profile from the Wizza Qwen4 pack. The runtime archive collects these files unchanged. The model pack lists Apache-2.0. See `bin/licenses/Apache-2.0.txt` in the download. The engine source retains its own license.
