@@ -28,4 +28,8 @@ Speed used temperature 0.6 (0 for JSON), top-p 0.95, top-k 20 and seed 42. All s
 
 ## Windows setup
 
-Download **wizza-engine-v2.5.7-windows-x64.7z** under Assets, extract it into a fresh folder with 7-Zip and open **WIZZA.cmd**. The archive includes Python, CUDA libraries, Studio file readers and DFlash2 helpers. Model weights are separate. Keep your original GGUF shards, existing model folders and any cached vision projector when upgrading. The GitHub source archives omit the Windows runtime.
+Download **wizza-engine-v2.5.7-windows-x64.7z** under Assets, extract it into a fresh folder with 7-Zip and open **WIZZA.cmd**. The archive includes Python, CUDA libraries, Studio file readers and DFlash2 helpers.
+
+Download both [AtomicChat Qwen4 35B A3B AD-IQ4_XS](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF) files ([Part 1 · 22.63 GB](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/resolve/main/Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-00001-of-00002.gguf?download=true) and [Part 2 · 12.80 GB](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/resolve/main/Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-00002-of-00002.gguf?download=true)). Keep both in `models/qwen4-35b-a3b-iq4-xs-atomic` with their original names. Wizza reads from both files after setup.
+
+When upgrading, keep your model folders and any cached vision projector. The GitHub source archives omit the Windows runtime.

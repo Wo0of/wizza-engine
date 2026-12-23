@@ -10,7 +10,7 @@
 <p align="center">
   <a href="https://github.com/siriwiz/wizza-engine/releases/tag/v2.5.7"><img src="https://img.shields.io/badge/Release-v2.5.7-BEFF39?style=for-the-badge&amp;labelColor=141614&amp;logo=github&amp;logoColor=BEFF39" alt="Release v2.5.7"></a>
   <a href="https://github.com/siriwiz/wizza-engine/releases/download/v2.5.7/wizza-engine-v2.5.7-windows-x64.7z"><img src="https://img.shields.io/badge/Windows-CUDA%2012-DEF7A8?style=for-the-badge&amp;labelColor=141614&amp;logo=nvidia&amp;logoColor=DEF7A8" alt="Windows CUDA 12"></a>
-  <a href="https://huggingface.co/siriwiz/Qwen4-35B-A3B-Uncensored-Wizza-Pack"><img src="https://img.shields.io/badge/Models-Hugging%20Face-FFDC66?style=for-the-badge&amp;labelColor=141614&amp;logo=huggingface&amp;logoColor=FFDC66" alt="Models Hugging Face"></a>
+  <a href="https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF"><img src="https://img.shields.io/badge/Models-Hugging%20Face-FFDC66?style=for-the-badge&amp;labelColor=141614&amp;logo=huggingface&amp;logoColor=FFDC66" alt="Models Hugging Face"></a>
   <br>
   <a href="docs/hardware-tuning.md"><img src="https://img.shields.io/badge/AutoTune-Built%20in-BEFF39?style=for-the-badge&amp;labelColor=141614" alt="AutoTune Built in"></a>
   <a href="server/wizza_server.py"><img src="https://img.shields.io/badge/API-OpenAI%20%2B%20Anthropic-DEF7A8?style=for-the-badge&amp;labelColor=141614" alt="API OpenAI + Anthropic"></a>
@@ -29,14 +29,14 @@ On an RTX 4070 SUPER 12 GB, Qwen4 IQ4_XS Native High reached **186.94 tok/s** po
 
 | Model | Edition | Files |
 | --- | --- | --- |
-| Qwen4 35B A3B | [AtomicChat · Uncensored](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF) | [Wizza Pack · IQ4_XS](https://huggingface.co/siriwiz/Qwen4-35B-A3B-Uncensored-Wizza-Pack) |
+| Qwen4 35B A3B | [AtomicChat · Uncensored](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF) | AD-IQ4_XS · [Part 1 · 22.63 GB](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/resolve/main/Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-00001-of-00002.gguf?download=true) · [Part 2 · 12.80 GB](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/resolve/main/Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-00002-of-00002.gguf?download=true) |
 | Qwen3.8 Flash-Next | [SC117 · Abliterated](https://huggingface.co/SC117/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF) | [IQ2_XS · Both parts](https://huggingface.co/SC117/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF/tree/main/IQ2_XS) |
 | Muse Glimmer 1.5 30B | [AtomicChat · Uncensored](https://huggingface.co/AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF) | [IQ2_S · GGUF](https://huggingface.co/AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF/blob/main/Muse-Glimmer-1.5-30B-Uncensored-IQ2_S.gguf) |
 | Mistral 5 Nano 95B A7B | [AtomicChat · Uncensored](https://huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-Preview-Uncensored-GGUF) | [IQ2_XXS · GGUF](https://huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-Preview-Uncensored-GGUF/blob/main/NemoChonk-Nano-95B-A7B-Preview-Uncensored-IQ2_XXS/NemoChonk-Nano-95B-A7B-Preview-Uncensored-IQ2_XXS.gguf) |
 
 ## Installation
 
-The Qwen4 setup below requires Windows 10 or 11 (64-bit), an NVIDIA GPU with a current driver and 50 GB of free space.
+The Windows setup below requires Windows 10 or 11 (64-bit), an NVIDIA GPU with a current driver and 50 GB of free space.
 
 **1. Download [Wizza for Windows](https://github.com/siriwiz/wizza-engine/releases/download/v2.5.7/wizza-engine-v2.5.7-windows-x64.7z)**
 
@@ -44,7 +44,7 @@ Extract the archive with [7-Zip](https://www.7-zip.org/) and open PowerShell in 
 
 **2. Add a model**
 
-Place your existing model in its own folder under [models/](models/README.md). Keep split model files together. For a first installation, download the [Qwen4 35B IQ4_XS pack](https://huggingface.co/siriwiz/Qwen4-35B-A3B-Uncensored-Wizza-Pack/tree/main) into `models/qwen4-35b-a3b`, preserving the pack folders.
+Download both [AtomicChat Qwen4 35B A3B AD-IQ4_XS](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF) files ([Part 1 · 22.63 GB](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/resolve/main/Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-00001-of-00002.gguf?download=true) and [Part 2 · 12.80 GB](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/resolve/main/Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-00002-of-00002.gguf?download=true)). Keep both in `models/qwen4-35b-a3b-iq4-xs-atomic` with their original names. Wizza reads from both files after setup. If you already have the GGUF files, you can select their existing folder in the launcher.
 
 **3. Open WIZZA.cmd**
 
@@ -106,9 +106,9 @@ cd wizza-engine
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -U huggingface_hub jinja2 regex numpy
-hf download siriwiz/Qwen4-35B-A3B-Uncensored-Wizza-Pack --local-dir models/qwen4-35b-a3b
+hf download AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF --include 'Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-*-of-00002.gguf' --local-dir models/qwen4-35b-a3b-iq4-xs-atomic
 CUDA_ARCHS=native bash native-v2/build-dgx-spark.sh q4_lite
-./start-wizza-linux.sh focus
+bash start-wizza-linux.sh models/qwen4-35b-a3b-iq4-xs-atomic
 ```
 
 Open [localhost:8090](http://127.0.0.1:8090/) once the engine is ready.

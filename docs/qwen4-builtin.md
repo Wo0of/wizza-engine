@@ -1,13 +1,13 @@
 # Qwen4 offline startup
 
-Place all GGUF shards for one Qwen4-35B-A3B target in a dedicated directory under models. Keep their original names. Start WIZZA.cmd and select that model. The equivalent command from the installation folder is `WIZZA.cmd run models\my-qwen4`.
+Download both [AtomicChat Qwen4 35B A3B AD-IQ4_XS](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF) files ([Part 1 · 22.63 GB](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/resolve/main/Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-00001-of-00002.gguf?download=true) and [Part 2 · 12.80 GB](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/resolve/main/Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-00002-of-00002.gguf?download=true)). Keep both in `models/qwen4-35b-a3b-iq4-xs-atomic` with their original names. Wizza reads from both files after setup. Start `WIZZA.cmd` and select the model, or run `.\WIZZA.cmd run models/qwen4-35b-a3b-iq4-xs-atomic`.
 
 ## What to keep
 
 - Keep the runtime, including `bin/qwen4-dflash2-v1.zip`. The archive contains a separately trained Q4 drafter, draft vocabulary, configuration and seed profile. It ships alongside the executable. No network or other target model folder is needed for stock assets.
 - Keep every original shard. A curated trunk-only GGUF also needs its matching .ple file. Removing that table destroys data needed to run that trunk.
 - With the engine stopped, the stock `models/_shared/qwen4-35b-a3b` directory is disposable. Back up custom assets before deleting them. Other families have their own requirements.
-- Pack files and the target-specific PLE conversion are cached beside the target. Rebuilding the tested raw IQ4_XS takes about 17 GiB of additional disk, plus temporary buffers. Allow more for other layouts.
+- The [direct GGUF path](qwen4-direct-pack.md) uses both original shards and stores indexes and small dense weights in the pack folder. Compatibility conversions can require extra disk space for a PLE table and projections.
 
 ## What is automatic
 
