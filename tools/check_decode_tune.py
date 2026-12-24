@@ -80,7 +80,13 @@ class AdaptiveTest(unittest.TestCase):
                     self.assertEqual('cache' in names, cc == 89)
                     for name in names:
                         plan = tune.variant(cfg, name)
-                        self.assertEqual(plan['args'][:len(cfg['args'])], cfg['args'])
+                        expected = cfg['args'].copy()
+                        if name == 'confidence':
+                            expected[expected.index('--draft-conf')+1] = '0.20'
+                        if name == 'locality':
+                            expected[expected.index('--host-core')+1] = 'first'
+                            expected[expected.index('--pool-workers')+1] = str(report.pool_workers-1)
+                        self.assertEqual(plan['args'][:len(expected)], expected)
                         self.assertEqual(plan['exe'], cfg['exe'])
 
     def test_manual_controls(self):
@@ -106,7 +112,7 @@ class AdaptiveTest(unittest.TestCase):
                           ('multi_gpu_indices',[0,1]),('pool_workers',1)]:
             with patch.object(self.report,key,value):
                 self.assertFalse(self.options())
-        for key,value in [('vram_free_mib',2000),('name','NVIDIA GTX 1080')]:
+        for key,value in [('vram_free_mib',2000),('cc_major',6)]:
             with patch.object(self.gpu,key,value):
                 self.assertFalse(self.options())
 
@@ -151,6 +157,74 @@ class AdaptiveTest(unittest.TestCase):
         (self.root/'pack/index.txt').write_bytes(b'new pack')
         self.assertNotEqual(path,key())
 
+    def test_memory_pressure_invalidates_profile(self):
+        def key():
+            return tune._cache_path(self.cfg, self.report, self.root, self.options())
+        before = key()
+        with patch.object(self.gpu, 'vram_free_mib', 9300):
+            self.assertNotEqual(before, key())
+
+    def test_legacy_baseline_must_match_local_measurement(self):
+        self.cfg['env']['WIZZA_SPEC_FIXED_TABLE'] = 'legacy'
+        hw = self.report.hardware
+        def matched():
+            return tune.previous_measurement(self.cfg, hw, self.gpu, self.root)
+        self.assertFalse(matched())
+        names = ['pool','cache','fine']
+        path = tune._cache_path(self.cfg,self.report,self.root,names,legacy=True)
+        first = {name: rows(100) for name in ['stock',*names]}
+        data = dict(key=path.stem, trials=[first,{}])
+        tune._write(path,data)
+        self.assertTrue(matched())
+        with patch.object(hw, 'cpu_brand', 'new CPU'):
+            self.assertFalse(matched())
+        data['load_failed'] = True
+        tune._write(path,data)
+        self.assertFalse(matched())
+
+    def test_iq_hint_changes_only_prefetch(self):
+        self.cfg['args'][self.cfg['args'].index('--native')+1] = 'model-AD-IQ4_XS-00001.gguf'
+        self.assertIn('iq-prefetch', self.options())
+        expected = copy.deepcopy(self.cfg)
+        expected['env']['WIZZA_IQ_PREFETCH'] = '4096'
+        self.assertEqual(tune.variant(self.cfg, 'iq-prefetch'), expected)
+        def key(legacy):
+            return tune._cache_path(self.cfg, self.report, self.root, ['pool'], legacy=legacy)
+        saved, active = key(True), key(False)
+        with patch.dict(os.environ, {'WIZZA_IQ_PREFETCH':'4096'}):
+            self.assertNotIn('iq-prefetch', self.options())
+            self.assertEqual(saved, key(True))
+            self.assertNotEqual(active, key(False))
+        with patch.dict(os.environ, {'WIZZA_SPEC_COST':'1'}):
+            self.assertNotEqual(saved, key(True))
+        self.cfg['env']['WIZZA_IQ_PREFETCH'] = '0'
+        self.assertEqual(saved, key(True))
+        self.assertNotEqual(active, key(False))
+        self.assertNotIn('iq-prefetch', self.options())
+
+    def test_cannot_compare_different_cache_or_kernel(self):
+        a, b = rows(100), rows(90)
+        a[0]['native'] = dict(slots=3329, kdown=True)
+        for native in [dict(slots=3455, kdown=True), dict(slots=3329, kdown=False), {}]:
+            b[0]['native'] = native
+            self.assertFalse(tune._paired(a, b))
+        b[0]['native'] = dict(a[0]['native'])
+        self.assertTrue(tune._paired(a, b))
+
+    def test_calibration_budget_keeps_stock(self):
+        elapsed = [0]
+        def measure(*args):
+            elapsed[0] += 75
+            return rows(100)
+        with patch('wizza_tokenizer.WizzaTokenizer', return_value=object()), patch.object(
+                tune,'measure',side_effect=measure) as m, patch.object(
+                tune.time,'monotonic',side_effect=lambda:elapsed[0]):
+            for _ in range(2):
+                result=tune.tune(self.cfg,self.raw,self.report,self.root,lambda _:None)
+                self.assertIs(result,self.cfg)
+            self.assertEqual(m.call_count,1)
+            self.assertTrue(self.report.warnings)
+
     def test_cached_selection_and_bad_cache(self):
         def start():
             return tune.tune(self.cfg,self.raw,self.report,self.root,lambda _:None)
@@ -186,6 +260,39 @@ class AdaptiveTest(unittest.TestCase):
         def changed(name,seed):
             return rows(100 if name=='stock' else 90,'b' if name!='stock' and seed==73 else 'a')
         self.assertEqual(tune.choose(tune.calibrate(['pool'],changed),self.options()),'stock')
+
+    def test_anonymous_and_manual(self):
+        self.gpu.name = 'opaque'
+        self.report.hardware.cpu_brand = 'opaque'
+        self.cfg['args'].extend(['--draft-conf', '0.32'])
+        self.assertIn('confidence', self.options())
+        self.assertIn('verify', self.options())
+        self.assertEqual(tune.variant(self.cfg, 'confidence')['env'], self.cfg['env'])
+        self.assertEqual(tune.variant(self.cfg, 'verify')['args'], self.cfg['args'])
+        for opt in ('WIZZA_DF2_PHASE', 'WIZZA_DF2_ADAPTIVE', 'WIZZA_SPEC_FIXED_TABLE'):
+            with patch.dict(os.environ, {opt:'0'}):
+                self.assertNotIn('confidence', self.options())
+                self.assertNotIn('verify', self.options())
+
+    def test_fused_and_subtask_regression(self):
+        a, b = rows(100), rows(90)
+        a[0]['native'] = tune.kernel_status('prompt kernels: chunks of 1024 tokens or more run 40 of 40 layers on the fused kernels')
+        b[0]['native'] = dict(a[0]['native'], fused=[39,40])
+        self.assertFalse(tune._paired(a,b))
+        b[0]['native'] = dict(a[0]['native'], fused=[40,40])
+        self.assertTrue(tune._paired(a,b))
+        pair = dict(stock=rows(100),pool=rows([101,90,90]))
+        self.assertEqual(tune.choose([pair,pair],['pool']), 'stock')
+
+    def test_prefill_cannot_mask_regression(self):
+        a, b = rows(100), rows(90)
+        for row in a + b:
+            row['prefill_ms'] = 10
+        b[2]['prefill_ms'] = 50
+        pair = dict(stock=a, pool=b)
+        self.assertEqual(tune.choose([pair, pair], ['pool']), 'stock')
+        b[2]['prefill_ms'] = float('nan')
+        self.assertFalse(tune._paired(a, b))
 
     def test_probe_error(self):
         with patch('wizza_tokenizer.WizzaTokenizer', return_value=object()), patch.object(

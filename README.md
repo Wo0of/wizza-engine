@@ -8,8 +8,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/siriwiz/wizza-engine/releases/tag/v2.5.7"><img src="https://img.shields.io/badge/Release-v2.5.7-BEFF39?style=for-the-badge&amp;labelColor=141614&amp;logo=github&amp;logoColor=BEFF39" alt="Release v2.5.7"></a>
-  <a href="https://github.com/siriwiz/wizza-engine/releases/download/v2.5.7/wizza-engine-v2.5.7-windows-x64.7z"><img src="https://img.shields.io/badge/Windows-CUDA%2012-DEF7A8?style=for-the-badge&amp;labelColor=141614&amp;logo=nvidia&amp;logoColor=DEF7A8" alt="Windows CUDA 12"></a>
+  <a href="https://github.com/siriwiz/wizza-engine/releases/tag/v2.5.8"><img src="https://img.shields.io/badge/Release-v2.5.8-BEFF39?style=for-the-badge&amp;labelColor=141614&amp;logo=github&amp;logoColor=BEFF39" alt="Release v2.5.8"></a>
+  <a href="https://github.com/siriwiz/wizza-engine/releases/download/v2.5.8/wizza-engine-v2.5.8-windows-x64.7z"><img src="https://img.shields.io/badge/Windows-CUDA%2012-DEF7A8?style=for-the-badge&amp;labelColor=141614&amp;logo=nvidia&amp;logoColor=DEF7A8" alt="Windows CUDA 12"></a>
   <a href="https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF"><img src="https://img.shields.io/badge/Qwen4-AtomicChat-FFDC66?style=for-the-badge&amp;labelColor=141614&amp;logo=huggingface&amp;logoColor=FFDC66" alt="Qwen4 on AtomicChat"></a>
   <br>
   <a href="docs/hardware-tuning.md"><img src="https://img.shields.io/badge/AutoTune-Built%20in-BEFF39?style=for-the-badge&amp;labelColor=141614" alt="AutoTune Built in"></a>
@@ -17,13 +17,11 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-ECEFED?style=for-the-badge&amp;labelColor=141614" alt="License MIT"></a>
 </p>
 
-## What's new in v2.5.7
+## What's new in v2.5.8
 
-Open a compatible [Qwen4 GGUF](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF) with **WIZZA.cmd**. Auto Pack can read the model directly from the original shards, and Adaptive AutoTune checks scheduling options against the default on eligible RTX systems. Qwen4 and Flash Next now check mixed quantization support by tensor layout.
+AutoTune now checks how much VRAM is free, how CPU cores share cache and which kernels the installed runtime supports. On eligible Qwen4 setups, it tests scheduling options against the local baseline before saving a change. The Windows package keeps the v2.5.7 native executables and the same generation settings.
 
-On an RTX 4070 SUPER 12 GB, [Qwen4 IQ4_XS](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF) Native High reached **186.94 tok/s** pooled decode across seven prompts, found **36/36** IDs through 128K and scored **268/300** on sampled questions. The original decode schedule won on this machine.
-
-[Release notes and test settings](docs/release-2.5.7.md) · [Benchmark JSON](benchmarks/qwen4-iq4-xs-native-high.json) · [Adaptive decode](docs/adaptive-decode.md) · [Studio files and vision](docs/release-2.5.6.md)
+[What’s new and how to upgrade](docs/release-2.5.8.md) · [Adaptive decode](docs/adaptive-decode.md) · [Native High benchmark](benchmarks/qwen4-iq4-xs-native-high.json) · [Studio files and vision](docs/release-2.5.6.md)
 
 ## Models
 
@@ -38,7 +36,7 @@ On an RTX 4070 SUPER 12 GB, [Qwen4 IQ4_XS](https://huggingface.co/AtomicChat/Qwe
 
 The Windows setup below requires Windows 10 or 11 (64-bit), an NVIDIA GPU with a current driver and 50 GB of free space.
 
-**1. Download [Wizza for Windows](https://github.com/siriwiz/wizza-engine/releases/download/v2.5.7/wizza-engine-v2.5.7-windows-x64.7z)**
+**1. Download [Wizza for Windows](https://github.com/siriwiz/wizza-engine/releases/download/v2.5.8/wizza-engine-v2.5.8-windows-x64.7z)**
 
 Extract the archive with [7-Zip](https://www.7-zip.org/) and open PowerShell in the folder containing `WIZZA.cmd`. The Windows download includes CUDA and separate offline DFlash2 helpers for Qwen4 and Flash Next.
 
@@ -101,7 +99,7 @@ Fast can use Q8 KV to save GPU memory. Answers may differ.
 With Git, Python 3.10+, CMake, Ninja and the NVIDIA CUDA Toolkit installed, run the following commands.
 
 ```bash
-git clone --depth 1 --branch v2.5.7 https://github.com/siriwiz/wizza-engine.git
+git clone --depth 1 --branch v2.5.8 https://github.com/siriwiz/wizza-engine.git
 cd wizza-engine
 python3 -m venv .venv
 source .venv/bin/activate

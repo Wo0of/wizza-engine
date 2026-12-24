@@ -1,5 +1,6 @@
 """Check the Ada schedule independently of GPU and model availability."""
 import copy
+import struct
 import os
 from pathlib import Path
 import sys
@@ -38,7 +39,7 @@ class AdaSchedule(unittest.TestCase):
             tune._set_arg(cfg["args"], k, val)
         before = copy.deepcopy(cfg)
         changes = []
-        tune._ada_schedule(cfg, raw, self.hw, self.gpu, calibration, changes, flash=flash, root=Path.cwd())
+        tune._rtx_schedule(cfg, raw, self.hw, self.gpu, calibration, changes, flash=flash, root=Path.cwd())
 
         if not changes:
             self.assertEqual(before, cfg)
@@ -68,7 +69,8 @@ class AdaSchedule(unittest.TestCase):
                 module.verified_allbits.return_value = None
                 self.assertFalse(self.plan(flash=flash, mode=None, auto=True))
                 module.verified_allbits.return_value = alt
-                self.assertEqual(bool(self.plan(flash=flash, mode=None, auto=True)), not flash)
+                # A fresh machine must measure before using the legacy schedule.
+                self.assertFalse(self.plan(flash=flash, mode=None, auto=True))
                 self.assertTrue(self.plan(flash=flash, mode="1", auto=True))
                 self.assertFalse(self.plan(flash=flash, mode="0", auto=True))
                 with patch.object(self.gpu, "vram_free_mib", 6100):
@@ -99,7 +101,11 @@ class AdaSchedule(unittest.TestCase):
                 total += 256 * stride
             index = pack / "native_experts.txt"
             index.write_text(f"# n_expert 256, total {total}\n" + "\n".join(rows))
+            profile = pack / 'profile.bin'
+            profile.write_bytes(struct.pack("<4s5I", b"STRP", 1, 40, 256, 10240, 10240) +
+                                b"".join(struct.pack("<HH", n%40, n//40) for n in range(10240)))
             raw = dict(exe="bin/wizza-engine-allbits.exe", env={}, args=[
+                "--expert-profile", str(profile),
                 "--pack", str(pack), "--kv", "int8", "--kv-grow", "--expert-cache", "auto",
                 "--max-context", "262144", "--vram-reserve-mib", "512"])
             self.gpu.vram_free_mib = 10700
@@ -130,9 +136,13 @@ class AdaSchedule(unittest.TestCase):
             run(False)
 
     def test_different_hardware(self):
-        for sm in (75, 86, 90, 120):
+        self.hw.cpu_brand = "anonymous"
+        self.gpu.name = "anonymous"
+        for sm in (75, 86, 89, 120):
             self.gpu.cc = sm
-            self.assertFalse(self.plan())
+            self.assertEqual(self.plan(), ("5", "first", "0.20"))
+        self.gpu.cc = 70
+        self.assertFalse(self.plan())
         self.gpu.cc = 89
         self.hw.l3_cores = 12
         self.assertFalse(self.plan(flash=True))

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# WIZZA ENGINE v2.5.7 — LINUX & NVIDIA DGX SPARK LAUNCHER
+# WIZZA ENGINE v2.5.8 — LINUX & NVIDIA DGX SPARK LAUNCHER
 # ==============================================================================
 # Auto-detects RTX 20/30/40/50, A100, H100/H200, B100/B200, and DGX Spark GB10
 # (sm_121, 128 GB Unified Memory) via wizza_autotune.py and starts the API server.

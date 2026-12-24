@@ -1,5 +1,5 @@
 {
-  "engine_brand": "WIZZA ENGINE v2.5.7 — HYPERCORE",
+  "engine_brand": "WIZZA ENGINE v2.5.8 — HYPERCORE",
   "exe": "bin/wizza-engine.exe",
   "auto_tune": true,
   "lib_dirs": [

@@ -1,5 +1,6 @@
 """Synthetic RTX Focus planner checks, including a damaged index and opt-outs."""
 import os
+import struct
 import sys
 import tempfile
 import unittest
@@ -24,6 +25,10 @@ class RTX(unittest.TestCase):
             f"{i} 13 14 {i*2301952*256} 2301952 0 1 2" if i < 10 else
             f"{i} 12 13 {(10*2301952+(i-10)*1900544)*256} 1900544 0 1 2"
             for i in range(40)))
+        self.profile = self.pack / "profile.bin"
+        self.profile.write_bytes(struct.pack("<4s5I", b"STRP", 1, 40, 256, 10240, 10240) +
+                                 b"".join(struct.pack("<HH", (n%4)*10 + (n%40)//4, n//40) for n in range(10240)))
+        tune._set_arg(self.args, "--expert-profile", str(self.profile))
         clean = patch.dict(os.environ, {k:v for k,v in os.environ.items()
                                          if not k.startswith(("WIZZA_", "CUDA_VISIBLE"))}, clear=True)
         clean.start()
@@ -54,7 +59,7 @@ class RTX(unittest.TestCase):
             self.assertEqual(cfg["env"]["WIZZA_DETERMINISTIC"],"1")
             self.assertEqual(cfg["env"]["WIZZA_PREFILL_CPU_SHARE"],"0")
             self.assertEqual(cfg["env"]["WIZZA_ADAPT_FETCH"],"0")
-            self.assertEqual(tune._get_arg(cfg["args"],"--expert-cache"),"2304")
+            self.assertEqual(tune._get_arg(cfg["args"],"--expert-cache"), str((5120<<20)//2301952))
         tune._set_arg(self.args, "--expert-cache", "1600")
         cfg = {"args":self.args, "env":{}, "exe":self.cfg["exe"]}
         gpu=card()
@@ -69,6 +74,33 @@ class RTX(unittest.TestCase):
         for k,v in (("WIZZA_EXP_MODE","8"), ("WIZZA_RTX_MODE","off"), ("WIZZA_CALIBRATION","0")):
             with patch.dict(os.environ, {k:v}):
                 self.assertNotIn("WIZZA_RTX_EXPERT_TUNE", self.plan()["env"])
+
+    def test_mixed_profile(self):
+        # 3 large and 9 small slots fit within 11 max-size units.
+        self.assertEqual(tune.mixed_capacity(self.pack, self.profile, 11*2301952),
+                         (11, 12, 3*2301952 + 9*1900544))
+        self.assertLess(tune.mixed_capacity(self.pack, self.profile, 11*2301952, 1<<20)[1], 12)
+        data = self.profile.read_bytes()
+        for broken in (data[:-1], data[:24]+data[28:32]+data[28:], data[:24]+bytes([99,0,0,0])+data[28:]):
+            self.profile.write_bytes(broken)
+            self.assertIsNone(tune.mixed_capacity(self.pack, self.profile, 10<<20))
+            with patch.dict(os.environ, {"WIZZA_RTX_MODE":"consistent"}):
+                self.assertEqual(tune._get_arg(self.plan()["args"], "--expert-cache"), "auto")
+
+    def test_partial_profile(self):
+        data = self.profile.read_bytes()
+        self.profile.write_bytes(data[:20] + struct.pack("<I", 2) + data[24:32])
+        self.assertEqual(tune.mixed_capacity(self.pack, self.profile, 12<<20),
+                         (2, 2, 2301952 + 1900544))
+        self.profile.write_bytes(data[:16] + struct.pack("<II", 1, 2) + data[24:32])
+        self.assertIsNone(tune.mixed_capacity(self.pack, self.profile, 12<<20))
+
+    def test_kernel_controls(self):
+        for arch in (75, 86, 89, 120):
+            cfg = self.plan(arch, name="anonymous")
+            self.assertEqual(cfg["env"].get("WIZZA_KDOWN") == "1", arch >= 80)
+            with patch.dict(os.environ, {"WIZZA_KDOWN":"0"}):
+                self.assertNotEqual(self.plan(arch)["env"].get("WIZZA_KDOWN"), "1")
 
     def test_sizes(self):
         self.assertEqual(tune._qwen4_expert_bytes(self.pack),20489175040)

@@ -1924,8 +1924,59 @@ def _qwen4_expert_bytes(pack: Path | None) -> int:
         return 0
 
 
+def mixed_capacity(pack, profile, budget_bytes, guard=0):
+    """Count real resident slots in profile order before the native free-memory clamp."""
+    if not _qwen4_expert_bytes(pack) or guard < 0 or not profile:
+        return None
+    try:
+        rows = (pack / "native_experts.txt").read_text(encoding="utf-8-sig").splitlines()[1:]
+        sizes = [int(row.split()[4]) for row in rows]
+        with profile.open("rb") as stream:
+            magic, version, layers, experts, limit, count = struct.unpack("<4s5I", stream.read(24))
+            if ((magic, version, layers, experts) != (b"STRP", 1, len(rows), 256)
+                    or not 0 < count <= limit <= layers * experts):
+                return None
+            data = stream.read(count * 4)
+        if len(data) != count * 4:
+            return None
+        order = list(struct.iter_unpack("<HH", data))
+        if len(set(order)) != count or any(l >= layers or e >= experts for l, e in order):
+            return None
+        unit = (max(sizes) + 255) & ~255
+        units = min(count, budget_bytes // unit)
+        used = slots = 0
+        for layer, _ in order:
+            stride = (sizes[layer] + guard + 255) & ~255
+            if used + stride > units * unit:
+                break
+            used += stride
+            slots += 1
+        return units, slots, used
+    except (OSError, ValueError, IndexError, struct.error):
+        return None
+
+
+def _cache_budget(cfg, root, pack, mib, changes):
+    args = cfg["args"]
+    if (mib <= 0 or _get_arg(args, "--expert-cache") != "auto"
+            or any(os.getenv(k, cfg["env"].get(k, "0")) != "0" for k in
+                   ("WIZZA_MMQ_DIRECT", "WIZZA_EXPERT_NIBBLE"))):
+        return False
+    profile = _resolve_model_path(_get_arg(args, "--expert-profile"), root)
+    result = mixed_capacity(pack, profile, int(mib * 2**20))
+    if not result:
+        return False
+    units, slots, used = result
+    if not 1 < units <= slots < 10240:
+        return False
+    _set_arg(args, "--expert-cache", str(units))
+    changes.append(f"Mixed profile: {units} max-size units, up to {slots} slots "
+                   f"({used / 2**20:.1f} MiB) before native memory checks")
+    return True
+
+
 def _stable_qwen4_schedule(cfg, gpu, root, changes):
-    """For the measured Ada IQ4_XS schedule only. Never change sampling or output limits."""
+    """Reconstruct the historical IQ4_XS plan for device-local cache migration only."""
     env, args = cfg["env"], cfg["args"]
     if (os.environ.get("WIZZA_ADA_STABLE", env.get("WIZZA_ADA_STABLE", "1")) == "0"
             or Path(cfg.get("exe", "")).name.lower() != "wizza-engine-allbits.exe"
@@ -1952,29 +2003,36 @@ def _stable_qwen4_schedule(cfg, gpu, root, changes):
             return
     except (OSError, ValueError, IndexError):
         return
-    _set_arg(args, "--expert-cache", "2800")
+    if not _cache_budget(cfg, root, pack, 5775, changes):
+        return
     # Freeze the two independent timing inputs: the prefill CPU share and
     # speculative window decisions (phase controller and suffix cost table).
-    # Medians in ms for widths 1..8, measured on RTX 4070 SUPER and 7900.
+    # Historical medians in ms for widths 1..8, used only to match the old fingerprint.
     env.update(WIZZA_PREFILL_CPU_SHARE="0", WIZZA_DF2_PHASE="0",
                WIZZA_SPEC_FIXED="1",
                WIZZA_SPEC_FIXED_TABLE="12.45,13.88,14.96,16.4,18.05,19.85,21.95,22.96")
-    changes.append("Qwen4 IQ4_XS: GPU prefill, measured DFlash2 costs and 2800 max-size expert units")
+    changes.append("Qwen4 IQ4_XS: GPU prefill, measured DFlash2 costs")
 
 
-def _ada_schedule(cfg, raw, hw, gpu, calibration, changes, *, flash, root=None):
+def _rtx_schedule(cfg, raw, hw, gpu, calibration, changes, *, flash, root=None):
     """Apply the measured model-specific schedule after calibration and hardware checks."""
     env, args = cfg["env"], cfg["args"]
     # Flash stays opt-in. It finished sooner but regressed in pooled decode.
     default = "1" if raw.get("_auto_ada") and not flash else "0"
     mode = os.environ.get("WIZZA_ADA_SCHEDULE", env.get("WIZZA_ADA_SCHEDULE", default))
-    if mode != "1" or calibration != "hardware plan":
+    if mode != "1" or calibration != "hardware plan" or os.environ.get("WIZZA_CALIBRATION") == "0":
         return
-    if (gpu.cc != 89 or gpu.is_uma or "RTX 4070 SUPER" not in gpu.name.upper()
-            or not 11.5 <= gpu.vram_total_gib < 12.5
-            or "AMD RYZEN 9 7900 " not in (hw.cpu_brand.upper() + " ") or hw.l3_cores != 6 or hw.physical_cores != 12
-            or hw.logical_cores != 24 or hw.is_hybrid_intel):
+    if (gpu.cc < 75 or gpu.cc not in ARCH_FAMILIES or gpu.is_uma or hw.l3_cores < 3
+            or hw.is_hybrid_intel):
         return
+    # Keep an existing verified profile only on the installation that measured it.
+    # Fresh machines start with their native plan and race candidates at service startup.
+    migrate = raw.get("_auto_ada") and not flash and "WIZZA_ADA_SCHEDULE" not in env and (
+        "WIZZA_ADA_SCHEDULE" not in os.environ)
+    target = cfg
+    cfg = copy.deepcopy(cfg)
+    env, args = cfg["env"], cfg["args"]
+    pending = []
     if (any(k in os.environ or k in env for k in ("WIZZA_DETERMINISTIC", "WIZZA_HOST_CORE",
             "WIZZA_POOL_WORKERS", "WIZZA_SPEC_FIXED", "WIZZA_PCIE_FRAC"))
             or os.environ.get("WIZZA_RTX_MODE", env.get("WIZZA_RTX_MODE", "auto")) != "auto"
@@ -1983,7 +2041,7 @@ def _ada_schedule(cfg, raw, hw, gpu, calibration, changes, *, flash, root=None):
             or env.get("WIZZA_VERIFY_DEVICE_HITS") != "1"):
         return
     required = {"--pcie-frac": "0", "--expert-cache": "auto", "--draft": "dflash2",
-                "--spec": "8", "--draft-cap": "8", "--host-core": "last", "--pool-workers": "6",
+                "--spec": "8", "--draft-cap": "8", "--host-core": "last", "--pool-workers": str(hw.l3_cores),
                 "--draft-conf": "0.30" if flash else "0.32"}
     if any(_get_arg(args, k) != val for k, val in required.items()):
         return
@@ -1997,13 +2055,16 @@ def _ada_schedule(cfg, raw, hw, gpu, calibration, changes, *, flash, root=None):
                 or gpu.vram_free_mib < 0.82 * gpu.vram_total_mib or hw.ram_avail_gib < (40 if flash else 28)):
             return
         # Defer format probing until after the hardware, opt-out and calibration guards.
-        from wizza_router import verified_allbits
+        if __package__:
+            from .wizza_router import verified_allbits
+        else:
+            from wizza_router import verified_allbits
         native = _resolve_model_path(_get_arg(args, "--native"), root)
         alt = verified_allbits(root, native, flash) if native is not None else None
         if not alt:
             return
         cfg["exe"] = alt
-        changes.append("Ada verified native runtime " + alt)
+        pending.append("Verified native runtime " + alt)
     # The native host also drains expert jobs. Count it in the shared L3 budget.
     _set_arg(args, "--host-core", "first")
     _set_arg(args, "--pool-workers", str(hw.l3_cores - 1))
@@ -2011,15 +2072,27 @@ def _ada_schedule(cfg, raw, hw, gpu, calibration, changes, *, flash, root=None):
     # controller still adjusts it online and the target checks every proposal.
     confidence = "0.28" if flash else "0.20"
     _set_arg(args, "--draft-conf", confidence)
-    changes.append("Ada DFlash2 · host and 5 expert workers on the first CCD, draft confidence " + confidence)
-    if not flash:
-        _stable_qwen4_schedule(cfg, gpu, root, changes)
+    pending.append(f"DFlash2 · host and {hw.l3_cores - 1} workers, draft confidence {confidence}")
+    if migrate:
+        _stable_qwen4_schedule(cfg, gpu, root, pending)
+        if __package__:
+            from .wizza_decode_tune import previous_measurement
+        else:
+            from wizza_decode_tune import previous_measurement
+        if not previous_measurement(cfg, hw, gpu, root):
+            return
+        pending.append("Retained previously measured local baseline")
+    target["args"][:] = args
+    target["env"].update(env)
+    if "exe" in cfg:
+        target["exe"] = cfg["exe"]
+    changes.extend(pending)
 
 
 def _rtx_plan(cfg, primary, root, changes, warnings, use_calibration):
     """Focus on one RTX. No sampling, context or speculative policy changes in auto."""
     env, args = cfg["env"], cfg["args"]
-    if (primary.cc not in (75, 86, 89, 120) or "RTX" not in primary.name.upper()
+    if (primary.cc not in (75, 86, 89, 120)
             or _get_arg(args, "--draft") != "dflash2" or primary.is_uma):
         return
     mode = os.environ.get("WIZZA_RTX_MODE", env.get("WIZZA_RTX_MODE", "auto")).lower()
@@ -2031,25 +2104,23 @@ def _rtx_plan(cfg, primary, root, changes, warnings, use_calibration):
         return
     changes.append(f"RTX sm_{primary.cc} · {size / 2**30:.2f} GiB of routed experts, "
                    "native allocator checks each profile slot against free VRAM")
+    # Turing has a separate kernel set. Never advertise K-down there.
+    if primary.cc == 75:
+        env.pop("WIZZA_KDOWN", None)
+    elif primary.cc >= 80:
+        for key in ("WIZZA_PF_FUSED", "WIZZA_PF_FUSED_KQ", "WIZZA_KDOWN"):
+            if key in os.environ:
+                env[key] = os.environ[key]
+            else:
+                env.setdefault(key, "1")
     if mode == "consistent":
         _set_arg(args, "--pcie-frac", "1")
         env.update(WIZZA_DETERMINISTIC="1", WIZZA_PREFILL_CPU_SHARE="0",
                    WIZZA_SPEC_FIXED="1", WIZZA_ADAPT_FETCH="0", WIZZA_RTX_EXPERT_TUNE="0")
-        # Fixed max-slot budget for a diagnostic run. The native allocator
-        # can still reduce it under pressure and packs actual strides in order.
-        # Reserve 7 GiB for non-expert allocations and desktop use, then round
-        # the capacity down in blocks of 128. Never replace a manual limit.
         if _get_arg(args, "--expert-cache") == "auto":
-            try:
-                rows = (pack / "native_experts.txt").read_text(encoding="utf-8-sig").splitlines()[1:]
-                stride = (max(int(row.split()[4]) for row in rows) + 255) & ~255
-                budget = min(primary.vram_total_mib - 7168, primary.vram_free_mib - 5120)
-                slots = ((budget << 20) // stride // 128) * 128
-                if 1024 <= slots < 40 * 256:
-                    _set_arg(args, "--expert-cache", str(slots))
-                    changes.append(f"RTX consistency · fixed budget of {slots} max-size expert slots")
-            except (OSError, ValueError, IndexError, ZeroDivisionError):
-                warnings.append("Could not read expert stride, retaining native cache sizing")
+            budget = min(primary.vram_total_mib - 7168, primary.vram_free_mib - 5120)
+            if not _cache_budget(cfg, root, pack, budget, changes):
+                warnings.append("Mixed profile unavailable or guarded, retaining native cache sizing")
         changes.append("RTX consistency diagnostic · fixed draft costs and GPU expert misses")
         return
     if not use_calibration or os.environ.get("WIZZA_CALIBRATION") == "0":
@@ -2797,7 +2868,7 @@ def auto_tune_config(
         calibration = (apply_calibration(cfg, hw, primary, wizza_root, changes, warnings, flash=is_flashnext)
                        if use_calibration else "bypassed")
     if (calibration == "hardware plan" and not is_flashnext and not peers and preset == "focus"
-            and "AMD" in hw.cpu_brand.upper() and 6 <= hw.l3_cores < pool_w):
+            and not hw.is_hybrid_intel and 6 <= hw.l3_cores < pool_w):
         # Avoid spanning a second CCD for a handful of cache misses. A measured plan takes precedence.
         _set_arg(args, "--pool-workers", str(hw.l3_cores))
         changes.append(f"MoE workers limited to one shared L3 domain ({hw.l3_cores} cores)")
@@ -2814,7 +2885,7 @@ def auto_tune_config(
     if preset == "focus" and not is_flashnext and not peers and not no_df2:
         _rtx_plan(cfg, primary, wizza_root, changes, warnings, use_calibration)
     if use_calibration and not peers and (is_flashnext or (preset == "focus" and not no_df2)):
-        _ada_schedule(cfg, raw_cfg, hw, primary, calibration, changes, flash=is_flashnext, root=wizza_root)
+        _rtx_schedule(cfg, raw_cfg, hw, primary, calibration, changes, flash=is_flashnext, root=wizza_root)
     if no_df2:
         drafter_label = "Native MTP" if "--mtp" in args else "Native target only"
     elif preset == "focus":
@@ -2900,7 +2971,7 @@ def _cli_main(argv: list[str] | None = None) -> int:
     import json
 
     root = Path(__file__).resolve().parents[1]
-    ap = argparse.ArgumentParser(description="Wizza Engine v2.5.7 — Smart Auto-Hardware Tuner Diagnostic")
+    ap = argparse.ArgumentParser(description="Wizza Engine v2.5.8 — Smart Auto-Hardware Tuner Diagnostic")
     ap.add_argument("--config", default=str(root / "config" / "wizza-qwen4-turbo.json"))
     ap.add_argument("--json", action="store_true", help="Print structured JSON report")
     ap.add_argument("--summary", action="store_true", help="Print compact 2-line hardware summary for CMD menu")
