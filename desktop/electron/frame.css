@@ -1,0 +1,195 @@
+/* Native Electron caption overlay reserves the Windows button area. */
+/* Light surfaces mirror the dark values. Brand colors stay shared. */
+:root{
+  --caption:env(titlebar-area-height,32px);--gutter:9px;
+  --paper:var(--surface);--side:var(--shell);
+  --shell:#efefef;--surface:#f3f3f2;--rim:#d3d3d1;--panel:#e8e8e6;
+  --hover:#dededd;--line:#d7d7d6;--edge:#cbcbca;--quiet:#6c6c6b;--sub:#4c4c4b
+}
+:root.dark{
+  --paper:var(--surface);--side:var(--shell);
+  --shell:#101010;--surface:#0c0c0d;--rim:#2c2c2e;--panel:#171719;
+  --hover:#212122;--line:#282829;--edge:#343435;--quiet:#939394;--sub:#b3b3b4
+}
+body{background:var(--shell);overflow:hidden}
+#workspace #view-chat{background:var(--surface)}
+.dark #workspace .empty #pixelSky{mix-blend-mode:screen}
+#windowBar{height:var(--caption);width:env(titlebar-area-width,calc(100% - 138px));display:flex;align-items:center;color:var(--sub);background:var(--shell);padding:0 8px;gap:1px;user-select:none;-webkit-app-region:drag}
+#windowBar button{width:29px;height:25px;display:flex;align-items:center;justify-content:center;color:inherit;background:none;flex:none;border:0;padding:0;border-radius:6px;cursor:default;-webkit-app-region:no-drag}
+#windowBar button:hover:enabled,#windowBar button:focus-visible,#windowBar button:has(+ :popover-open){background:var(--hover);color:var(--ink)}
+#windowBar #frameSidebar{margin-right:5px}
+#windowBar button:disabled{opacity:.29}
+#windowBar .dragSpace{flex:1;align-self:stretch}
+#workspace{height:calc(100dvh - var(--caption));padding:0 var(--gutter) var(--gutter) 0}
+#workspace.hide-left{padding-left:var(--gutter)}
+#workspace main{border:1px solid var(--rim);border-radius:21px;overflow:hidden;background:var(--surface);isolation:isolate}
+#workspace main header{height:56px;background:var(--surface);border-bottom:1px solid var(--rim);gap:8px;padding:0 18px 0 13px}
+#workspace main header #btnToggleSidebar,#workspace #collapse{display:none!important}
+#workspace #sidebar{background:var(--shell);border-right:0;width:254px;padding:0 12px 5px;gap:5px}
+#workspace .brand{height:68px;padding-left:5px}
+
+:root:not(.dark) ::selection{background:var(--key);color:#111607}
+#workspace .brand .brand-type{width:91px}
+#workspace .brand img{width:32px}
+#workspace #btnNewChat{height:42px;justify-content:flex-start;gap:10px;background:var(--panel);border:1px solid var(--line);border-radius:11px;color:var(--ink);font-weight:550;font-size:13px;box-shadow:0 3px 14px #0001}
+#workspace #btnNewChat:hover{background:var(--hover)}
+#workspace #btnNewChat kbd{margin-left:auto;background:none;color:var(--quiet);border:1px solid var(--edge)}
+#workspace #sidebar .cap{font-size:10px;font-weight:620;letter-spacing:.055em}
+#workspace #sidebar .nav-tab,#workspace #sidebar .session-item{min-height:32px;border-radius:8px;font-size:12.5px}
+#workspace .search{border-radius:9px;background:transparent}
+#workspace #sidebar .nav-tab.active{background:var(--hover);color:var(--ink)}
+#workspace #localLibrary{gap:9px;font-size:13px;padding-inline:9px}
+#workspace header #modelStateButton,#workspace header #btnToggleTelemetry,#workspace header #deskPower{height:34px;border-radius:10px}
+#workspace .dock{width:min(1000px,calc(100% - 84px))}
+#workspace #messageList{width:min(960px,calc(100% - 104px))}
+#messageList .code-block-wrap,#messageList .code-block-bar{border:0}
+#workspace #view-chat.empty .dock{width:min(800px,calc(100% - 76px))}
+#workspace #view-chat .composer{background:var(--composer);border:0;border-radius:20px;box-shadow:none;transition:none;padding:13px 15px 12px}
+#workspace #chatInput{font-size:15px;min-height:39px;padding:2px 3px}
+#workspace .empty #chatInput{min-height:53px}
+#workspace #chatScroll{scrollbar-color:var(--edge) transparent;scrollbar-width:thin}
+@media(max-width:1100px){#workspace main header{padding:0 9px;gap:3px}#workspace #localLibrary{font-size:12px;padding:0 5px}#workspace .dock{width:calc(100% - 40px)}#workspace #messageList{width:calc(100% - 52px)}}
+@media(max-width:850px){#workspace{padding-left:var(--gutter)}#workspace #sidebar,#workspace #shade{top:var(--caption)}#workspace #sidebar{border-right:1px solid var(--rim)}}
+
+
+/* Inline quick settings */
+#workspace header #quickToggle{display:grid;place-items:center;flex:none;padding:0;width:34px;height:34px;border-radius:10px;color:var(--sub)}
+#workspace header #quickToggle svg{width:18px;height:18px}
+#quickToggle:hover{background:var(--hover)}
+#workspace header #quickToggle[aria-expanded=true]{color:var(--accent);background:var(--tone)}
+#workspace main{--railWidth:clamp(282px,24vw,348px);display:grid;grid-template-columns:minmax(0,1fr) 0px;grid-template-rows:56px minmax(0,1fr);transition:grid-template-columns .18s ease-out}
+#workspace main:has(#quickPanel:not([inert])){grid-template-columns:minmax(0,1fr) var(--railWidth)}
+#workspace main>header{grid-area:1/1/2/-1;min-width:0}
+#workspace main>.view-pane{grid-area:2/1;min-width:0}
+#quickPanel{grid-area:2/2;min-width:0;overflow:hidden;background:var(--side)}
+.quickGrid{display:flex;flex-direction:column;height:100%;width:var(--railWidth);font-size:12px;line-height:1.4;border-left:1px solid var(--rim)}
+.quickHeading,.quickTitle{display:flex;align-items:center;justify-content:space-between}
+.quickHeading{flex:none;padding:14px 14px 10px 18px;font-size:16px;font-weight:600;letter-spacing:-.025em}
+.quickHeading button{color:var(--sub);display:grid;place-items:center;width:26px;height:26px;border-radius:7px;padding:0}
+.quickHeading button:hover{color:var(--ink);background:var(--hover)}
+.quickTitle{gap:8px;min-height:22px;margin-bottom:8px;font-size:12px}
+.quickTitle strong{font-size:13px;font-weight:580}
+#quickPanel [hidden]{display:none!important}
+#quickPanel :is(#settings,#telemetryRail){--pad:18px;min-height:0;flex:1;width:100%;max-height:none;border:0;border-radius:0;box-shadow:none;background:none}
+#quickPanel #settings{display:flex;flex-direction:column}
+#quickPanel #settings .tabs{gap:18px}
+#quickPanel #settings .tabs button{font-size:12px;gap:5px;padding:6px 0 11px}
+#quickPanel #settings .tabs svg{width:14px}
+#quickPanel #settingsBody,#quickPanel #telemetryRail{padding:14px var(--pad) 20px;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:var(--edge) transparent}
+#quickPanel #settingsBody{font-size:12px;flex:1}
+#quickPanel .quickContext{padding-bottom:15px;border-bottom:1px solid var(--rim);margin-bottom:14px}
+#quickPanel #settings h3,#quickPanel #telemetryRail h3{font:580 13px/1.4 var(--sans);letter-spacing:0;color:var(--ink)}
+#quickPanel #cfgEffort{font-size:12px;background:var(--panel);border:0;min-width:124px;height:31px;padding:0 8px}
+#quickPanel #settings .motion-setting{font-size:12px;gap:8px}
+#quickPanel #settings .motion-setting small,#quickPanel #samplingInfo{font-size:11px;color:var(--sub);line-height:1.45}
+#quickPanel #settings .divided{margin-top:14px;padding-top:14px}
+#quickPanel #btnResetSampling{color:var(--sub);border:0;padding:2px 4px;font-size:11.5px}
+#quickPanel #btnResetSampling:hover{color:var(--accent)}
+#quickPanel #gen>label:has(input[type=range]){grid-template-columns:80px minmax(0,1fr) 44px;min-height:35px;gap:9px;color:var(--sub)}
+#quickPanel #gen .param{font-size:12px}
+#quickPanel #gen output{font:11.5px/22px var(--mono)}
+#quickPanel #gen input[type=range]{min-width:0;cursor:pointer}
+#quickPanel #gen input[type=range]:disabled{cursor:default}
+#quickPanel #settings .sampling-row{display:grid;grid-template-columns:1fr;gap:9px;margin:14px 0}
+#quickPanel .sampling-row>div,#extraSampling label{display:flex;align-items:center;justify-content:space-between;font-size:12px;gap:4px;color:var(--sub)}
+#quickPanel #settings .stepper{margin:0;gap:0;padding:3px;border-radius:8px;min-width:0;width:57%;background:var(--panel);border:1px solid transparent}
+#quickPanel #settings .stepper input::placeholder{font:11px var(--sans);color:var(--quiet)}
+#quickPanel #settings .stepper:focus-within,#quickPanel #settings #extraSampling input:focus{border-color:var(--accent);outline:none;box-shadow:none}
+#quickPanel #settings .stepper:has(input:invalid),#quickPanel #settings #extraSampling input:invalid{border-color:var(--danger)}
+#quickPanel #settings .stepper input,#quickPanel #settings #extraSampling input{font:12px var(--mono);width:0;min-width:0;padding:3px}
+#quickPanel #settings .stepper button{height:23px;width:22px;padding:0}
+#quickPanel #extraSampling{margin-top:9px}
+#extraSampling summary{display:flex;align-items:center;justify-content:space-between;color:var(--sub);cursor:pointer;padding:5px 0}
+#extraSampling summary:after{content:"";border:solid currentColor;border-width:0 1.5px 1.5px 0;width:6px;height:6px;transform:rotate(45deg);margin-right:7px}
+#extraSampling[open] summary:after{transform:rotate(225deg)}
+#extraSampling summary:hover{color:var(--ink)}
+#quickPanel #settings #extraSampling input{width:86px;border:1px solid transparent;border-radius:7px;background:var(--panel);padding:6px 8px;margin-top:5px}
+#quickPanel #settings #sysPresets{width:100%;display:grid;grid-template-columns:repeat(4,1fr);gap:3px}
+#quickPanel #settings .chip{font-size:11px;padding:6px 0;justify-content:center;border:0}
+#quickPanel #settings .chip.active{background:var(--tone);color:var(--accent)}
+#quickPanel #settings :is(#connect input,#cfgSystemPrompt){width:100%;min-width:0;background:var(--panel);border:0;font-size:12px}
+#quickPanel #connect .setting-head{flex-wrap:wrap;gap:6px}
+#quickPanel #connect label{display:grid;min-width:0}
+#quickPanel #telemetryRail{padding-top:6px;font-variant-numeric:tabular-nums}
+#quickPanel #hudTpsBadge{font:600 29px/1.3 var(--sans);letter-spacing:-.045em;text-transform:none;margin:0 0 16px}
+#railPhase{color:var(--sub);font-size:11.5px}
+#railStats{display:grid;grid-template-columns:1fr auto;margin:0;gap:9px;font-size:12px}
+#railStats dt,#telemetryRail .param{color:var(--sub)}
+#railStats dd{margin:0;text-align:right}
+#railWarning{color:var(--sub);font-size:12px;line-height:1.5;background:var(--panel);border-radius:9px;padding:10px 12px;margin-top:16px}
+#quickPanel #telemetryRail h3{padding-top:15px;border-top:1px solid var(--rim);margin:18px 0 12px}
+#telemetryRail .param{font-size:12px;gap:4px;flex-wrap:wrap;margin:13px 0 6px}
+#telemetryRail .param output{font:11.5px/1.4 var(--mono);color:var(--ink);margin-left:auto}
+#telemetryRail .track{height:5px;margin:0}
+#telemetryRail.noData :is(.track i,#hudTpsBadge){color:var(--sub)}
+#contextChoices{display:grid;grid-template-columns:repeat(4,1fr);background:var(--panel);border-radius:10px;padding:3px;gap:1px}
+#contextChoices:has(button[value="1048576"]){grid-template-columns:repeat(5,minmax(0,1fr))}
+#contextChoices button:first-child{grid-column:span 2}
+#contextChoices button{justify-content:center;text-align:center;transition:none;min-width:0;font:520 12px/27px var(--sans);padding:0 1px;color:var(--sub);border-radius:7px}
+#contextChoices button:enabled:hover{background:var(--hover)}
+#contextChoices button:enabled[aria-pressed=true]{color:var(--accent);background:var(--tone)}
+#contextHint,#activeContext{font-size:11px;color:var(--sub)}
+#contextHint{margin-top:7px}
+#workspace main:has(#quickPanel:not([inert])) #view-chat{container-type:inline-size}
+@container (max-width:560px){
+  #workspace #view-chat.empty .dock,#workspace .dock{width:calc(100% - 28px)}
+  #workspace #messageList{width:calc(100% - 42px)}
+  #workspace .controls #liveSpeedReadout,#workspace .controls #liveStreamState{display:none}
+  #workspace .starters{flex-wrap:wrap}
+}
+@media(prefers-reduced-motion:reduce){#workspace main{transition:none}}
+
+/* Desktop model control */
+#workspace header #btnToggleTelemetry{display:flex;align-items:center;justify-content:center;border:1px solid var(--edge);background:var(--side);padding:0 11px}
+#workspace header #btnToggleTelemetry:hover{border-color:var(--quiet);background:var(--hover)}
+#workspace header #btnToggleTelemetry[aria-expanded=true]{background:var(--tone);color:var(--accent);border-color:transparent}
+#workspace #sidebar .search,#library #localMode{display:none!important}
+#library #modeLine{padding:12px 8px 4px 11px}
+#modeCaption{font-size:12.5px;font-weight:530;color:var(--sub)}
+#modeTrigger,#modeValue,#modePicker button,.modeIcon{display:flex;align-items:center}
+#modeTrigger{min-width:143px;padding:0 10px 0 12px;height:36px;gap:18px;justify-content:space-between;border-radius:10px;background:var(--side);border:1px solid var(--edge);font-size:12.5px}
+#modeTrigger:hover,#modeTrigger[aria-expanded=true]{background:var(--hover);border-color:var(--quiet)}
+#modeTrigger>svg{width:14px;color:var(--quiet)}
+#modeValue{gap:9px;font-weight:560}
+#modeValue svg{color:var(--accent)}
+#modePicker{inset:auto;position:fixed;width:242px;margin:0;padding:5px;border-radius:16px;background:var(--panel);border:1px solid var(--edge);box-shadow:0 16px 48px #0005;color:var(--ink)}
+#modePicker button{width:100%;gap:11px;border-radius:11px;padding:8px;text-align:left;line-height:1.3}
+#modePicker button+button{margin-top:2px}
+#modePicker b{display:block;font-size:13px;font-weight:560}
+#modePicker small{display:block;color:var(--sub);margin-top:2px;font-size:11px}
+#modePicker .modeIcon{justify-content:center;width:33px;height:33px;border-radius:10px;background:var(--side);border:1px solid var(--line);color:var(--sub)}
+#modePicker button>svg{margin-left:auto;margin-right:4px;visibility:hidden;color:var(--accent)}
+#modePicker button[aria-checked=true]{background:var(--tone)}
+#modePicker button[aria-checked=true] .modeIcon{background:var(--key);color:#1a260b;border-color:transparent}
+#modePicker button[aria-checked=true]>svg{visibility:visible}
+#modePicker button:hover{background:var(--hover)}
+#modePicker button:focus-visible{outline:1px solid var(--accent);outline-offset:-2px}
+@media(max-width:970px){#workspace header #btnToggleTelemetry{width:34px;padding:0}#workspace header #btnToggleTelemetry span{display:none}}
+
+/* Compact message controls */
+#messageList .user .msg-body{border:0;box-shadow:none;background:var(--hover);border-radius:17px;padding:11px 16px}
+#messageList .msg-foot{gap:6px;margin-top:7px;min-height:26px;color:var(--quiet)}
+#messageList .assistant .msg-foot{justify-content:flex-start;margin-left:-6px}
+#messageList .msg-actions{order:-1;gap:0}
+#messageList .msg-actions button{display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;padding:0;color:var(--quiet);background:transparent;border:none;border-radius:7px}
+#messageList .msg-actions button:hover,#messageList .msg-actions button:focus-visible{background:var(--hover);color:var(--ink)}
+#messageList .msg-actions button.act-delete-msg:hover{color:var(--danger,#bd4537);background:#f2554516}
+#messageList .msg-actions svg{width:14px;height:14px;stroke-width:1.9}
+#messageList .msg-metrics,#messageList .editNote{gap:10px;color:var(--quiet);font:470 11.5px/1.4 var(--sans);font-variant-numeric:tabular-nums}
+#messageList .msg-metrics span{display:inline-flex;align-items:center;gap:4px}
+#messageList .msg-metrics{gap:4px 11px}
+#messageList .msg-metrics svg{width:14px;height:14px;stroke:currentColor;fill:none;stroke-linecap:round;stroke-linejoin:round;stroke-width:1.8}
+#messageList .msg-metrics .incomplete{color:var(--danger,#bd4537)}
+#messageList .editNote{font-size:11px}
+#messageList .user .editNote{order:-2}
+#view-chat:not(:has(.msg-body.streaming)) #liveSpeedReadout{display:none}
+#msgEditor{padding:20px;width:min(530px,90vw);border-radius:18px}
+#msgEditor h3{font-size:16px;font-weight:570}
+#msgEditor textarea{width:100%;min-height:112px;max-height:45dvh;resize:vertical;background:var(--side);padding:12px;border-radius:10px;border:1px solid var(--edge);color:var(--ink);margin-top:15px;line-height:1.55}
+#msgEditor textarea:focus{outline:1px solid var(--accent)}
+#msgEditor p{color:var(--sub);font-size:12px;margin:9px 0 18px}
+#msgEditor footer{display:flex;justify-content:flex-end;gap:8px}
+#msgEditor button{padding:8px 14px;font-size:13px;background:var(--side);border-radius:9px;font-weight:550}
+#msgEditor button[value=apply]{background:var(--key);color:#142100}
+#msgEditor.remove button[value=apply]{background:#c44136;color:white}
+#msgEditor button:hover{filter:brightness(1.12)}

@@ -259,6 +259,7 @@
     return textDrafts.get(s.id)?.trim().slice(0,36) || attachments.firstName(s.id);
   }
   const icons = {
+  "info":"M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M12 11v5M12 7.5v.25",
   "paperclip": "M21 10.5 11 20.4a6 6 0 0 1-8.5-8.5l10-10a4 4 0 0 1 5.7 5.7l-10 10a2 2 0 0 1-2.8-2.8l9-9",
   "send": "M12 20V4M5 11l7-7 7 7",
   "duplicate": "M9 9h11v12H9zM15 6V3H4v12h2",
@@ -418,7 +419,7 @@
         renderSessionList();renderChatMessages();
       }
       saveState();sync();models.hidePopover();
-      $("apiPingOutput").textContent="Test the connection to check model access and generation.";
+      $("apiPingOutput").hidden=true;
       if(state.activeView==="chat")$("chatInput").focus();
       else anchor.focus();
       showToast(providerName(item.base)+" · "+item.title);
@@ -567,7 +568,16 @@
     $("telemetryRail").addEventListener("beforetoggle", e => {
       if (e.newState === "open") void pollTelemetry();
     });
-    $("actions").onclick = () => $("actions").hidePopover();
+    const menu = $("actions"), trigger = $("options"), bar = trigger.closest("header");
+    function placeActions() {
+      menu.style.top = bar.getBoundingClientRect().bottom + "px";
+      menu.style.right = Math.max(8, innerWidth - trigger.getBoundingClientRect().right) + "px";
+    }
+    menu.addEventListener("beforetoggle", e => { if (e.newState === "open") placeActions(); });
+    const alignActions = () => { if (menu.matches(":popover-open")) placeActions(); };
+    window.addEventListener("resize", alignActions);
+    new ResizeObserver(alignActions).observe(bar);
+    menu.onclick = () => menu.hidePopover();
     $("telemetryRail").addEventListener("close", queuePoll);
     document.addEventListener("keydown", e => {
       if (document.querySelector("dialog[open]")) return;
@@ -627,6 +637,10 @@
   }
 
   const renderMarkdown = window.WizzaRender.html;
+  function renderReasoning(trace, text) {
+    if (/\\[([]|\$|\\begin\{/.test(text)) trace.innerHTML = window.WizzaRender.plain(text);
+    else trace.textContent = text;
+  }
 
   // ---------------- UI Rendering ----------------
   function renderSessionList() {
@@ -737,13 +751,13 @@
         thinkHtml =
           `<details class="think-details">` +
           `<summary>${escapeHtml(thoughtLabel(msg.metrics?.thinkMs))}</summary>` +
-          `<div class="think-body">${escapeHtml(msg.think)}</div>` +
+          `<div class="think-body">${window.WizzaRender.plain(msg.think)}</div>` +
           `</details>`;
       }
 
       const bodyHtml =
         msg.role === "user"
-          ? `<p>${escapeHtml(msg.content).replace(/\n/g, "<br/>")}</p>`
+          ? `<p class="plain-message">${window.WizzaRender.plain(msg.content)}</p>`
           : renderMarkdown(msg.content);
 
       const footActions =
@@ -923,6 +937,7 @@
     };
     const clockTimer = setInterval(updateClocks, 200);
     updateClocks();
+    let renderedReasoning = null;
     const flushDom = (streaming) => {
       const follow = sc.scrollHeight - sc.scrollTop - sc.clientHeight < 110;
       const parsed = splitThinkAndAnswer(rawAccum, reasonAccum);
@@ -933,10 +948,13 @@
           thinkSlot.innerHTML = '<details class="think-details"><summary>Reasoning</summary><div class="think-body"></div></details>';
           trace = thinkSlot.querySelector(".think-body");
           trace.parentElement.ontoggle = () => {
-            if (trace.parentElement.open) trace.textContent = asstMsg.think;
+            if (trace.parentElement.open) renderReasoning(trace, asstMsg.think);
           };
         }
-        if (trace.parentElement.open || !streaming) trace.textContent = parsed.think;
+        if ((trace.parentElement.open || !streaming) && renderedReasoning !== parsed.think) {
+          renderReasoning(trace, parsed.think);
+          renderedReasoning = parsed.think;
+        }
         if (streaming) updateClocks();
       }
       if (!streaming) bodySlot.classList.remove("streaming");
@@ -1277,7 +1295,7 @@
   function paintMonitor(data) {
     paintCpuDraft(data);
     paintChatState(data);
-    if(state.activeView!=="xray")return;
+    if(state.activeView!=="xray" && !$("telemetryRail").open)return;
     const live = data?.model_state || {};
     const gpu = data?.gpu || {}, sys = data?.system || {};
     const rows = live.requests || [], recent = rows[0];
@@ -1414,7 +1432,7 @@
     const limit = state.telemetry?.max_context;
     const input = $("rngMaxTok");
     input.placeholder = local
-      ? (limit > 0 ? "Auto · " + Math.floor(limit / 2).toLocaleString("en-US") : "Auto · ½ context")
+      ? (limit > 0 ? "Auto · " + Math.floor(limit / 2).toLocaleString("en-US") : "Auto")
       : "Provider default";
     input.title = local
       ? "Leave blank for half the context window. Available space depends on prompt length."
@@ -1447,6 +1465,7 @@
       return data;
     } catch (_) {
       state.telemetry=null;
+      if (state.activeView === "api") renderAbout();
       updateOutputHint();
       paintMonitor(null);
       const badge = $("statusBadge");
@@ -1507,7 +1526,7 @@
     updateSegmentedBar("barKv", kvAct / Math.max(1, kvMax) * 100, 95);
 
     $("hudTpsBadge").textContent = data.model_state?.tok_s != null ? data.model_state.tok_s.toFixed(1)+" tok/s" : (data.model_state?.state || "—");
-    if (state.activeView === "api") syncAliases(data);
+    if (state.activeView === "api") { syncAliases(data); renderAbout(); }
     paintMonitor(data);
     if (state.activeView !== "xray") return;
     // X-Ray View KPIs
@@ -1547,11 +1566,43 @@
   }
 
   // ---------------- OpenAI Base URL & Developer Snippets ----------------
+  let desktopAbout;
+  document.addEventListener("wizza:about", e => {
+    desktopAbout = e.detail;
+    renderAbout();
+  });
+
+  function renderAbout() {
+    const base = normalizeBaseUrl(state.settings.baseUrl);
+    const local = isLocalWizzaBase(base), pc = desktopAbout;
+    const t = local && (!pc || pc.status === "online") ? state.telemetry : null;
+    const hw = pc?.hardware || {}, tune = t?.autotune || {};
+    const gib = n => n > 0 ? Number(n).toLocaleString("en-US", {maximumFractionDigits:1}) + " GiB" : "";
+    const show = (id, value) => { $(id).textContent = value || "—"; };
+    show("aboutGpu", t?.gpu?.name || tune.gpu_name || hw.gpu_name);
+    show("aboutVram", gib(t?.gpu?.vram_total_mib / 1024 || tune.vram_total_gib || hw.vram_total_gib));
+    const threads = hw.logical_cores || tune.logical_cores || navigator.hardwareConcurrency;
+    const cpu = (hw.cpu_brand || tune.cpu_brand || "").replace(/ \d+-Core Processor$/i, "");
+    show("aboutCpu", [cpu, threads && threads + " threads"].filter(Boolean).join(" · "));
+    show("aboutRam", gib(t?.system?.ram_total_gib || tune.ram_total_gib || hw.ram_total_gib));
+    const model = (local && (t?.model || pc?.live || pc?.model?.ident)) || state.settings.model.trim() || WIZZA_ID;
+    show("aboutModel", local ? (pc?.live && pc.live !== pc.model?.ident ? localModelTitle(model) : pc?.title || localModelTitle(model)) : model);
+    const engine = pc?.model?.backend === "hypercore" ? "HyperCore" : pc?.model ? "llama.cpp" : "Wizza";
+    show("aboutEngine", local ? (t?.engine?.split(" (")[0] || engine + " · " + (pc?.status || "Offline")) : providerName(base));
+    const ctx = t?.hypercore?.kv_cells_active || t?.max_context;
+    const tokens = n => Number(n).toLocaleString("en-US");
+    show("aboutContext", ctx && (ctx < t.max_context ? tokens(ctx) + " allocated / " + tokens(t.max_context) : tokens(ctx) + " tokens"));
+    show("aboutKv", tune.plan?.kv || t?.hypercore?.kv_type);
+    $("aboutAnthropicRow").hidden = !local;
+    show("apiAnthropic", local ? base.replace(/\/v1\/?$/, "") : "");
+    show("apiModelIdText", model);
+  }
+
   function refreshEndpointUiAndSnippets() {
     const base = normalizeBaseUrl(state.settings.baseUrl);
     const model = state.settings.model.trim() || WIZZA_ID;
     const isLocal = isLocalWizzaBase(base);
-    const key = isLocal ? "wizza-local" : isOllama(base) ? "ollama" : "YOUR_API_KEY";
+
 
     $("modelName").textContent = isLocal ? localModelTitle(state.telemetry?.model || model) : model;
     $("selectModel").title = model;
@@ -1565,75 +1616,18 @@
       $("statusBadge").classList.remove("online");
     }
     if ($("apiBaseUrlText")) $("apiBaseUrlText").textContent = base;
-    if ($("apiModelIdText")) $("apiModelIdText").textContent = model;
     if ($("endpointModeTag")) {
       $("endpointModeTag").textContent = providerName(base);
     }
 
-    if ($("snipPython")) {
-      $("snipPython").textContent =
-        `from openai import OpenAI\n\n` +
-        `client = OpenAI(\n` +
-        `    base_url="${base}",\n` +
-        `    api_key="${key}",\n` +
-        `)\n\n` +
-        `stream = client.chat.completions.create(\n` +
-        `    model="${model}",\n` +
-        `    messages=[{"role": "user", "content": "Explain speculative MoE decoding in 3 bullets."}],\n` +
-        `    stream=True,\n` +
-        `)\n` +
-        `for chunk in stream:\n` +
-        `    print(chunk.choices[0].delta.content or "" if chunk.choices else "", end="", flush=True)`;
-    }
-
-    if ($("snipNode")) {
-      $("snipNode").textContent =
-        `import OpenAI from "openai";\n\n` +
-        `const client = new OpenAI({\n` +
-        `  baseURL: "${base}",\n` +
-        `  apiKey: "${key}",\n` +
-        `});\n\n` +
-        `const stream = await client.chat.completions.create({\n` +
-        `  model: "${model}",\n` +
-        `  messages: [{ role: "user", content: "Write a lock-free ring buffer in TypeScript." }],\n` +
-        `  stream: true,\n` +
-        `});\n` +
-        `for await (const part of stream) {\n` +
-        `  process.stdout.write(part.choices[0]?.delta?.content ?? "");\n` +
-        `}`;
-    }
-
-    if ($("snipCurl")) {
-      $("snipCurl").textContent =
-        `curl -N "${base}/chat/completions" \\\n` +
-        `  -H "Content-Type: application/json" \\\n` +
-        `  -H "Authorization: Bearer ${key}" \\\n` +
-        `  -d '{\n` +
-        `    "model": "${model}",\n` +
-        `    "messages": [{"role": "user", "content": "Hello from Wizza HyperCore!"}],\n` +
-        `    "max_tokens": 256,\n` +
-        `    "stream": true\n` +
-        `  }'`;
-    }
-
-    if ($("snipIde")) {
-      const rootOrigin = base.replace(/\/v1$/, "");
-      $("snipIde").textContent =
-        `# Cursor / Cline / Roo Code / Continue.dev (OpenAI Compatible)\n` +
-        `OpenAI Base URL : ${base}\n` +
-        `API Key         : ${key}\n` +
-        `Model ID        : ${model}\n\n` +
-        (isLocal ? `# Claude Code (Anthropic /v1/messages Native Compatibility)\n` +
-        `ANTHROPIC_BASE_URL=${rootOrigin}\n` +
-        `ANTHROPIC_API_KEY=${key}\n` +
-        `ANTHROPIC_MODEL=${model}` : "");
-    }
+    renderAbout();
   }
 
   async function testOpenAiEndpointPing() {
     const out = $("apiPingOutput");
     const btn = $("btnTestOpenAiPing");
     if (!out) return;
+    out.hidden = false;
     const base = normalizeBaseUrl(state.settings.baseUrl);
     const model = state.settings.model.trim() || WIZZA_ID;
     const key = (state.settings.apiKey || "").trim() || "wizza-local";
@@ -1726,7 +1720,7 @@
     }
     const lines = [
       `# ${sess.title}`,
-      `> Exported from **Wizza Engine v2.5.8 (HyperCore)** • Model: \`${state.settings.model}\` • Endpoint: \`${normalizeBaseUrl(state.settings.baseUrl)}\``,
+      `> Exported from **Wizza Engine v2.5.9 (HyperCore)** • Model: \`${state.settings.model}\` • Endpoint: \`${normalizeBaseUrl(state.settings.baseUrl)}\``,
       "",
     ];
     sess.messages.forEach((m) => {
@@ -2006,13 +2000,7 @@
     document.querySelectorAll("[data-copy-target]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const el = $(btn.dataset.copyTarget);
-        if (el) copyText(el.textContent.trim(), "CREDENTIAL COPIED");
-      });
-    });
-    document.querySelectorAll("[data-copy-el]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const el = $(btn.dataset.copyEl);
-        if (el) copyText(el.textContent, "SNIPPET COPIED");
+        if (el) copyText(el.textContent.trim(), "Copied");
       });
     });
   }

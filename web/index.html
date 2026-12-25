@@ -3,12 +3,12 @@
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Wizza Engine</title>
 <script>try{if(localStorage.getItem("wizza_theme")==="light")document.documentElement.classList.remove("dark")}catch{}</script>
-<link rel="icon" href="/wizza-assets/wizza.svg">
-<link rel="stylesheet" href="/wizza-assets/styles.css?v=studioFiles3">
+<link rel="icon" type="image/svg+xml" sizes="any" href="/wizza-assets/favicon.svg">
+<link rel="stylesheet" href="/wizza-assets/styles.css?v=math1">
 <link rel="preload" as="font" href="/wizza-assets/inter-latin.woff2" type="font/woff2" crossorigin>
-<script defer src="/wizza-assets/chat-render.js?v=studio18"></script>
+<script defer src="/wizza-assets/chat-render.js?v=math1"></script>
 <script defer src="/wizza-assets/attachments.js?v=studioFiles3"></script>
-<script defer src="/wizza-assets/app.js?v=studioFiles3"></script>
+<script defer src="/wizza-assets/app.js?v=math1"></script>
 <script defer src="/wizza-assets/scene.js?v=studio18"></script>
 </head><body>
 <div id="workspace" class="workspace">
@@ -24,7 +24,7 @@
 <nav aria-label="Workspace"><div class="cap">Workspace</div>
 <button class="nav-tab active" data-view="chat" data-icon="chat">Chat</button>
 <button class="nav-tab" data-view="xray" data-icon="pulse">Performance</button>
-<button class="nav-tab" data-view="api" data-icon="api">API access</button>
+<button class="nav-tab" data-view="api" data-icon="info">About</button>
 </nav>
 <div class="cap" data-icon="recent">Recent chats</div>
 <div id="sessionList"></div>
@@ -143,17 +143,34 @@
 <div>Last expert cache hit<b><span id="xrHitPct">–</span>%</b><span id="xrSlots"></span> slots · Initial <span id="xrCacheGib"></span> GiB</div>
 </div>
 <h3>Model layers</h3><p id="xrKernelLine"></p><div id="layerMatrixGrid"></div>
-<h3>Engine log <small>Wizza Engine v2.5.8</small></h3><pre id="xrayLogConsole">Waiting for telemetry…</pre></div></section>
-<section class="view-pane" id="view-api"><div class="page"><button id="btnTestOpenAiPing" class="action">Test connection</button><h1>API access</h1><p>OpenAI-compatible endpoint · <span id="endpointModeTag"></span></p>
-<div class="box"><h3>Base URL</h3><button id="btnCopyBaseUrl" class="small">Copy</button><code id="apiBaseUrlText"></code>
-<h3>Model ID</h3><button data-copy-target="apiModelIdText" class="small">Copy</button><code id="apiModelIdText"></code>
-<details id="aliasDetails" hidden><summary id="aliasSummary"></summary><p>These names route to the same local model. Compatible clients can use any of them.</p><div id="apiAliasesList"></div></details>
-<div class="api-buttons"><button id="changeModel" aria-haspopup="dialog" aria-controls="modelsMenu" aria-expanded="false" data-icon="cube">Switch model</button><button data-settings data-icon="settings">Edit connection</button></div></div>
-<pre id="apiPingOutput">Test the connection to check model access and generation.</pre>
-<details class="box" open><summary>Python</summary><button class="small" data-copy-el="snipPython">Copy</button><pre id="snipPython"></pre></details>
-<details class="box"><summary>Node.js</summary><button class="small" data-copy-el="snipNode">Copy</button><pre id="snipNode"></pre></details>
-<details class="box"><summary>cURL</summary><button class="small" data-copy-el="snipCurl">Copy</button><pre id="snipCurl"></pre></details>
-<details class="box"><summary>Editor setup</summary><button class="small" data-copy-el="snipIde">Copy</button><pre id="snipIde"></pre></details>
+<h3>Engine log <small>Wizza Engine v2.5.9</small></h3><pre id="xrayLogConsole">Waiting for telemetry…</pre></div></section>
+<section class="view-pane" id="view-api"><div class="page">
+<h1>About</h1>
+<div class="about-grid">
+<section><h3 data-icon="chip">This PC</h3>
+<dl>
+<div><dt>GPU</dt><dd id="aboutGpu"></dd></div>
+<div><dt>VRAM</dt><dd id="aboutVram"></dd></div>
+<div><dt>CPU</dt><dd id="aboutCpu"></dd></div>
+<div><dt>Memory</dt><dd id="aboutRam"></dd></div>
+</dl></section>
+<section><h3 data-icon="cube">Model and engine</h3>
+<dl>
+<div><dt>Model</dt><dd id="aboutModel"></dd></div>
+<div><dt>Engine</dt><dd id="aboutEngine"></dd></div>
+<div><dt>Active context</dt><dd id="aboutContext"></dd></div>
+<div><dt>KV cache</dt><dd id="aboutKv"></dd></div>
+</dl></section>
+<section class="about-api"><h3 data-icon="api">API <span id="endpointModeTag"></span></h3>
+<dl>
+<div><dt>OpenAI base URL</dt><dd><code id="apiBaseUrlText"></code><button id="btnCopyBaseUrl" data-icon="duplicate" title="Copy OpenAI base URL"></button></dd></div>
+<div id="aboutAnthropicRow"><dt>Anthropic base URL</dt><dd><code id="apiAnthropic"></code><button data-copy-target="apiAnthropic" data-icon="duplicate" title="Copy Anthropic base URL"></button></dd></div>
+<div><dt>Model ID</dt><dd><code id="apiModelIdText"></code><button data-copy-target="apiModelIdText" data-icon="duplicate" title="Copy model ID"></button></dd></div>
+</dl>
+<details id="aliasDetails" hidden><summary id="aliasSummary"></summary><div id="apiAliasesList"></div></details>
+<div class="about-tools"><button id="changeModel" aria-haspopup="dialog" aria-controls="modelsMenu" aria-expanded="false" data-icon="cube">Switch model</button><button data-settings data-icon="settings">Edit connection</button><button id="btnTestOpenAiPing" class="action">Test connection</button></div>
+<pre id="apiPingOutput" role="status" hidden></pre>
+</section></div>
 </div></section>
 </main>
 </div>
@@ -184,7 +201,7 @@
 <label><span class="param">Top P<output id="valTopP"></output></span><input id="rngTopP" type="range" min="0.05" max="1" step="0.05"></label>
 <label><span class="param">Top K<output id="valTopK"></output></span><input id="rngTopK" type="range" min="1" max="64" step="1"></label>
 <div class="sampling-row"><div><label for="rngMaxTok">Max output tokens</label>
-<div class="stepper"><input id="rngMaxTok" type="number" min="1" step="1" placeholder="Auto · ½ context" title="Leave blank for half the context window. Available space depends on prompt length.">
+<div class="stepper"><input id="rngMaxTok" type="number" min="1" step="1" placeholder="Auto" title="Leave blank for half the context window. Available space depends on prompt length.">
 <button type="button" data-step="-1" aria-label="Decrease max output tokens"></button>
 <button type="button" data-step="1" aria-label="Increase max output tokens"></button></div></div><div><label for="cfgSeed">Seed</label>
 <div class="stepper"><input id="cfgSeed" type="number" min="1" max="4294967294" step="1" placeholder="Random">
@@ -201,7 +218,7 @@
 <label>API key<input id="cfgApiKey" type="password" autocomplete="off" placeholder="Optional for local use"></label>
 <p>Settings and chats are saved in this browser. When you send a message, the selected endpoint receives your conversation.</p>
 </div></div>
-<div class="settings-foot"><label class="motion-setting">Animate logo<input type="checkbox" id="animateLogo" role="switch"></label><button data-close class="done">Done</button></div></dialog>
+<div class="settings-foot"><button data-close class="done">Done</button></div></dialog>
 <div id="toastContainer" role="status"></div>
 <div popover class="picker" id="reasonMenu" role="listbox" aria-label="Reasoning level">
 <div class="picker-cap">Effort</div>

@@ -1,0 +1,28 @@
+#selectModel,#statusBadge,body:not(.engineLive) #modelStateButton{display:none}
+#localLibrary,#deskPower{display:flex;align-items:center;gap:9px;height:36px;border-radius:10px;padding:0 12px;white-space:nowrap;font-weight:580}
+#localLibrary{min-width:0;color:var(--ink);font-size:14px}
+#localLibrary:hover,#localLibrary:has(+ :popover-open){background:var(--hover)}
+#localLibrary svg,#deskPower{flex:none}
+#localLibrary svg:first-child{color:var(--accent)}
+#localName{overflow:hidden;text-overflow:ellipsis}
+#deskPower{font-size:12px;background:var(--key);color:#122000;border:1px solid transparent}
+#deskPower:not(:disabled):hover{filter:brightness(1.1)}
+#deskPower[data-state=on],#deskPower[data-state=external]{background:var(--side);border-color:var(--edge);color:var(--ink)}
+#deskPower[data-state=on] svg{color:var(--accent)}
+#deskPower[data-state=on]:hover{color:var(--danger,#b84427)}
+#library{background:var(--panel);color:var(--ink);border:1px solid var(--edge);inset:auto;margin:0;width:min(470px,94vw);max-height:calc(100vh - 85px);border-radius:18px;padding:8px;box-shadow:0 16px 65px #0004}
+.dpRow{display:flex;align-items:center;justify-content:space-between;padding:8px 12px;min-height:46px;font-size:13px}
+#listLocal{max-height:calc(100vh - 215px);overflow:auto;margin:4px 0 8px}
+#listLocal button{display:grid;grid-template-columns:1fr auto;gap:3px 10px;text-align:left;padding:11px 12px;width:100%;border-radius:11px;font-size:13px}
+#listLocal button b{font-weight:560}
+#listLocal button[aria-pressed=true]{background:var(--tone);color:var(--accent)}
+#listLocal button:hover{background:var(--hover)}
+#listLocal button span{grid-column:1/-1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#listLocal button span,#listLocal button small{color:var(--sub);font:11px/1.5 var(--mono)}
+#modeLine{border-top:1px solid var(--line)}
+#modeLine[hidden],#desktopNotice[hidden],#cancelQueue[hidden]{display:none}
+#localMode{border-radius:7px;border:1px solid var(--edge);padding:5px 10px;background:var(--side);min-width:120px}
+#rescan,#cancelQueue{color:var(--accent);font-weight:550;font-size:12px;padding:4px 8px}
+#desktopNotice{max-width:100%;padding:8px;text-align:center;font-size:12px;color:var(--sub);overflow-wrap:anywhere}
+@media(max-width:1100px){#btnToggleTelemetry span,#modelStateButton .state-label{display:none}#localLibrary{padding:0 6px}}
+@media(max-width:950px){header #btnToggleTelemetry{display:none}#localLibrary{font-size:12px}#deskPower{padding:0 9px}}

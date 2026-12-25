@@ -1,5 +1,5 @@
 """
-WIZZA ENGINE v2.5.8 — STANDALONE HYPERCORE GATEWAY & STUDIO SERVER
+WIZZA ENGINE v2.5.9 — STANDALONE HYPERCORE GATEWAY & STUDIO SERVER
 ================================================================
 100% Pure Wizza Python Server (stdlib + regex + jinja2).
 Zero dependency on external control packages or AppData runtimes.
@@ -461,7 +461,7 @@ def _print_wizza_banner(cfg_path: Path, cfg: dict[str, Any], host: str, port: in
         )
     preset_tag = "MUSE GLIMMER" if is_muse else cfg_path.stem.upper()
     backend = dense_label(cfg).upper() if is_muse else ("GGUF" if is_universal else "HYPERCORE")
-    sub = f"  [ WIZZA ENGINE v2.5.8 // {backend} // NVIDIA CUDA ]"
+    sub = f"  [ WIZZA ENGINE v2.5.9 // {backend} // NVIDIA CUDA ]"
     model = cfg.get("model_name") or cfg.get("family") or "Local model"
     fields = [
         ("Preset", preset_tag),
@@ -1771,7 +1771,7 @@ class WizzaHTTPHandler(BaseHTTPRequestHandler):
             disp_host = "127.0.0.1" if rt.host in ("0.0.0.0", "::", "") else rt.host
             self._send_json(200, {
                 "status": "online" if rt.engine.loaded else "loading",
-                "engine": str(rt.cfg.get("engine_brand") or "WIZZA ENGINE v2.5.8 — HYPERCORE"),
+                "engine": str(rt.cfg.get("engine_brand") or "WIZZA ENGINE v2.5.9 — HYPERCORE"),
                 "model": rt.model,
                 "aliases": list(rt.aliases),
                 "max_context": rt.engine.max_context,
@@ -2537,9 +2537,54 @@ def _print_online(rt, cfg, tune_report, disp_host, port, use_color):
         print("  -- LIVE INFERENCE & HTTP LOG (Ctrl+C to stop) " + ("-" * 43) + "\n", flush=True)
 
 
+CONTEXT_CAPS = tuple(1024 * n for n in (8, 16, 32, 64, 128, 256, 512, 1024))
+
+
+def apply_context_cap(cfg, report, cap):
+    """Honor validated explicit windows and keep other caps within AutoTune."""
+    if cap is None:
+        return
+    if cap not in CONTEXT_CAPS:
+        raise ValueError("Unsupported context cap")
+    args = cfg["args"]
+    llama = str(cfg.get("engine_kind", "")).lower() == "llamacpp"
+    flags = ("-c", "--ctx-size") if llama else ("--max-context", "--max-ctx", "--context")
+    indices = [i + 1 for i, arg in enumerate(args) if arg in flags]
+    limits = [report.max_context, *(int(args[i]) for i in indices)]
+    if llama and cfg.get("max_context"):
+        limits.append(int(cfg["max_context"]))
+    flash = "flashnext" in str(cfg.get("exe", "")).lower() and cap == 262144
+    if llama and cfg.get("desktop_context") == cap and cfg.get("family") in ("muse-glimmer", "nemochonk"):
+        if not indices or any(limit != cap for limit in limits):
+            raise ValueError("The selected context does not match the AutoTune plan.")
+        length = cap
+    elif cap > 262144 or flash:
+        from wizza_router import inspect_gguf
+        if llama or "--native" not in args:
+            raise ValueError("Extended context requires native Qwen4.")
+        model = inspect_gguf(WIZZA_ROOT / args[args.index("--native") + 1])
+        if model.arch != "qwen4exp" or model.block_count != (48 if flash else 40) or cap > model.context_length:
+            raise ValueError("The loaded GGUF does not support this context length.")
+        # Avoid preallocating the full extended window on the GPU.
+        if "--kv-resident" not in args:
+            args.extend(["--kv-resident", "32768"])
+        length = cap
+        report.changes.append("Extended native context with KV streaming to host memory")
+    else:
+        length = min([cap, *(size for size in limits if size > 0)])
+    if not indices:
+        args.extend([flags[0], str(length)])
+    for i in indices:
+        args[i] = str(length)
+    if not llama and (cap > 262144 or flash) and "--kv-grow" in args:
+        args.remove("--kv-grow")
+    cfg["max_context"] = report.max_context = length
+    report.changes.append(f"Context cap {cap//1024}K, using {length:,} tokens")
+
+
 def main(argv: list[str] | None = None) -> int:
     use_color = _install_wizza_console()
-    ap = argparse.ArgumentParser(description="Wizza Engine v2.5.8 — Standalone HyperCore Gateway")
+    ap = argparse.ArgumentParser(description="Wizza Engine v2.5.9 — Standalone HyperCore Gateway")
     ap.add_argument("--config", default=str(WIZZA_ROOT / "config" / "wizza-qwen4-hyper.json"))
     ap.add_argument("--model", default=None, help="Auto-route any model name, folder in models/, or .gguf path")
     ap.add_argument("--mode", default="focus", choices=["focus", "hyper", "turbo", "lossless"], help="HyperCore tuning mode when auto-routing qwen4exp")
@@ -2547,6 +2592,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--port", type=int, default=None)
     ap.add_argument("--engine", default="wizza")
     ap.add_argument("--owner-fd", type=int, default=None)
+    ap.add_argument("--context-cap", type=int, choices=CONTEXT_CAPS)
     ap.add_argument("--shutdown-timeout", type=float, default=15.0)
     args, _unknown = ap.parse_known_args(argv)
 
@@ -2559,7 +2605,11 @@ def main(argv: list[str] | None = None) -> int:
             raw_cfg, cfg_path, route_msg = build_auto_config("flashnext", WIZZA_ROOT)
         else:
             raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+    if args.context_cap and raw_cfg.get("family") in ("nemochonk", "muse-glimmer"):
+        # Include the chosen window in the KV and layer placement budget.
+        raw_cfg["desktop_context"] = args.context_cap
     cfg, tune_report = auto_tune_config(raw_cfg, WIZZA_ROOT, cfg_path=cfg_path)
+    apply_context_cap(cfg, tune_report, args.context_cap)
     host = args.host or str(cfg.get("host") or "127.0.0.1")
     port = int(args.port or cfg.get("port") or 8090)
 

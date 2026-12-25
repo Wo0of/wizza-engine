@@ -1,0 +1,344 @@
+document.addEventListener('DOMContentLoaded',()=>{
+  const $=id=>document.getElementById(id), ui=window.wizzaUI;
+  const icon=shape=>'<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'+shape+'</svg>';
+  const btn=(id,label,shape)=>'<button id="'+id+'" aria-label="'+label+'" title="'+label+'">'+icon(shape)+'</button>';
+  document.body.insertAdjacentHTML('afterbegin',
+    '<div id="windowBar" role="toolbar" aria-label="Window controls">'+
+    btn('frameSidebar','Toggle sidebar','<rect x="2" y="2" width="20" height="20" rx="2.5"/><path d="M9 2v20"/>')+
+    btn('frameBack','Back (Alt+Left)','<path d="m15 5-7 7 7 7"/>')+
+    btn('frameForward','Forward (Alt+Right)','<path d="m9 5 7 7-7 7"/>')+
+    '<span class="dragSpace"></span></div>');
+  const stack=[],same=(a,b)=>a&&b&&a.view===b.view&&(a.view!=='chat'||a.id===b.id);
+  let index=-1;
+  function find(dir){
+    for(let i=index+dir;stack[i];i+=dir)
+      if(ui.exists(stack[i])&&!same(stack[i],stack[index]))return i;
+    return -1;
+  }
+  function update(){
+    const now=ui.current();
+    if(!same(now,stack[index])){
+      stack.splice(index+1);stack.push(now);
+      if(stack.length>100)stack.shift();index=stack.length-1;
+    }
+    $('frameSidebar').setAttribute('aria-expanded',String(!$('sidebar').inert));
+    $('frameBack').disabled=find(-1)===-1;
+    $('frameForward').disabled=find(1)===-1;
+  }
+  function go(dir){
+    const target=find(dir);
+    if(target!==-1&&ui.go(stack[target]))index=target;
+    update();
+  }
+  $('frameSidebar').onclick=()=>($('sidebar').inert?$('btnToggleSidebar'):$('collapse')).click();
+  $('frameBack').onclick=()=>go(-1);
+  $('frameForward').onclick=()=>go(1);
+  document.addEventListener('keydown',e=>{
+    if(e.altKey&&!e.ctrlKey&&['ArrowLeft','ArrowRight'].includes(e.key)&&!document.querySelector('dialog[open]')){
+      e.preventDefault();go(e.key==='ArrowLeft'?-1:1);
+    }
+  });
+  const nav=new MutationObserver(update);
+  nav.observe($('workspace'),{attributes:true,attributeFilter:['class']});
+  nav.observe($('sessionList'),{childList:true});
+  for(const tab of document.querySelectorAll('.nav-tab'))nav.observe(tab,{attributes:true,attributeFilter:['class']});
+  update();
+
+  // Keep Studio's original select as the single source of truth for mode changes.
+  const select=$('localMode'),line=$('modeLine');
+  const modeData={
+    focus:['Recommended','<circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2"/><path d="M12 2v3m10 7h-3m-7 10v-3M2 12h3"/>'],
+    lossless:['Precision','<path d="m12 2 8 3v6c0 5-4 9-8 11-4-2-8-6-8-11V5zM8.5 12l2.5 2.5 5-5"/>'],
+    turbo:['Experimental','<path d="M13 2 4 14h7l-1 8 10-13h-8z"/>'],
+    hyper:['Legacy','<path d="m12 2 10 5-10 5L2 7zM2 12l10 5 10-5M2 17l10 5 10-5"/>']
+  };
+  const row=document.createElement('div');
+  row.className=line.className;row.id='modeLine';row.hidden=line.hidden;
+  line.replaceWith(row);
+  select.hidden=true;row.append(select);
+  row.insertAdjacentHTML('beforeend','<span id="modeCaption">Engine mode</span>'+
+    '<button id="modeTrigger" aria-labelledby="modeCaption modeValue" aria-haspopup="menu" popovertarget="modePicker"><span id="modeValue"></span>'+
+    icon('<path d="m7 10 5-5 5 5m-10 4 5 5 5-5"/>')+'</button>'+
+    '<div id="modePicker" popover role="menu" aria-label="Engine mode"></div>');
+  const popup=$('modePicker'),trigger=$('modeTrigger');
+  const buttons=Array.from(select.options,opt=>{
+    const b=document.createElement('button'),[description,shape]=modeData[opt.value];
+    b.type='button';b.dataset.mode=opt.value;b.setAttribute('role','menuitemradio');
+    b.innerHTML='<span class="modeIcon">'+icon(shape)+'</span><span><b>'+opt.text+'</b><small>'+description+'</small></span>'+
+      icon('<path d="m4 12 5 5L20 6"/>');
+    b.onclick=()=>{
+      popup.hidePopover();
+      if(select.disabled||opt.selected)return;
+      select.value=opt.value;
+      select.dispatchEvent(new Event('change',{bubbles:true}));
+      refreshMode();
+    };
+    popup.appendChild(b);return b;
+  });
+  function refreshMode(){
+    trigger.disabled=select.disabled;
+    const selected=select.selectedOptions[0];
+    if(!selected)return;
+    $('modeValue').innerHTML=icon(modeData[selected.value][1])+selected.text;
+    for(const b of buttons)b.setAttribute('aria-checked',String(b.dataset.mode===selected.value));
+    if(trigger.disabled||row.hidden)popup.hidePopover();
+  }
+  function place(){
+    const r=trigger.getBoundingClientRect();
+    popup.style.left=Math.max(8,r.right-popup.offsetWidth)+'px';
+    popup.style.top=Math.max(34,r.top-popup.offsetHeight-6)+'px';
+  }
+  popup.ontoggle=()=>{
+    const open=popup.matches(':popover-open');
+    trigger.setAttribute('aria-expanded',String(open));
+    if(open){place();buttons[select.selectedIndex]?.focus({preventScroll:true});}
+  };
+  trigger.onkeydown=e=>{
+    if(['ArrowDown','ArrowUp'].includes(e.key)){e.preventDefault();popup.showPopover();}
+  };
+  popup.onkeydown=e=>{
+    const i=buttons.indexOf(document.activeElement),n=buttons.length;
+    const target={ArrowDown:(i+1)%n,ArrowUp:(i+n-1)%n,Home:0,End:n-1}[e.key];
+    if(target!==undefined){e.preventDefault();buttons[target].focus();}
+    if(e.key==='Tab')popup.hidePopover();
+  };
+  window.addEventListener('resize',()=>{if(popup.matches(':popover-open'))place();});
+  new MutationObserver(refreshMode).observe($('listLocal'),{childList:true});
+  $('library').addEventListener('beforetoggle',refreshMode);
+  refreshMode();
+
+  // Mount the existing Studio controls once, keeping their bindings and persisted values.
+  const telemetry=$('btnToggleTelemetry'),header=telemetry.closest('header');
+  header.insertAdjacentHTML('beforeend',btn('quickToggle','Settings',
+    '<path d="M3 7h2m6 0h10M3 17h10m6 0h2"/><circle cx="8" cy="7" r="3"/><circle cx="16" cy="17" r="3"/>'));
+  header.insertAdjacentHTML('afterend',
+    '<div id="quickPanel" role="region" aria-labelledby="railTitle" inert><div class="quickGrid">'+
+    '<div class="quickHeading"><span id="railTitle">Settings</span>'+btn('quickClose','Close panel','<path d="M6 6l12 12M18 6 6 18"/>')+'</div></div></div>');
+  const panel=$('quickPanel'),toggle=$('quickToggle'),grid=panel.firstElementChild;
+  function mount(id){
+    const dialog=$(id),view=document.createElement('div');
+    dialog.querySelector('.dialog-title').remove();
+    view.id=id;
+    view.append(...dialog.childNodes);
+    dialog.remove();grid.append(view);
+    view.hidden=true;
+    return view;
+  }
+  const settings=mount('settings'),hud=mount('telemetryRail');
+  const gen=$('gen');
+  settings.querySelector('.settings-foot').remove();
+  gen.insertAdjacentHTML('afterbegin',
+    '<div class="quickContext"><div class="quickTitle"><strong id="contextTitle">Context length</strong><span id="activeContext"></span></div>'+
+    '<div id="contextChoices" role="group" aria-labelledby="contextTitle" aria-describedby="contextHint"></div>'+
+    '<div id="contextHint" role="status"></div></div>');
+  const choices=$('contextChoices');
+  const extra=document.createElement('details');
+  extra.id='extraSampling';
+  extra.innerHTML='<summary>Advanced sampling</summary>';
+  gen.querySelector('.sampling-row').before(extra);
+  for(const [key,label,min,max] of ui.samplingLimits){
+    const row=document.createElement('label'),field=document.createElement('input');
+    row.textContent=label;
+    Object.assign(field,{type:'number',min,max,step:'0.01',placeholder:'Auto',name:key});
+    field.value=ui.samplingValue(key)??'';
+    field.oninput=()=>ui.setSampling(key,field.validity.valid?field.valueAsNumber:null);
+    field.onchange=()=>{field.value=ui.samplingValue(key)??'';};
+    row.append(field);extra.append(row);
+  }
+  const reset=$('btnResetSampling');
+  reset.title='Reset sampling and penalties';
+  reset.addEventListener('click',e=>{
+    e.stopImmediatePropagation();
+    extra.querySelectorAll('input').forEach(input=>{input.value='';});
+    ui.resetQuickSampling();
+  },true);
+  hud.querySelector('p').remove();
+  hud.insertAdjacentHTML('afterbegin','<div class="quickTitle"><strong id="rateTitle">Decode</strong><span id="railPhase"></span></div>');
+  $('hudTpsBadge').insertAdjacentHTML('afterend',
+    '<dl id="railStats"></dl><div id="railWarning" hidden></div><h3>Hardware</h3>');
+  $('hudHitText').parentElement.before(Object.assign(document.createElement('h3'),{textContent:'Engine'}));
+  for(const name of ['hudCpuText','hudRamText']){
+    const row=$(name).parentElement,bar=row.nextElementSibling;
+    hud.querySelector('h3:last-of-type').before(row,bar);
+  }
+  const stats=[['Prefill','prefillRate'],['First token','firstToken'],['First answer','answerDelay'],
+    ['Input','newCount'],['Output','outCount'],['Free VRAM','memoryFree']].map(([label,id])=>{
+      const value=document.createElement('dd');
+      $('railStats').append(Object.assign(document.createElement('dt'),{textContent:label}),value);
+      return ()=>{value.textContent=$(id).textContent;};
+    });
+  ui.refreshRail=data=>{
+    if(hud.hidden)return;
+    const live=data?.model_state,recent=live?.requests?.[0];
+    const last=live?.state==='idle'&&recent&&recent.gen===live.gen?recent:null;
+    const speed=last?.decode_tok_s??live?.tok_s;
+    $('railPhase').textContent=data?$('phasePill').textContent:'Offline';
+    $('rateTitle').textContent=last?'Last decode':'Decode';
+    $('hudTpsBadge').textContent=Number.isFinite(speed)?speed.toFixed(1)+' token/s':'— token/s';
+    for(const sync of stats)sync();
+    const warning=$('railWarning');
+    warning.textContent=data?$('pressure').textContent:'Start the local engine to see live metrics.';
+    warning.hidden=!!data&&!warning.textContent;
+    hud.classList.toggle('noData',!data);
+    if(!data){
+      hud.querySelectorAll('output,dd').forEach(el=>{el.textContent='—';});
+      hud.querySelectorAll('.track i').forEach(el=>{el.style.width='0%';});
+    }
+  };
+  let localModel,engineStatus,externalEngine;
+  const formatContext=n=>n===1048576?'1M':n%1024?n.toLocaleString('en-US'):n/1024+'K';
+  function refreshContext(){
+    const local=ui.local(),model=localModel;
+    const active=local&&engineStatus==='online'&&ui.contextLength();
+    $('activeContext').textContent=active?'Active '+formatContext(active):'';
+    extra.hidden=!local;
+    const usable=local&&model?.contexts?.length&&!externalEngine;
+    const cap=model&&ui.contextCap(model);
+    for(const b of choices.children){
+      b.disabled=!usable;
+      b.setAttribute('aria-pressed',String(Number(b.value)===(cap||0)));
+    }
+    $('contextHint').textContent=!local?'Context is managed by the connected provider.':
+      externalEngine?'Context is managed by the other Wizza session.':
+      !model?'Select a local model first.':
+      !model.contexts?'Reopen Wizza Desktop to enable context settings.':
+      !usable?'This model uses automatic sizing.':
+      cap&&active===cap?(cap>262144?'Long contexts use extra RAM and VRAM.':'This window is active for the current session.'):
+      cap>262144?'Next start · '+formatContext(cap)+' uses extra RAM and VRAM.':
+      cap?'Next start · Up to '+formatContext(cap)+'. AutoTune may choose less.':
+      'AutoTune chooses the size at startup.';
+    if(usable && model.contexts.at(-1)<1048576)
+      $('contextHint').textContent+=' Model limit '+formatContext(model.contexts.at(-1))+'.';
+  }
+  ui.updateQuickSettings=(model,status,external)=>{
+    localModel=model;engineStatus=status;externalEngine=external;
+    choices.replaceChildren();
+    for(const size of [0,...(model?.contexts||[])]){
+      const b=document.createElement('button');
+      b.value=String(size);b.textContent=size?formatContext(size):'Auto';
+      if(size)b.title=size.toLocaleString('en-US')+' tokens';
+      b.onclick=()=>{
+        const key='contextCap:'+model.key;
+        if(size)localStorage.setItem(key,String(size));else localStorage.removeItem(key);
+        refreshContext();
+      };
+      choices.append(b);
+    }
+    refreshContext();
+  };
+  function showRail(page){
+    const monitor=page==='telemetry',isSettings=page==='settings';
+    if($('effortMenu').matches(':popover-open'))$('effortMenu').hidePopover();
+    panel.inert=!page;
+    settings.hidden=!isSettings;
+    hud.hidden=!monitor;
+    hud.open=monitor; // Studio's polling scheduler uses this flag.
+    $('railTitle').textContent=monitor?'Telemetry':'Settings';
+    for(const button of [telemetry,$('device'),toggle]){
+      button.setAttribute('aria-controls','quickPanel');
+      button.setAttribute('aria-expanded',String(button===toggle?isSettings:monitor));
+    }
+    if(isSettings)refreshContext();
+    if(monitor){ui.refreshRail(ui.telemetry());void ui.poll();}
+    else ui.queuePoll();
+  }
+  function dismiss(){
+    const owner=hud.hidden?toggle:telemetry;
+    showRail(null);owner.focus({preventScroll:true});
+  }
+  ui.showSettings=connection=>{
+    const tab=connection?'connect':'gen';
+    gen.hidden=connection;$('connect').hidden=!connection;
+    settings.querySelectorAll('[data-tab]').forEach(b=>{
+      b.classList.toggle('active',b.dataset.tab===tab);
+      b.setAttribute('aria-pressed',String(b.dataset.tab===tab));
+    });
+    showRail('settings');
+    $('settingsBody').scrollTop=0;
+  };
+  $('quickClose').onclick=dismiss;
+  toggle.onclick=()=>settings.hidden?ui.showSettings(false):dismiss();
+  telemetry.onclick=$('device').onclick=()=>hud.hidden?showRail('telemetry'):dismiss();
+  $('settingsBody').addEventListener('scroll',()=>{
+    if($('effortMenu').matches(':popover-open'))$('effortMenu').hidePopover();
+  });
+  showRail(null);
+  new MutationObserver(()=>{if(!settings.hidden)refreshContext();}).observe($('stateContext'),{childList:true});
+  document.addEventListener('keydown',e=>{
+    if(e.key==='Escape'&&!panel.inert&&!document.querySelector('dialog[open],:popover-open')&&!e.defaultPrevented){
+      e.preventDefault();dismiss();
+    }
+  });
+
+  const editor=document.createElement('dialog');
+  editor.id='msgEditor';editor.setAttribute('aria-labelledby','msgEditTitle');
+  editor.innerHTML='<form method="dialog"><h3 id="msgEditTitle"></h3><textarea rows="6" aria-label="Message text"></textarea>'+
+    '<p></p><footer><button value="cancel" formnovalidate>Cancel</button><button value="apply"></button></footer></form>';
+  document.body.append(editor);
+  function changeMessage(card,remove){
+    if(ui.streaming())return ui.toast('Stop generation first.');
+    const session=ui.session(),msg=session.messages.find(m=>m.id===card.dataset.msgId);
+    if(!msg)return;
+    const field=editor.querySelector('textarea'),apply=editor.querySelector('[value=apply]');
+    $('msgEditTitle').textContent=remove?'Delete this message?':'Edit message';
+    editor.querySelector('p').textContent=remove?'Only this message will be removed from the chat.':'Changes are saved locally. Other replies stay as they are.';
+    editor.classList.toggle('remove',remove);
+    field.hidden=remove;field.value=msg.content||'';field.required=!remove;
+    field.oninput=()=>{apply.disabled=!remove&&!field.value.trim();};
+    field.oninput();
+    apply.textContent=remove?'Delete':'Save changes';
+    editor.returnValue='';
+    editor.onclose=()=>{
+      if(editor.returnValue==='apply'&&session===ui.session()&&!ui.streaming())
+        ui.revise(msg,remove?null:field.value.trim());
+    };
+    editor.showModal();
+    if(remove)editor.querySelector('[value=cancel]').focus();else field.focus();
+  }
+  const shapes={
+    copy:'<rect x="8" y="8" width="13" height="13" rx="2.5"/><path d="M15 5V4a1 1 0 0 0-1-1H5a2 2 0 0 0-2 2v9a1 1 0 0 0 1 1h1"/>',
+    edit:'<path d="m4 16 12-12a2.8 2.8 0 0 1 4 4L8 20l-5 1zM14 6l4 4"/>',
+    delete:'<path d="M3 6h18M9 6V3h6v3M5 6l1 14a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1l1-14M10 10v7m4-7v7"/>',
+    retry:'<path d="M20 10a8 8 0 0 0-14-4L4 8m0-5v5h5M4 14a8 8 0 0 0 14 4l2-2m0 5v-5h-5"/>'
+  };
+  function tool(b,key,label){
+    b.title=label;b.setAttribute('aria-label',label);b.innerHTML=icon(shapes[key]);
+  }
+  function styleCard(card){
+    const actions=card.querySelector('.msg-actions');
+    if(!actions||actions.dataset.ready)return;
+    actions.dataset.ready='true';
+    const copy=actions.querySelector('.act-copy-msg'),regen=actions.querySelector('.act-regen-msg');
+    tool(copy,'copy','Copy message');
+    for(const key of ['edit','delete']){
+      const button=document.createElement('button');
+      button.className='act-'+key+'-msg';
+      tool(button,key,key==='edit'?'Edit message':'Delete message');
+      button.onclick=()=>changeMessage(card,key==='delete');
+      actions.insertBefore(button,regen);
+    }
+    if(regen){
+      tool(regen,'retry','Regenerate reply');
+      regen.onclick=e=>{
+        if(ui.local()&&!document.body.classList.contains('engineLive')){
+          e.stopPropagation();ui.toast('Start the engine to regenerate this reply.');
+        }
+      };
+    }
+    if(ui.session().messages[Number(copy.dataset.idx)]?.edited)
+      card.querySelector('.msg-foot').insertAdjacentHTML('beforeend','<span class="editNote">Edited</span>');
+  }
+  const list=$('messageList');
+  list.querySelectorAll('.msg-card').forEach(styleCard);
+  new MutationObserver(records=>{
+    for(const record of records)for(const card of record.addedNodes)
+      if(card.classList?.contains('msg-card'))styleCard(card);
+  }).observe(list,{childList:true});
+  const theme=()=>window.wizzaHost.theme(document.documentElement.classList.contains('dark'));
+  new MutationObserver(theme).observe(document.documentElement,{attributes:true,attributeFilter:['class']});theme();
+  window.wizzaHost.addEventListener('styles',()=>{
+    for(const link of document.querySelectorAll('link[rel="stylesheet"]')){
+      const u=new URL(link.href); u.searchParams.set('rev',Date.now());link.href=u.href;
+    }
+  });
+});

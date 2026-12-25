@@ -1214,15 +1214,21 @@ def _auto_tune_universal_gguf(
 
     muse = model_spec.arch == "muse-glimmer" and not model_spec.is_moe
     requested = 0
-    if muse:
-        raw = os.environ.get("WIZZA_MUSE_CONTEXT", cfg.get("muse_context"))
+    explicit = cfg.get("desktop_context")
+    if explicit is not None and not (muse or model_spec.arch == "nemochonk"):
+        raise ValueError("Unsupported model for desktop context")
+    if muse or explicit is not None:
+        raw = explicit if explicit is not None else os.environ.get("WIZZA_MUSE_CONTEXT", cfg.get("muse_context"))
         if raw is not None:
-            if str(raw) not in ("32768", "65536", "262144"):
-                raise ValueError("Muse context must be 32768, 65536 or 262144")
+            choices = (8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576)
+            if str(raw) not in {str(n) for n in choices}:
+                raise ValueError("Unsupported context length")
             requested = int(raw)
             if not model_spec.context_length or requested > model_spec.context_length:
-                raise ValueError(f"Muse context {requested} exceeds GGUF limit {model_spec.context_length}")
-            cfg["max_context"] = cfg["muse_context"] = requested
+                raise ValueError(f"Requested context {requested} exceeds GGUF limit {model_spec.context_length}")
+            cfg["max_context"] = requested
+            if muse:
+                cfg["muse_context"] = requested
             _set_arg(args, "-c", str(requested))
             _set_arg(args, "-np", "1")
             _set_arg(args, "--no-context-shift", "")
@@ -1230,11 +1236,14 @@ def _auto_tune_universal_gguf(
                 _strip_draft_args(args)
                 _set_arg(args, "--spec-draft-sampling", None)
                 draft_spec = None
-                warnings.append("Draft context too short. Using Muse target only.")
-            changes.append(f"Muse: fixed {requested:,} token context, one slot")
+                warnings.append("Draft context too short. Using target only.")
+            changes.append(f"{model_spec.arch}: fixed {requested:,} token context, one slot")
 
     is_spark_uma = bool(primary and (primary.is_dgx_spark or (primary.is_uma and primary.vram_total_gib >= 48.0)))
     nemo_draft = os.environ.get("WIZZA_NEMO_DFLASH2", "")
+    if explicit is not None and requested != 131072 and nemo_draft in ("1", "hybrid") and not muse:
+        warnings.append("Nemo DFlash2 requires 128K. Using standard inference for the selected window.")
+        nemo_draft = ""
     if cfg.get("family") == "nemochonk" and nemo_draft in ("1", "hybrid"):
         hybrid = nemo_draft == "hybrid"
         # This local build exposes the five post-block readouts for TensorFold.
@@ -1583,11 +1592,11 @@ def _auto_tune_universal_gguf(
         kv_budget = max(0.85, effective_vram * 0.18)
         kv_pick = "q8_0" if effective_vram >= 9.5 else "q4_0"
         ctx_pick = min(16384, spec_ctx_cap)
-        for c_cand in [131072, 65536, 32768, 16384, 8192]:
+        for c_cand in ([requested] if requested else [131072, 65536, 32768, 16384, 8192]):
             clamped = min(c_cand, spec_ctx_cap)
             if clamped < 4096:
                 continue
-            if estimate_kv_gib(model_spec, clamped, kv_pick) <= kv_budget:
+            if requested or estimate_kv_gib(model_spec, clamped, kv_pick) <= kv_budget:
                 ctx_pick = clamped
                 break
         else:
@@ -1599,6 +1608,12 @@ def _auto_tune_universal_gguf(
                     break
         kv_used = estimate_kv_gib(model_spec, ctx_pick, kv_pick)
         moe_cache_budget = max(0.0, effective_vram - model_spec.non_expert_gib - kv_used - 0.90)
+        if requested and kv_used > kv_budget:
+            # Leave room for the requested KV window even when the dense layers alone
+            # no longer fit. A fixed -ngl 99 disables the worker's layer fallback.
+            _set_arg(args, "-ngl", "auto")
+            _set_arg(args, "-fit", "on")
+            changes.append("Long context: let the worker fit layers across GPU and host RAM")
 
         # RAM-aware Pinned DMA (-lm none) vs safe mmap (-lm auto)
         ram_needed = max(model_gib + 8.0, model_gib * 1.15)
@@ -2971,7 +2986,7 @@ def _cli_main(argv: list[str] | None = None) -> int:
     import json
 
     root = Path(__file__).resolve().parents[1]
-    ap = argparse.ArgumentParser(description="Wizza Engine v2.5.8 — Smart Auto-Hardware Tuner Diagnostic")
+    ap = argparse.ArgumentParser(description="Wizza Engine v2.5.9 — Smart Auto-Hardware Tuner Diagnostic")
     ap.add_argument("--config", default=str(root / "config" / "wizza-qwen4-turbo.json"))
     ap.add_argument("--json", action="store_true", help="Print structured JSON report")
     ap.add_argument("--summary", action="store_true", help="Print compact 2-line hardware summary for CMD menu")

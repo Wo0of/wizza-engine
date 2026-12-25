@@ -3,13 +3,10 @@
   "use strict";
   const view = document.getElementById("view-chat");
   const canvas = document.getElementById("pixelSky");
-  const toggle = document.getElementById("animateLogo");
   const reduced = matchMedia("(prefers-reduced-motion: reduce)");
   const { sin, cos, PI, abs, floor, round } = Math;
   const tau = 2 * PI;
   let dark, timer, frame = 0;
-  let running = true;
-  try { running = localStorage.wizza_motion !== "off"; } catch {}
 
   const ctx=canvas.getContext("2d");
   const cx = canvas.width/2, cy = canvas.height/2;
@@ -41,7 +38,7 @@
   }
   function draw(){
     const time=frame/12;
-    const ink=dark?"#c0ff30":"#5d8b00", white=dark?"#f9faf7":"#161817";
+    const ink="#bdff39", white=dark?"#f9faf7":"#060508";
     ctx.clearRect(0,0,canvas.width,canvas.height);
     burst(time,ink);
     const phase=2.24-time*.56;
@@ -76,24 +73,15 @@
   }
   function update() {
     clearInterval(timer);
+    if (document.hidden || !view.matches(".active.empty") || !canvas.clientHeight) return;
     dark=document.documentElement.classList.contains("dark");
-    const active=view.matches(".active.empty") && !document.hidden;
-    toggle.checked=running && !reduced.matches;
-    toggle.disabled=reduced.matches;
-    toggle.title=reduced.matches?"Motion disabled by system preferences":"";
-    if (!active || !view.clientWidth || !view.clientHeight) return;
     draw();
-    if(toggle.checked && canvas.clientHeight)timer=setInterval(()=>{frame++;draw();},1000/12);
+    if (!reduced.matches) timer=setInterval(()=>{frame++;draw();},1000/12);
   }
-  toggle.onchange=()=>{
-    running=toggle.checked;
-    update();
-    try { localStorage.wizza_motion=running?"on":"off"; } catch {}
-  };
-  reduced.onchange=update;
+  reduced.addEventListener("change",update);
   const observer=new MutationObserver(update);
   for (const el of [view,document.documentElement])observer.observe(el,{attributes:true,attributeFilter:["class"]});
-  new ResizeObserver(update).observe(view);
+  new ResizeObserver(update).observe(canvas);
   document.addEventListener("visibilitychange",update);
   update();
 })();

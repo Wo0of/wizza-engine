@@ -1,5 +1,5 @@
 """
-WIZZA ENGINE v2.5.8 — NATIVE PROCESS BRIDGE, NVML TELEMETRY & LOG PARSER
+WIZZA ENGINE v2.5.9 — NATIVE PROCESS BRIDGE, NVML TELEMETRY & LOG PARSER
 ======================================================================
 100% pure Wizza implementation using Python stdlib + ctypes (nvml.dll / kernel32.dll).
 Zero dependency on external control packages.
@@ -1594,12 +1594,12 @@ class WizzaLlamaCppBridge:
             try:
                 with self._opener.open(health_url, timeout=2.0) as resp:
                     if resp.status == 200:
-                        if self._muse and self.cfg.get("muse_context"):
+                        if self.cfg.get("desktop_context") or (self._muse and self.cfg.get("muse_context")):
                             url = f"http://127.0.0.1:{self.internal_port}/props"
                             with self._opener.open(url, timeout=5) as props:
                                 actual = json.load(props).get("default_generation_settings", {}).get("n_ctx")
                             if actual != self._active_ctx:
-                                raise EngineError(f"Muse requested {self._active_ctx} tokens, worker reported {actual}")
+                                raise EngineError(f"Requested {self._active_ctx} tokens, worker reported {actual}")
                         return
             except EngineError:
                 self.stop()

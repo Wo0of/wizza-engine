@@ -49,6 +49,11 @@ class MuseWindow(unittest.TestCase):
         self.assertIn("--no-context-shift", args)
         return plan
 
+    def test_explicit_desktop_window(self):
+        for n in (8192, 16384, 131072, 524288, 1048576):
+            self.cfg["desktop_context"] = n
+            self.assertEqual(self.plan(12)["max_context"], n)
+
     def test_spill(self):
         plan = self.plan(12)
         self.assertEqual(plan["max_context"], 262144)
