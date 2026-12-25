@@ -1,5 +1,5 @@
 """
-WIZZA ENGINE v2.5.9 — NATIVE PROCESS BRIDGE, NVML TELEMETRY & LOG PARSER
+WIZZA ENGINE v2.5.10 — NATIVE PROCESS BRIDGE, NVML TELEMETRY & LOG PARSER
 ======================================================================
 100% pure Wizza implementation using Python stdlib + ctypes (nvml.dll / kernel32.dll).
 Zero dependency on external control packages.

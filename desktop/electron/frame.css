@@ -193,3 +193,40 @@ body{background:var(--shell);overflow:hidden}
 #msgEditor button[value=apply]{background:var(--key);color:#142100}
 #msgEditor.remove button[value=apply]{background:#c44136;color:white}
 #msgEditor button:hover{filter:brightness(1.12)}
+
+#quickPanel #lanAccess{display:grid;gap:9px;padding-bottom:16px;margin-bottom:18px;border-bottom:1px solid var(--tone);min-width:0;grid-template-columns:minmax(0,1fr)}
+#quickPanel #lanAccess :is(label,p,.setting-head){margin:0}
+#quickPanel #lanAccess p{font-size:12px;line-height:1.45;opacity:.8}
+#quickPanel #lanAccess :is(select,button){font:inherit;font-size:12px;border:0;border-radius:8px;padding:8px;background:var(--tone);color:inherit;max-width:100%;min-width:0}
+#quickPanel #lanAccess #lanAddress{anchor-name:--network;width:100%;background:var(--panel);text-align:left;border:1px solid var(--line);border-radius:12px;padding:9px 11px;color:var(--ink)}
+#quickPanel #lanAccess #lanAddress:is(:focus-visible,[aria-expanded=true]){outline:none;border-color:var(--accent);box-shadow:0 0 0 3px var(--tone)}
+#lanNetworks{position:fixed;position-anchor:--network;inset:auto;top:anchor(bottom);left:anchor(left);position-try-fallbacks:flip-block;width:anchor-size(width);box-sizing:border-box;margin:6px 0;padding:5px;background:var(--side);color:var(--ink);border:1px solid var(--edge);border-radius:14px;box-shadow:0 14px 36px #0003;max-height:min(242px,42vh);overflow:auto;scrollbar-width:thin}
+#quickPanel #lanAccess #lanNetworks button{display:block;width:100%;text-align:left;padding:9px 7px;background:transparent;color:var(--ink);border-radius:9px;outline:none;filter:none}
+#quickPanel #lanAccess #lanNetworks button:is(:hover,:focus-visible){background:var(--hover)}
+#quickPanel #lanAccess #lanNetworks button[aria-selected=true]{background:var(--tone)}
+#quickPanel #lanAccess #lanNetworks button:focus-visible{outline:1px solid var(--accent);outline-offset:-1px}
+#lanAccess .netRow{display:grid;grid-template-columns:32px minmax(0,1fr) 17px;gap:10px;align-items:center}
+#lanAccess .netRow i{display:grid;place-items:center;height:32px;border-radius:9px;background:var(--hover);color:var(--sub)}
+#lanAccess .netRow :is(strong,small){display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#lanAccess .netRow strong{font:600 13px/18px "Segoe UI",sans-serif}
+#lanAccess .netRow small{font:12px/17px var(--mono);color:var(--sub)}
+#lanAddress .netRow i,#lanNetworks [aria-selected=true] .netRow i{background:var(--tone);color:var(--accent)}
+#lanNetworks [aria-selected=false] .netRow>svg{visibility:hidden}
+#lanNetworks .netRow>svg{color:var(--accent)}
+#lanAddress .netRow>svg{color:var(--sub);transition:transform .15s}
+#lanAddress[aria-expanded=true] .netRow>svg{transform:rotate(180deg)}
+#quickPanel #lanAccess .lanRow button{background:var(--panel);text-align:center;border:1px solid var(--line)}
+#quickPanel #lanAccess #lanToggle{text-align:center;padding:10px}
+#quickPanel #lanAccess button:enabled{cursor:pointer}
+#quickPanel #lanAccess button:hover:enabled{filter:brightness(1.15)}
+#quickPanel #lanAccess button:disabled{opacity:.45}
+#quickPanel #lanAccess .lanRow{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+#quickPanel #lanAccess #lanToggle{background:var(--accent);color:var(--panel);font-weight:600}
+#quickPanel #lanCopyURL{width:100%;margin-top:8px}
+#quickPanel #lanNote:empty{display:none}
+#quickPanel #lanStatus{font-size:12px;color:var(--accent)}
+#quickPanel #lanAccess .netRow{width:100%;min-width:0}
+#quickPanel #lanAccess .netRow>span{min-width:0}
+#quickPanel #lanAccess #lanAddress{display:block}
+#quickPanel #lanAccess #lanNetworks button{font-weight:400}
+#quickPanel #lanAccess #lanNetworks button[aria-selected=true] i{background:var(--panel)}

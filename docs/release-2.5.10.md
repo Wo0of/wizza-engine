@@ -1,0 +1,2 @@
+- Share the local engine with OpenCode over LAN from Desktop Settings. Generate an API key and copy the LAN URL.
+- Model discovery now lists only the active model. Existing aliases still work in requests.

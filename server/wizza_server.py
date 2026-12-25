@@ -1,5 +1,5 @@
 """
-WIZZA ENGINE v2.5.9 — STANDALONE HYPERCORE GATEWAY & STUDIO SERVER
+WIZZA ENGINE v2.5.10 — STANDALONE HYPERCORE GATEWAY & STUDIO SERVER
 ================================================================
 100% Pure Wizza Python Server (stdlib + regex + jinja2).
 Zero dependency on external control packages or AppData runtimes.
@@ -461,7 +461,7 @@ def _print_wizza_banner(cfg_path: Path, cfg: dict[str, Any], host: str, port: in
         )
     preset_tag = "MUSE GLIMMER" if is_muse else cfg_path.stem.upper()
     backend = dense_label(cfg).upper() if is_muse else ("GGUF" if is_universal else "HYPERCORE")
-    sub = f"  [ WIZZA ENGINE v2.5.9 // {backend} // NVIDIA CUDA ]"
+    sub = f"  [ WIZZA ENGINE v2.5.10 // {backend} // NVIDIA CUDA ]"
     model = cfg.get("model_name") or cfg.get("family") or "Local model"
     fields = [
         ("Preset", preset_tag),
@@ -1726,14 +1726,14 @@ class WizzaHTTPHandler(BaseHTTPRequestHandler):
             if not self._check_auth():
                 return
             now = int(time.time())
-            names = [rt.model] + [a for a in rt.aliases if a != rt.model]
+            # Accept aliases on requests without advertising duplicate models to clients.
             print(
-                f"[wizza] {time.strftime('%H:%M:%S')}  GET     /v1/models  -> 200 ({len(names)} models)",
+                f"[wizza] {time.strftime('%H:%M:%S')}  GET     /v1/models  -> 200 (1 model)",
                 flush=True,
             )
             self._send_json(200, {
                 "object": "list",
-                "data": [{"id": n, "object": "model", "created": now, "owned_by": "wizza-hypercore"} for n in names],
+                "data": [{"id": rt.model, "object": "model", "created": now, "owned_by": "wizza-hypercore"}],
             })
             return
 
@@ -1771,7 +1771,7 @@ class WizzaHTTPHandler(BaseHTTPRequestHandler):
             disp_host = "127.0.0.1" if rt.host in ("0.0.0.0", "::", "") else rt.host
             self._send_json(200, {
                 "status": "online" if rt.engine.loaded else "loading",
-                "engine": str(rt.cfg.get("engine_brand") or "WIZZA ENGINE v2.5.9 — HYPERCORE"),
+                "engine": str(rt.cfg.get("engine_brand") or "WIZZA ENGINE v2.5.10 — HYPERCORE"),
                 "model": rt.model,
                 "aliases": list(rt.aliases),
                 "max_context": rt.engine.max_context,
@@ -1814,7 +1814,7 @@ class WizzaHTTPHandler(BaseHTTPRequestHandler):
                     {"method": "POST", "path": "/v1/chat/completions", "desc": "OpenAI Chat Completions (SSE Stream, Tools, Thinking)"},
                     {"method": "POST", "path": "/v1/completions", "desc": "OpenAI Legacy Text Completions"},
                     {"method": "POST", "path": "/v1/responses", "desc": "OpenAI Responses API"},
-                    {"method": "GET", "path": "/v1/models", "desc": "Model Registry & Aliases"},
+                    {"method": "GET", "path": "/v1/models", "desc": "Current model"},
                     {"method": "POST", "path": "/v1/messages", "desc": "Anthropic Messages API (Claude Code compatible)"},
                     {"method": "GET", "path": "/api/wizza/telemetry", "desc": "Real-time Wizza HyperCore + NVML Telemetry"},
                     {"method": "POST", "path": "/api/wizza/benchmark", "desc": "Built-in Live Streaming Benchmark Suite"},
@@ -1895,7 +1895,7 @@ class WizzaHTTPHandler(BaseHTTPRequestHandler):
 
         if p in ("/v1/chat/completions", "/v1/completions", "/v1/responses", "/v1/messages"):
             req_model = str(body.get("model") or rt.model)
-            requested = f"  requested={ascii(req_model[:128])}" if req_model != rt.model else ""
+            requested = f"  requested={ascii(req_model[:128])}" if req_model != rt.model and req_model not in rt.aliases else ""
             stream_flag = "on" if bool(body.get("stream", False)) else "off"
             n_msgs = len(body.get("messages") or []) if isinstance(body.get("messages"), list) else None
             msg_part = f"  msgs={n_msgs}" if n_msgs is not None else ""
@@ -2482,7 +2482,6 @@ def _print_online(rt, cfg, tune_report, disp_host, port, use_color):
     slots_tot = int(eng_now.get("expert_slots_total") or 10240)
     cache_gib = float(eng_now.get("expert_cache_gib") or 0.0)
     kv_act = int(eng_now.get("kv_cells_active") or rt.engine.max_context)
-    alias_preview = "" if rt.family == "muse-glimmer" else ", ".join(rt.aliases[:4]) + (" ..." if len(rt.aliases) > 4 else "")
     rule_line = "  " + ("─" * 89)
 
     print("", flush=True)
@@ -2525,10 +2524,7 @@ def _print_online(rt, cfg, tune_report, disp_host, port, use_color):
         f"[wizza] API     http://{disp_host}:{port}/v1  (OpenAI Chat/Responses + Anthropic /v1/messages)",
         flush=True,
     )
-    print(
-        f"[wizza] MODEL   {rt.model}" + (f"  (aliases: {alias_preview})" if alias_preview else ""),
-        flush=True,
-    )
+    print(f"[wizza] MODEL   {rt.model}", flush=True)
     print(f"[wizza] LOGS    {rt.log_path}", flush=True)
     if use_color:
         hdr = "  ── LIVE INFERENCE & HTTP LOG (Ctrl+C to stop) " + ("─" * 43)
@@ -2584,7 +2580,7 @@ def apply_context_cap(cfg, report, cap):
 
 def main(argv: list[str] | None = None) -> int:
     use_color = _install_wizza_console()
-    ap = argparse.ArgumentParser(description="Wizza Engine v2.5.9 — Standalone HyperCore Gateway")
+    ap = argparse.ArgumentParser(description="Wizza Engine v2.5.10 — Standalone HyperCore Gateway")
     ap.add_argument("--config", default=str(WIZZA_ROOT / "config" / "wizza-qwen4-hyper.json"))
     ap.add_argument("--model", default=None, help="Auto-route any model name, folder in models/, or .gguf path")
     ap.add_argument("--mode", default="focus", choices=["focus", "hyper", "turbo", "lossless"], help="HyperCore tuning mode when auto-routing qwen4exp")

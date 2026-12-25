@@ -125,6 +125,109 @@ document.addEventListener('DOMContentLoaded',()=>{
     return view;
   }
   const settings=mount('settings'),hud=mount('telemetryRail');
+  $('connect').insertAdjacentHTML('afterbegin',`
+    <section id="lanAccess">
+      <div class="setting-head"><h3>LAN access</h3><strong id="lanStatus">Off</strong></div>
+      <p>Share this engine with OpenCode on a trusted private network. HTTP traffic is not encrypted.</p>
+      <span id="networkLabel">Network address</span>
+      <button type="button" id="lanAddress" aria-labelledby="networkLabel lanAddress" aria-haspopup="listbox" aria-expanded="false" popovertarget="lanNetworks"></button>
+      <div id="lanNetworks" role="listbox" aria-labelledby="networkLabel" popover></div>
+      <label>LAN API key<input id="lanKey" type="password" maxlength="256" autocomplete="new-password" placeholder="Generate or enter 24+ characters"></label>
+      <div class="lanRow"><button id="lanGenerate">Generate</button><button id="lanCopyKey">Copy API key</button></div>
+      <button id="lanToggle" disabled>Enable LAN access</button>
+      <div id="lanLive" hidden><label>OpenCode base URL<input readonly id="lanURL"></label>
+        <button id="lanCopyURL">Copy LAN URL</button></div>
+      <p role="status" id="lanNote"></p>
+      <p>Key saved on this PC when enabled. Sharing stops when Desktop closes.</p>
+    </section>`);
+  const address=$('lanAddress'),secret=$('lanKey'),share=$('lanToggle'),notice=$('lanNote');
+  const menu=$('lanNetworks');
+  const wired=icon('<rect x="3" y="4" width="18" height="13" rx="3"/><path d="M8 21h8m-4-4v4M7 9v3m5-3v3m5-3v3"/>');
+  const wifi=icon('<path d="M2 8a16 16 0 0 1 20 0M5 12a11 11 0 0 1 14 0M9 16a5 5 0 0 1 6 0M12 20h.01"/>');
+  function networkRow(item,trigger){
+    const row=document.createElement('span');
+    row.className='netRow';
+    row.innerHTML='<i>'+(/wi-?fi|wlan|wireless/i.test(item.name)?wifi:wired)+'</i><span><strong></strong><small></small></span>'+
+      icon(trigger?'<path d="m6 9 6 6 6-6"/>':'<path d="m5 12 4 4L19 6"/>');
+    row.querySelector('strong').textContent=item.name;
+    row.querySelector('small').textContent=item.ip;
+    row.title=item.name+' '+item.ip;
+    return row;
+  }
+  function renderNetworks(items,preferred){
+    const current=items.find(x=>x.ip===preferred)||items[0];
+    address.value=current?.ip||'';
+    address.replaceChildren(current?networkRow(current,true):'No network available');
+    menu.replaceChildren(...items.map(item=>{
+      const option=document.createElement('button');
+      option.type='button';
+      option.setAttribute('role','option');
+      option.setAttribute('aria-selected',String(item.ip===address.value));
+      option.tabIndex=-1;
+      option.append(networkRow(item,false));
+      option.onclick=()=>{
+        menu.hidePopover();
+        renderNetworks(items,item.ip);
+        address.focus();
+        controls();
+      };
+      return option;
+    }));
+  }
+  menu.addEventListener('toggle',()=>{
+    const open=menu.matches(':popover-open');
+    address.setAttribute('aria-expanded',String(open));
+    if(open)menu.querySelector('[aria-selected=true]')?.focus({preventScroll:true});
+  });
+  address.addEventListener('keydown',e=>{
+    if(['ArrowUp','ArrowDown'].includes(e.key)){e.preventDefault();menu.showPopover();}
+  });
+  menu.onkeydown=e=>{
+    const options=[...menu.children],i=options.indexOf(document.activeElement);
+    const next={ArrowDown:i+1,ArrowUp:i-1,Home:0,End:options.length-1}[e.key];
+    if(next!==undefined){e.preventDefault();options[(next+options.length)%options.length].focus();}
+    if(e.key==='Escape'||e.key==='Tab'){
+      if(e.key==='Escape')e.preventDefault();
+      menu.hidePopover();address.focus();
+    }
+  };
+  let active=false,saved=false;
+  function controls(){
+    address.disabled=active||!address.value;secret.disabled=$('lanGenerate').disabled=active;
+    $('lanCopyKey').disabled=!saved&&!secret.value;
+    share.disabled=!active&&(!address.value||(!secret.value&&!saved));
+    share.textContent=active?'Disable LAN access':'Enable LAN access';
+  }
+  async function access(action){
+    share.disabled=true;
+    try{
+      const data=await window.wizzaHost.lan(action,address.value,action==='start'?secret.value:'');
+      active=!!data.url;saved=data.saved;
+      const last=active?new URL(data.url).hostname:address.value;
+      renderNetworks(data.addresses,last);
+      if(active)secret.value='';
+      secret.placeholder=saved?'Saved key · leave blank to reuse':'Generate or enter 24+ characters';
+      $('lanStatus').textContent=active?'On · '+new URL(data.url).port:'Off';
+      $('lanLive').hidden=!active;
+      $('lanURL').value=data.url;
+      notice.textContent=data.error||(!active&&!address.value?'No private IPv4 address found.':action==='copyKey'?'API key copied.':active?'Start the local engine if it is offline.':'');
+    }catch{notice.textContent='Could not update sharing. Reopen Settings.';}
+    controls();
+  }
+  secret.oninput=()=>{notice.textContent='';controls();};
+  $('lanGenerate').onclick=()=>{
+    secret.value='wz_'+Array.from(crypto.getRandomValues(new Uint8Array(32)),b=>b.toString(16).padStart(2,'0')).join('');
+    controls();notice.textContent='New key ready. Enable LAN to apply.';
+  };
+  async function copyLAN(value,label){
+    try{await navigator.clipboard.writeText(value);notice.textContent=label+' copied.';}
+    catch{notice.textContent='Clipboard unavailable.';}
+  }
+  $('lanCopyKey').onclick=()=>secret.value?copyLAN(secret.value,'API key'):access('copyKey');
+  $('lanCopyURL').onclick=()=>copyLAN($('lanURL').value,'LAN URL');
+  share.onclick=()=>access(active?'stop':'start');
+  $('settings').querySelector('[data-tab=connect]').addEventListener('click',()=>access('state'));
+  access('state');
   const gen=$('gen');
   settings.querySelector('.settings-foot').remove();
   gen.insertAdjacentHTML('afterbegin',

@@ -8,8 +8,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/siriwiz/wizza-engine/releases/tag/v2.5.9"><img src="https://img.shields.io/badge/Release-v2.5.9-BEFF39?style=for-the-badge&amp;labelColor=141614&amp;logo=github&amp;logoColor=BEFF39" alt="Release v2.5.9"></a>
-  <a href="https://github.com/siriwiz/wizza-engine/releases/download/v2.5.9/wizza-engine-v2.5.9-windows-x64.7z"><img src="https://img.shields.io/badge/Windows-CUDA%2012-DEF7A8?style=for-the-badge&amp;labelColor=141614&amp;logo=nvidia&amp;logoColor=DEF7A8" alt="Windows CUDA 12"></a>
+  <a href="https://github.com/siriwiz/wizza-engine/releases/tag/v2.5.10"><img src="https://img.shields.io/badge/Release-v2.5.10-BEFF39?style=for-the-badge&amp;labelColor=141614&amp;logo=github&amp;logoColor=BEFF39" alt="Release v2.5.10"></a>
+  <a href="https://github.com/siriwiz/wizza-engine/releases/download/v2.5.10/wizza-engine-v2.5.10-windows-x64.7z"><img src="https://img.shields.io/badge/Windows-CUDA%2012-DEF7A8?style=for-the-badge&amp;labelColor=141614&amp;logo=nvidia&amp;logoColor=DEF7A8" alt="Windows CUDA 12"></a>
   <a href="https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF"><img src="https://img.shields.io/badge/Qwen4-AtomicChat-FFDC66?style=for-the-badge&amp;labelColor=141614&amp;logo=huggingface&amp;logoColor=FFDC66" alt="Qwen4 on AtomicChat"></a>
   <br>
   <a href="docs/hardware-tuning.md"><img src="https://img.shields.io/badge/AutoTune-Built%20in-BEFF39?style=for-the-badge&amp;labelColor=141614" alt="AutoTune Built in"></a>
@@ -19,13 +19,15 @@
 
 ## Wizza Desktop for Windows
 
-[Download Wizza Engine v2.5.9 with Desktop](https://github.com/siriwiz/wizza-engine/releases/download/v2.5.9/wizza-engine-v2.5.9-windows-x64.7z) · [What’s new](docs/release-2.5.9.md) · [Setup](#installation)
+[Download Wizza Engine v2.5.10 with Desktop](https://github.com/siriwiz/wizza-engine/releases/download/v2.5.10/wizza-engine-v2.5.10-windows-x64.7z) · [What’s new](docs/release-2.5.10.md) · [Setup](#installation)
 
 Choose a model, start the engine and chat in one window. Open **Telemetry** beside a reply to see prefill speed, decode speed and free VRAM. The sliders in the header open per-model settings.
 
 ![Wizza Desktop running AtomicChat Qwen4 with live telemetry beside a chat](docs/assets/wizza-desktop.png)
 
 *The screenshot shows a single reply. For pooled throughput across seven tasks, see the [Native High benchmark](benchmarks/qwen4-iq4-xs-native-high.json).*
+
+For OpenCode on a trusted LAN, open **Settings > Connection**, generate a key and enable LAN access. Copy the LAN URL and key to OpenCode. [Setup](desktop/electron/README.md#lan-access-for-opencode)
 
 ## Models
 
@@ -40,7 +42,7 @@ Choose a model, start the engine and chat in one window. Open **Telemetry** besi
 
 The Windows setup below requires Windows 10 or 11 (64-bit), an NVIDIA GPU with a current driver and 50 GB of free space.
 
-**1. Download [Wizza for Windows](https://github.com/siriwiz/wizza-engine/releases/download/v2.5.9/wizza-engine-v2.5.9-windows-x64.7z)**
+**1. Download [Wizza for Windows](https://github.com/siriwiz/wizza-engine/releases/download/v2.5.10/wizza-engine-v2.5.10-windows-x64.7z)**
 
 Extract the archive with [7-Zip](https://www.7-zip.org/) into a writable folder. Keep the extracted folders together. The Windows download includes CUDA and separate offline DFlash2 helpers for Qwen4 and Flash Next.
 
@@ -107,7 +109,7 @@ Fast can use Q8 KV to save GPU memory. Answers may differ.
 With Git, Python 3.10+, CMake, Ninja and the NVIDIA CUDA Toolkit installed, run the following commands.
 
 ```bash
-git clone --depth 1 --branch v2.5.9 https://github.com/siriwiz/wizza-engine.git
+git clone --depth 1 --branch v2.5.10 https://github.com/siriwiz/wizza-engine.git
 cd wizza-engine
 python3 -m venv .venv
 source .venv/bin/activate

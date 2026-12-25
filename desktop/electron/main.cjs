@@ -120,6 +120,50 @@ async function open(){
     if(dev&&key.type==='keyDown'&&key.key==='F5'){e.preventDefault();win.webContents.reloadIgnoringCache();}
   });
   function trusted(e){return e.senderFrame===win.webContents.mainFrame && e.senderFrame.url===base;}
+  const {adapters,gateway}=require('./lan.cjs');
+  const {clipboard,safeStorage}=require('electron');
+  const keyFile=path.join(app.getPath('userData'),'lan-key.bin');
+  const interfaces=qa?()=>[{name:'Ethernet',ip:'127.0.0.1'},{name:'Wi-Fi',ip:'127.0.0.2'},{name:'Virtual Ethernet (Development)',ip:'127.0.0.3'}]:adapters;
+  let server=null,sharing=false;
+  function stopSharing(){
+    server?.close();
+    server?.closeAllConnections();
+    server=null;
+  }
+  function lanState(error=''){
+    const active=server?.address();
+    return {addresses:interfaces(),url:active?'http://'+active.address+':'+active.port+'/v1':'',
+      saved:fs.existsSync(keyFile),error};
+  }
+  ipcMain.handle('lan',async(e,action,ip,input)=>{
+    if(!trusted(e)||exiting)return;
+    if(sharing)return lanState('Please wait for the current change.');
+    sharing=true;
+    try{
+      if(action==='stop')stopSharing();
+      if(action==='copyKey'||action==='start'){
+        const key=input||(await safeStorage.decryptStringAsync(fs.readFileSync(keyFile))).result;
+        if(typeof key!=='string'||!/^[!-~]{24,256}$/.test(key))return lanState('Use 24–256 printable ASCII characters without spaces.');
+        if(action==='copyKey')clipboard.writeText(key);
+        else{
+          if(server||!interfaces().some(x=>x.ip===ip))return lanState('Choose an available private IPv4 address.');
+          const encrypted=input?await safeStorage.encryptStringAsync(key):null;
+          if(exiting)return;
+          const next=gateway(key,()=>info?.status==='online');
+          server=next;
+          await new Promise((resolve,reject)=>{
+            next.once('error',reject);
+            next.listen(qa?0:8091,ip,resolve);
+          });
+          if(encrypted)fs.writeFileSync(keyFile,encrypted);
+        }
+      }
+      return lanState();
+    }catch(err){
+      if(action==='start')stopSharing();
+      return lanState(err.code==='EADDRINUSE'?'Port 8091 is busy.': 'Unable to use this address or saved key. Generate a new key and retry.');
+    }finally{sharing=false;}
+  });
   ipcMain.on('theme',(e,dark)=>{if(trusted(e))win.setTitleBarOverlay(overlay(!!dark));});
   ipcMain.on('control',(e,msg)=>{
     if(!trusted(e)||!['init','scan','select','start','stop'].includes(msg?.action))return;
@@ -138,7 +182,7 @@ async function open(){
   });
   win.on('close',e=>{
     if(!qa&&!exiting && (info?.owned||requested) && dialog.showMessageBoxSync(win,{type:'question',title,message:'Close Wizza and stop this engine?',detail:'Active requests to this engine will end.',buttons:['Keep open','Close'],defaultId:0,cancelId:0})!==1){e.preventDefault();return;}
-    exiting=true;clearInterval(watcher);host?.stdin.end();
+    stopSharing();exiting=true;clearInterval(watcher);host?.stdin.end();
   });
   if(qa)win.webContents.on('console-message',details=>{
     if(details.level==='error')console.error(details.message,details.sourceId,details.lineNumber);

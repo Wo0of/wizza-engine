@@ -5,5 +5,6 @@ contextBridge.exposeInMainWorld('wizzaHost',{
     if(name==='styles') ipcRenderer.on('styles',()=>fn());
   },
   postMessage:msg=>ipcRenderer.send('control',msg),
+  lan:(action,ip,key)=>ipcRenderer.invoke("lan",action,ip,key),
   theme:dark=>ipcRenderer.send('theme',!!dark)
 });
